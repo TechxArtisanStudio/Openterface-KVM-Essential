@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 目标 | 用 Rust + Openterface_Core 实现仅含视频流、串口、HID 功能的精简版 KVM 主机软件 |
+| 目标 | 用 Rust + Openterface_Core 实现仅含视频流、音频、串口、HID 功能的精简版 KVM 主机软件 |
 | 参考实现 | `../Openterface_QT`（Qt6/C++，Windows/Linux）、`../Openterface_QT/third_party/Openterface_Core` |
 | Core 基线 | `third_party/Openterface_Core` master @ `599931189fe50b8d1fdfd6ecbe71e1ebc0345fde` |
 | 目标平台 | Windows、Linux、macOS（三平台并行） |
@@ -22,19 +22,21 @@
 | D2 | 视频采集使用三平台原生后端（Windows: Media Foundation；Linux: V4L2；macOS: AVFoundation），不引入 FFmpeg/GStreamer |
 | D3 | 保留视频芯片 HID 配置（检测、寄存器读写、启动初始化、输入状态轮询）与 USB host/target 模式切换 |
 | D4 | Windows / Linux / macOS 三平台并行开发与验证 |
+| D5 | 保留音频播放（target 音频→主机扬声器回环），与视频一致使用三平台原生音频后端，不做主机→target 麦克风直通 |
 
 ### 1.2 范围内功能
 
 - **视频**：UVC 采集（优先 MJPEG 1920x1080@30，回退 720p30 / YUYV）、解码、显示、全屏、宽高比保持、无信号提示、断线重连
+- **音频**：设备 UAC 音频输入（target 音频）→ 主机默认扬声器回环播放；格式协商与必要的重采样/声道转换；音量滑块与静音、切换时淡入淡出防爆音；音频设备枚举/匹配与热插拔重连
 - **串口**：设备枚举与匹配、CH9329 / CH32V208 识别、波特率处理、DTR 控制、读线程与粘包解析、串口热插拔重连
 - **HID**：视频芯片 HID feature report 传输（三平台原生/封装）、芯片检测、寄存器读写（`op_video_chip_controller_*`）、启动初始化（GPIO0/SPDIFOUT 同步，否则视频黑帧）、视频输入状态轮询（HDMI 连接/分辨率/帧率）
 - **输入**：键盘（物理键→HID、修饰键、自动重复、失焦释放）、鼠标绝对模式（窗口坐标→0..4096）、鼠标相对模式（指针锁定）、按钮/滚轮；主机按键映射到 Core 输入包构建
 - **USB 模式**：host/target 切换与状态（CH32V208 串口 0x17；MS21xx HID 寄存器；CH9329 路径按现有实现验证）
-- **会话**：连接状态机、热插拔检测（轮询 + 去抖）、重连、基础 UI（视频窗口 + 精简状态栏/切换控件）
+- **会话**：连接状态机、热插拔检测（轮询 + 去抖）、重连、基础 UI（视频窗口 + 精简状态栏/切换控件 + 音量/静音）
 
 ### 1.3 非目标（本阶段不做）
 
-- 音频采集/播放/麦克风直通
+- 主机→target 麦克风直通、录音/音频文件输出、音效处理
 - 固件刷写、自定义 EDID 编辑、工厂复位
 - 脚本/宏引擎（Core 宏解析 API 保留可用，不做 UI/执行器）
 - MCP/本地服务、AI 聊天、录制/截图
@@ -52,6 +54,8 @@
 | KVM-GO（Gen3） | 复合 `345F:2132`（HID+Camera+Audio）+ 串口 `1A86:FE0C` | MS2130S | CH32V208 | 串口与视频可能不在同一 USB 端口链 |
 | V3 | 复合 `345F:2109`（HID+Camera+Audio）+ 串口 `1A86:FE0C` | MS2109S | CH32V208 | 寄存器映射按 MS2109S |
 
+音频说明：三款设备的音频接口都在视频复合设备内（UAC），主机侧表现为 USB 音频输入设备（旧实现按设备描述含 `Openterface` 且配合端口链匹配，见 `../Openterface_QT/host/audiomanager.cpp`）。Core 仅有 `OP_CAPABILITY_AUDIO_CAPTURE`、`OP_DEVICE_IF_AUDIO` 与 `audio_path` 字段，没有音频 I/O 实现，需由 Rust 前端完整实现。
+
 代号与 Core 对应：`op_profile_find_by_id("mini-kvm" / "kvm-go" / "kvm-go-gen3" / "kvm-go-v3")`，详见 `../Openterface_QT/third_party/Openterface_Core/src/profile/profile.c`。
 
 已知串口规则（来自 Core `serial_chip_types.h`）：
@@ -68,7 +72,7 @@
 ```
 ┌──────────────────────────────────────────────────────────────┐
 │ app (eframe/egui + wgpu)                                     │
-│   视频显示 · 状态栏 · USB 切换 · 全屏 · 指针捕获开关          │
+│   视频显示 · 音量/静音 · 状态栏 · USB 切换 · 全屏 · 指针捕获  │
 └───────────────┬──────────────────────────────────────────────┘
                 │ 事件/状态（channel）
 ┌───────────────▼──────────────┐   ┌───────────────────────────┐
@@ -77,11 +81,13 @@
 │  重连/去抖 · 状态轮询 · USB  │   │ 输入包（键盘/鼠标/媒体键） │
 └───────┬───────────┬──────────┘   └─────────────┬─────────────┘
         │           │                            │
-┌───────▼─────┐ ┌───▼──────────┐        ┌────────▼─────────┐
-│ video       │ │ platform     │        │ core（Rust 封装） │
-│ 原生后端     │ │ 枚举/匹配    │        │ core-sys FFI      │
-│ MF/V4L2/AVF │ │ HID/串口后端 │◄──────►│ Openterface_Core  │
-└─────────────┘ └──────────────┘        └──────────────────┘
+┌───────▼─────┐ ┌───▼──────────┐   ┌────────────┐ │ ┌──────────────────┐
+│ video       │ │ platform     │   │ audio      │ │ │ core（Rust 封装） │
+│ 原生后端     │ │ 枚举/匹配    │   │ UAC采集→   │ └►│ core-sys FFI      │
+│ MF/V4L2/AVF │ │ HID/串口/音频│◄─►│ 扬声器回环  │   │ Openterface_Core  │
+│             │ │ 后端         │   │ WASAPI/ALSA│   └──────────────────┘
+└─────────────┘ └──────────────┘   │ /CoreAudio │
+                                   └────────────┘
 ```
 
 ### 3.2 Cargo workspace 布局
@@ -98,7 +104,8 @@ Openterface_Rust/
 │   │   src/{linux,windows,macos}.rs + match_rules.rs（纯逻辑）
 │   ├── input/                  # 键鼠事件→HID usage→Core 包构建；坐标映射
 │   ├── video/                  # VideoSource trait + 帧管道；v4l2/windows_mac/macos_avf
-│   ├── kvm/                    # Session 状态机、芯片/串口/视频编排、USB 模式
+│   ├── audio/                  # AudioSource/AudioSink trait + 音频管道；wasapi/alsa/coreaudio
+│   ├── kvm/                    # Session 状态机、芯片/串口/视频/音频编排、USB 模式
 │   └── app/                    # 可执行文件：egui UI + 诊断子命令 --probe
 ├── docs/
 │   └── Openterface_Rust_Plan.md
@@ -126,6 +133,9 @@ Openterface_Rust/
 | USB 切换 | CH32V208 走串口 0x17（`op_usb_mode_serial_provider`）；MS21xx 走 HID 寄存器（spdifout 位，旧固件阈值 `24081309` 决定 bit 0x10/0x01）；CH9329 路径需在真机验证（旧实现为发命令 + DTR toggle） | `third_party/Openterface_Core/src/usb_mode/*`；`serial/SerialPortManager.cpp:3496-3603` |
 | Linux 重枚举 | USB 重枚举后 hidraw 序号、video 节点、tty 节点都会变；禁止缓存设备路径，必须按 VID/PID + 属性重新枚举；视频切换后需等待约 1500ms | `video/transport/LinuxHIDTransport.cpp`；`host/cameramanager.cpp:261-265` |
 | 热插拔 | 断线时释放 transport（`op_native_transport_release`）并在重连后重新绑定；RTS/DTR 复位前先检查端口存活 | 旧仓库 `docs/Openterface_Core_Integration_Summary.md` §6 |
+| 音频方向 | 仅 target→host：捕获 Openterface UAC 输入设备并播放到主机默认扬声器；不要使用系统默认输入设备，找不到 Openterface 音频设备时保持静音 | `../Openterface_QT/host/audiomanager.cpp:33-98` |
+| 音频格式/防爆音 | 优先输入设备 preferredFormat，其次 48000Hz/2ch/Int16，再退 44100Hz；输出不支持时重采样/转换；启动与设备切换先静音再淡入，断开时淡出；禁止找不到输出设备时崩溃 | `../Openterface_QT/host/audiomanager.cpp:592-735`、`host/audiothread.cpp` |
+| 音频关闭安全 | 旧实现退出时曾出现音频对象跨线程销毁崩溃（强制 terminate/泄漏规避）；Rust 侧音频线程单一所有者，Drop 顺序先停流再释放设备句柄，不跨线程销毁 | `../Openterface_QT/host/audiothread.cpp:42-84` |
 
 ### 3.5 平台实现矩阵（三平台并行）
 
@@ -137,10 +147,32 @@ Openterface_Rust/
 | 视频采集 | MF `IMFSourceReader`；协商 MJPG（1920x1080@30）→回退 1280x720@30 / YUYV / NV12；解复用错误处理 | V4L2 ioctl mmap streaming（`v4l` crate 或 `nix` 直调）；`V4L2_PIX_FMT_MJPEG` 优先，YUYV 回退；`poll` 超时 | `objc2-av-foundation`：`AVCaptureSession` + `AVCaptureVideoDataOutput`（BGRA 或逐帧 MJPEG）；GCD 队列 |
 | 解码/转换 | MJPG 用纯 Rust `zune-jpeg`（或 `turbojpeg` 绑定，实测后定）；YUYV/NV12→RGB 用 SIMD | 同左 | AVFoundation 直接输出 BGRA（可省解码） |
 | 渲染 | `eframe/egui`（wgpu）：视频帧上传纹理、等比缩放/黑边、全屏 | 同左（X11/Wayland） | 同左（Metal via wgpu） |
+| 音频枚举/匹配 | WASAPI `IMMDeviceEnumerator`/`IMMDevice`：按 endpoint 属性、设备实例 ID（USB VID/PID 或容器 ID，必要时 friendly name 含 `Openterface`）匹配；默认渲染端点作输出 | ALSA（`alsa` crate）或 Pulse/PipeWire：按 `/proc/asound/card*/usb` 的 VID/PID + PCM 名称匹配 Openterface；输出走 default/PipeWire sink | CoreAudio HAL（`objc2-core-audio`/AudioUnit）：枚举 USB 音频设备，按名称 + IOKit VID/PID 映射；输出用系统默认输出设备 |
+| 音频采集/播放 | WASAPI shared mode（`IAudioClient` + `IAudioCaptureClient`/`IAudioRenderClient`），`windows` crate | ALSA PCM 捕获 + 播放双句柄线程（或 libpulse 绑定）；用户需在 `audio` 组 | CoreAudio AudioUnit/HAL 回调（实时线程只拷贝、不分配）；需麦克风 TCC 权限与 `NSMicrophoneUsageDescription` |
 | 键鼠捕获 | winit 窗口事件 + 指针锁定 `CursorGrabMode::Locked` + `DeviceEvent::MouseMotion` | 同左；Wayland 指针锁定能力实测，不可用回退绝对模式 | 同左；窗口内事件无需辅助功能权限；Command→GUI 修饰键 |
 | 权限/打包 | 无额外驱动（CH340 异常时提示装驱动）；zip/安装包 | udev 规则（hidraw/video/tty）；deb/AppImage | 必须 `.app` bundle + `NSCameraUsageDescription`；ad-hoc/正式签名与公证 |
 
 产品 UI 选型：`eframe/egui`（逻辑 UI 轻量，全屏与纹理上传简单）；平台事件可用 `eframe` 自带 `winit` 接入键盘/指针锁定。
+
+### 3.6 音频链路设计
+
+```
+Openterface UAC 输入（target 音频）
+  → 采集线程（原生后端，preferredFormat 或 48kHz/2ch/Int16 回退 44.1kHz）
+  → 有界环形缓冲（目标缓冲 40–80ms）
+  → 音量增益 / 静音 / 淡入淡出
+  → 格式转换（必要时重采样、声道映射）
+  → 输出线程（主机默认扬声器）
+```
+
+要点：
+
+- 仅做 target→host 回环播放：不混音、不录音、不做主机→target 麦克风直通；找不到 Openterface 音频输入设备时保持静音并上报状态，绝不退回系统默认麦克风。
+- 音频生命周期独立于视频/串口：设备热插拔时淡出→停流→释放句柄，重新出现后重开；音频故障不影响视频与键鼠控制。
+- 欠载补静音避免断流/爆音；缓冲设上限防止延迟膨胀；UI 提供音量滑块（0–100%）与静音开关，首次连接默认静音后淡入。
+- 关闭顺序有严格约束：由音频线程单一所有者负责停流与释放设备句柄，避免旧 Qt 实现里跨线程销毁导致的退出崩溃（见 §3.4）。
+- macOS 采集 USB 音频会触发麦克风 TCC 授权：`.app` 的 `Info.plist` 需同时包含 `NSCameraUsageDescription` 与 `NSMicrophoneUsageDescription`；拒绝授权时仅音频静音，不影响视频与控制。
+- Core 无音频协议实现，`audio` crate 独立完成；Core 侧仅使用 `OP_CAPABILITY_AUDIO_CAPTURE` 与 `DeviceInfo.audio_path` 做能力描述。
 
 ---
 
@@ -149,15 +181,16 @@ Openterface_Rust/
 ### 4.1 分层
 
 1. **单元测试（`cargo test`，三平台 CI 必跑）**
-   - 协议/包体 golden 字节、checksum 只追加一次、输入映射表、设备匹配规则表、坐标映射、串口接收裁剪容错、芯片检测规则、USB 模式状态、视频格式协商决策表、帧队列丢旧帧行为
+   - 协议/包体 golden 字节、checksum 只追加一次、输入映射表、设备匹配规则表、坐标映射、串口接收裁剪容错、芯片检测规则、USB 模式状态、视频格式协商决策表、帧队列丢旧帧行为、音频格式协商决策表、环形缓冲欠载/溢出、增益与淡入曲线
 2. **集成测试（mock/进程内假设备，三平台 CI 必跑）**
    - `MockHidBackend`：实现 vtable，内存寄存器表 + 预设响应；跑 Core `op_video_chip_controller_*` / `op_usb_mode_*` / `op_video_status_poller_*`，逐字节比对 HID feature 请求序列
    - `MockSerialEndpoint`：记录写入字节、注入响应（键盘回显、GET_INFO、USB_SWITCH、粘包、坏校验）；跑 Core transport + 输入包 + 接收解析全链路
    - `FakeVideoSource`：固定 MJPEG 帧序列/丢帧/断线；测帧管道、重连
+   - `FakeAudioSource`/`FakeAudioSink`：生成正弦测试音，验证采集→缓冲→增益→转换→输出字节流、欠载静音、淡入淡出包络、设备移除/重连
    - `Session` 状态机：假后端注入断线/重连/延迟，验证去抖、释放与重绑顺序
 3. **真机测试（本地、opt-in，不阻塞 CI）**
    - `#[ignore]` + 环境变量（如 `OPF_LIVE_SERIAL=COM3`、`OPF_LIVE_HID_...`），参考旧仓库 `tests/core_integration/tst_target_status_live.cpp` 的手动工具模式
-   - 每阶段验收表 + Phase 7 全设备矩阵
+   - 每阶段验收表 + Phase 8 全设备矩阵
 4. **Golden 向量来源（从旧仓库移植到 `tests/fixtures/`）**
    - `../Openterface_QT/tests/core_integration/tst_input_adapter.cpp`（28 例）
    - `tst_protocol_adapter.cpp`（23 例）
@@ -167,6 +200,7 @@ Openterface_Rust/
    - `tst_serial_transport.cpp`（14 例）
    - `tst_core_watchdog.cpp`（8 例，可选，watchdog 属后续）
    - 旧测试文件保持只读参考，不在旧仓库修改
+   - 音频无既有测试可移植，在 `tests/fixtures/` 新增正弦波/静音 PCM 样例与期望输出 hash，作为音频管道 golden
 
 ### 4.2 测试矩阵（按阶段累计）
 
@@ -176,10 +210,11 @@ Openterface_Rust/
 | P1 | 输入包 golden、解析裁剪、芯片识别、波特率规则 | 串口收发 + 键鼠包 + GET_INFO | Win/Linux target 收到键盘/鼠标；macOS 串口读写 |
 | P2 | 匹配规则 fixture、芯片检测、USB 模式分支 | HID 寄存器序列 golden、USB 切换 mock | 三平台三设备：检测/寄存器/状态/USB 切换 |
 | P3 | 格式协商、MJPEG 解码 golden、帧队列丢弃 | FakeVideoSource 帧管道/断线重连 | 三平台三设备 1080p30 显示、HDMI 拔插、重连 |
-| P4 | 键位表 golden、绝对坐标边界、鼠标增量和分片 | 输入→包→mock 串口全链路 | 三平台 target 键鼠操作（含组合键、失焦释放、捕获切换） |
-| P5 | 会话状态机、去抖/重连时序 | 假设备注入拔插、释放/重绑 | 三平台运行中拔插恢复、USB 切换 |
-| P6 | — | — | 三平台 CI 产物安装/启动 |
-| P7 | — | — | 全设备×全系统矩阵、延迟/CPU/长稳测试 |
+| P4 | 音频格式协商、环形缓冲欠载/溢出、增益/淡入淡出包络、音频设备匹配 | FakeAudioSource/Sink 正弦波回环、格式转换 golden、设备移除/重连 | 三平台三设备：target 音频可听、无声不爆音、静音/音量、热插拔恢复 |
+| P5 | 键位表 golden、绝对坐标边界、鼠标增量和分片 | 输入→包→mock 串口全链路 | 三平台 target 键鼠操作（含组合键、失焦释放、捕获切换） |
+| P6 | 会话状态机、去抖/重连时序 | 假设备注入拔插、释放/重绑 | 三平台运行中拔插恢复、USB 切换 |
+| P7 | — | — | 三平台 CI 产物安装/启动 |
+| P8 | — | — | 全设备×全系统矩阵、延迟/CPU/长稳测试 |
 
 ---
 
@@ -232,7 +267,7 @@ Openterface_Rust/
 **验收标准**
 - 三平台编译+单测+集成通过
 - Windows/Linux 真机上 target 能收到键盘输入和鼠标移动/点击
-- 串口断线后能检测并报告 Disconnected（重连在 Phase 5 完整化）
+- 串口断线后能检测并报告 Disconnected（重连在 Phase 6 完整化）
 
 ---
 
@@ -285,7 +320,31 @@ Openterface_Rust/
 
 ---
 
-### Phase 4 — 键鼠输入捕获与映射
+### Phase 4 — 三平台原生音频链路（并行）
+
+**目标**：三平台完成 target 音频捕获→主机默认扬声器回环播放，带音量/静音与热插拔恢复。
+
+**代码改动**
+- [ ] `audio`：`AudioSource`/`AudioSink` trait、`AudioFormat`（采样率/声道/样本格式）、有界环形缓冲（目标缓冲 40–80ms）、增益/静音/淡入淡出、格式协商、必要的重采样（`rubato`）与声道映射
+- [ ] Windows：WASAPI shared mode（`windows` crate：`IMMDeviceEnumerator`、`IMMDevice`、`IAudioClient`、`IAudioCaptureClient`/`IAudioRenderClient`）；匹配 Openterface 输入端点 + 系统默认渲染端点
+- [ ] Linux：ALSA PCM（`alsa` crate）捕获与播放线程；用 `/proc/asound/card*/usb` 与 sysfs 匹配 Openterface USB 音频；在 PulseAudio/PipeWire 环境下验证（必要时补 libpulse/PipeWire 路径）；audio 组权限说明
+- [ ] macOS：CoreAudio HAL/AudioUnit（`objc2-core-audio`/AudioUnit），枚举并匹配 USB 音频设备（名称 + IOKit VID/PID）、使用系统默认输出设备；麦克风 TCC 权限请求与拒绝降级；`Info.plist` 增加 `NSMicrophoneUsageDescription`
+- [ ] `kvm`：音频会话生命周期（连接/断开/设备切换）、状态上报（audio_ok / 静音 / 权限不足）；与视频/串口故障解耦
+- [ ] `app`：音量滑块 + 静音开关 + 音频状态提示
+
+**测试**
+- [ ] 单元：格式协商决策表（preferred → 48kHz/2ch/Int16 → 44.1kHz 回退 → 重采样）；环形缓冲欠载补静音/溢出丢帧；增益与淡入淡出包络；三平台音频设备匹配规则 fixture
+- [ ] 集成：`FakeAudioSource`/`FakeAudioSink` 正弦测试音回环输出期望 hash golden；48kHz 立体声→44.1kHz/单声道转换 golden；设备移除→淡出→停流→重连状态机；静音开关零输出
+- [ ] 真机（三平台 × 三设备）：target 播放声音→主机默认扬声器输出；连接/切换/断开无爆音；静音与音量生效；音频设备拔插恢复；macOS 首次授权与拒绝授权两条路径
+
+**验收标准**
+- 三平台真机 target 音频正常回环到默认扬声器，无可闻爆音、无明显断流
+- 找不到 Openterface 音频设备时保持静音，且不影响视频与键鼠；退出无崩溃、无音频线程挂起
+- 音频链路延迟目标 ≤ 100ms（记录实测值）
+
+---
+
+### Phase 5 — 键鼠输入捕获与映射
 
 **目标**：窗口内键鼠操作通过 Core 包正确控制 target。
 
@@ -307,36 +366,36 @@ Openterface_Rust/
 
 ---
 
-### Phase 5 — 会话编排、热插拔与基础 UI
+### Phase 6 — 会话编排、热插拔与基础 UI
 
 **目标**：完整会话生命周期与热插拔恢复，提供日常可用的精简 UI。
 
 **代码改动**
 - [ ] `kvm` `Session` 状态机：Discovering→Opening→Initializing→Ready→Reconnecting→Disconnected；错误分类与重试；去抖（Linux USB 重枚举 ≥1500ms，其他 300–500ms）
-- [ ] 热插拔：统一 1s 轮询（HID/串口/摄像头），diff 触发事件；断开时释放 Core transport（`op_native_transport_release`）与 session/controller；重连后重新枚举、重新绑定、重跑启动初始化；避免 RTS/DTR 在海量错误时复位风暴
-- [ ] `app` UI：视频窗口；精简工具栏（连接状态、设备名/代际、USB host/target 切换、全屏、鼠标捕获）；状态栏（HDMI 连接/分辨率、芯片、固件版本、串口/视频状态）；错误横幅
+- [ ] 热插拔：统一 1s 轮询（HID/串口/摄像头/音频），diff 触发事件；断开时释放 Core transport（`op_native_transport_release`）与 session/controller；重连后重新枚举、重新绑定、重跑启动初始化；避免 RTS/DTR 在海量错误时复位风暴
+- [ ] `app` UI：视频窗口；精简工具栏（连接状态、设备名/代际、USB host/target 切换、全屏、鼠标捕获、音量滑块/静音）；状态栏（HDMI 连接/分辨率、芯片、固件版本、串口/视频/音频状态）；错误横幅
 - [ ] 多设备：枚举到多个设备时允许选择（不实现完整 Windows 端口链/多户唯一配对，先按设备列表选择；限制写入 README/计划）
 
 **测试**
 - [ ] 单元：状态机转换表全覆盖；去抖计时逻辑；重连顺序断言（关闭顺序/重绑顺序/无重复打开串口）
-- [ ] 集成：假后端注入“仅视频断开 / 仅串口断开 / 整体拔出再插入 / 初始化失败”等场景，断言事件序列与最终状态
+- [ ] 集成：假后端注入“仅视频断开 / 仅串口断开 / 仅音频断开 / 整体拔出再插入 / 初始化失败”等场景，断言事件序列与最终状态
 - [ ] 真机：三平台运行中拔插 USB、拔插 HDMI、切换 USB host/target，UI 状态与实际一致
 
 **验收标准**
-- 三平台运行 30 分钟无卡死/泄漏式重试；拔插后自动恢复视频与控制
+- 三平台运行 30 分钟无卡死/泄漏式重试；拔插后自动恢复视频、音频与控制
 - 串口始终单句柄打开；无 DTR/RTS 复位循环
 - 基础 UI 可完成全部核心操作
 
 ---
 
-### Phase 6 — 三平台打包与 CI
+### Phase 7 — 三平台打包与 CI
 
 **目标**：三平台 CI 自动构建测试并产出可分发产物。
 
 **代码改动**
 - [ ] `.github/workflows/ci.yml`：矩阵 `windows-latest`、`ubuntu-22.04`、`macos-14`；`submodules: recursive`；Rust stable；`cargo fmt --check`、`clippy -D warnings`、`test`、`build --release`
-- [ ] Linux 打包：udev 规则文件（hidraw/video/ttyACM）、deb（`cargo-deb`）、AppImage 或 tar.gz；安装说明（dialout/uucp）
-- [ ] macOS 打包：`.app` bundle 脚本（`Info.plist` 含 `NSCameraUsageDescription`、版本号）、ad-hoc 签名（分发时再考虑 Developer ID 公证）
+- [ ] Linux 打包：udev 规则文件（hidraw/video/ttyACM）、deb（`cargo-deb`）、AppImage 或 tar.gz；安装说明（dialout/uucp 与 audio 组权限）
+- [ ] macOS 打包：`.app` bundle 脚本（`Info.plist` 含 `NSCameraUsageDescription`、`NSMicrophoneUsageDescription`、版本号）、ad-hoc 签名（分发时再考虑 Developer ID 公证）
 - [ ] Windows 打包：portable zip（release exe + README）；CH340 驱动提示文案
 - [ ] 版本信息：`op_core_version()` 与 app 版本写入状态/About 与 `--version`
 
@@ -349,7 +408,7 @@ Openterface_Rust/
 
 ---
 
-### Phase 7 — 全设备真机矩阵验收与性能/稳定性
+### Phase 8 — 全设备真机矩阵验收与性能/稳定性
 
 **目标**：完成支持矩阵的系统性验收，整理已知限制。
 
@@ -360,12 +419,13 @@ Openterface_Rust/
 | 设备 | Mini-KVM、KVM-GO、V3（每类至少一台真机） |
 | 主机系统 | Windows 10/11 x64、Ubuntu 22.04/24.04（X11 + Wayland）、macOS 13/14（Intel/Apple Silicon 视可用） |
 | Target 系统 | Windows、Ubuntu、macOS |
-| 场景 | 键鼠控制、视频显示、HDMI 拔插、USB 拔插、USB host/target 切换、全屏、指针捕获、1 小时长稳、20 次热插拔循环 |
+| 场景 | 键鼠控制、视频显示、音频回环/静音/音量、HDMI 拔插、USB 拔插、USB host/target 切换、全屏、指针捕获、1 小时长稳、20 次热插拔循环 |
 
 **性能/稳定性指标**
 - [ ] 1080p30 采集→显示延迟记录（目标 ≤100ms 典型）
-- [ ] CPU 占用记录（软解 MJPG 1080p30 三平台基线）
-- [ ] 内存无持续增长（1 小时 soak）
+- [ ] 音频链路延迟与欠载统计记录（目标 ≤100ms 典型，长稳无连续爆音/断流）
+- [ ] CPU 占用记录（软解 MJPG 1080p30 + 音频回环，三平台基线）
+- [ ] 内存无持续增长（1 小时 soak，含视频/音频/输入同时运行）
 - [ ] 热插拔 20 循环全部恢复或给出可复现缺陷记录
 
 **交付物**
@@ -374,7 +434,7 @@ Openterface_Rust/
 
 ---
 
-## 6. 待验证清单（Spike，Phase 0–3 逐项关闭）
+## 6. 待验证清单（Spike，Phase 0–4 逐项关闭）
 
 | 编号 | 待验证项 | 影响 | 验证阶段 | 结论 |
 |---|---|---|---|---|
@@ -389,10 +449,15 @@ Openterface_Rust/
 | S9 | 芯片 HID 启动初始化最小序列（GPIO0 读→SPDIFOUT 同步；避免黑帧）在三设备三平台的行为 | 视频可用性 | P2/P3 | 待验证 |
 | S10 | CH9329 USB 切换（命令 + DTR）与 Core `op_usb_mode_*` 的衔接（Core 仅 CH32V208/MS21xx provider） | USB 切换 | P2 | 待验证 |
 | S11 | CH9329 9600/115200 探测与切换命令序列在三设备上的实际波特率 | 串口连接 | P1 | 待验证 |
-| S12 | Wayland 下 winit 指针锁定/相对移动可用性，不可用时的回退 | 输入 | P4 | 待验证 |
-| S13 | KVM-GO 串口与复合设备跨 USB 端口链时的匹配（不依赖端口链的 VID/PID 匹配是否足够） | 多设备/复插 | P2/P5 | 待验证 |
+| S12 | Wayland 下 winit 指针锁定/相对移动可用性，不可用时的回退 | 输入 | P5 | 待验证 |
+| S13 | KVM-GO 串口与复合设备跨 USB 端口链时的匹配（不依赖端口链的 VID/PID 匹配是否足够） | 多设备/复插 | P2/P6 | 待验证 |
 | S14 | `egui/wgpu` 在 Linux/X11+Wayland 与 macOS 的构建/运行依赖与性能 | UI | P0/P3 | 待验证 |
 | S15 | Windows 串口独占/打开参数、DTR 行为与旧实现对齐 | 串口 | P1 | 待验证 |
+| S16 | Windows WASAPI 端点与 Openterface USB 音频设备匹配（endpoint/实例 ID 是否可得 VID/PID，否则按名称）、shared-mode 格式 | Windows 音频 | P0/P4 | 待验证 |
+| S17 | Linux 音频后端选型与 PulseAudio/PipeWire 环境下设备匹配（ALSA 名/card 号/`/proc/asound` VID/PID）、`audio` 组权限 | Linux 音频 | P0/P4 | 待验证 |
+| S18 | macOS CoreAudio USB 音频设备枚举/匹配 + 麦克风 TCC 权限（`NSMicrophoneUsageDescription`、拒绝授权降级） | macOS 音频 | P0/P4 | 待验证 |
+| S19 | 三平台 UAC 输入/输出实际格式与差异（采样率/声道/位深），是否必须重采样/声道转换 | 音频格式 | P4 | 待验证 |
+| S20 | 音频热插拔、输出设备切换、退出时的无爆音/无崩溃实现（实时线程安全、单一所有者关闭） | 音频稳定性 | P4 | 待验证 |
 
 ---
 
@@ -405,6 +470,7 @@ Openterface_Rust/
 | 热插拔/重枚举竞态（尤其 Linux 和 Windows 串口） | 中/高 | 单一会话状态机 + 串行化设备操作；释放/重绑顺序测试；去抖与 1500ms Linux 等待 |
 | HID feature report 平台差异导致寄存器读写失败 | 中/高 | 直接复用旧实现已验证的打开参数；mock 测试先锁定报文序列；失败降级策略 |
 | 软件解码性能不足 | 中/中 | P3 实测；必要时换 turbojpeg/SIMD 或 GPU shader YUV→RGB |
+| 音频设备匹配/权限差异、爆音或退出崩溃 | 中/中 | P0/P4 先做三平台音频 spike；有界缓冲 + 淡入淡出 + 欠载补静音；音频线程单一所有者关闭；FakeAudio 测试覆盖欠载/断开/重采样 |
 | Core 为 C ABI，FFI 生命周期/panic 问题 | 低/高 | 所有回调 `catch_unwind`；RAII 封装 destroy；不跨边界持有 Rust 引用 |
 | 三平台并行导致 CI/环境问题 | 中/中 | CI 从 Phase 0 就跑三平台矩阵；平台差异写入 `docs/platform-notes.md` |
 
@@ -416,7 +482,8 @@ Openterface_Rust/
 - [ ] Phase 1 — 串口链路与输入包
 - [ ] Phase 2 — 设备发现、匹配、芯片 HID、USB 模式
 - [ ] Phase 3 — 三平台原生视频采集与显示
-- [ ] Phase 4 — 键鼠输入捕获与映射
-- [ ] Phase 5 — 会话编排、热插拔、基础 UI
-- [ ] Phase 6 — 三平台打包与 CI
-- [ ] Phase 7 — 全设备真机矩阵验收与性能/稳定性
+- [ ] Phase 4 — 三平台原生音频链路
+- [ ] Phase 5 — 键鼠输入捕获与映射
+- [ ] Phase 6 — 会话编排、热插拔、基础 UI
+- [ ] Phase 7 — 三平台打包与 CI
+- [ ] Phase 8 — 全设备真机矩阵验收与性能/稳定性
