@@ -1,0 +1,422 @@
+# Openterface_Rust 精简版跨平台 KVM 计划方案
+
+| 项目 | 内容 |
+|---|---|
+| 目标 | 用 Rust + Openterface_Core 实现仅含视频流、串口、HID 功能的精简版 KVM 主机软件 |
+| 参考实现 | `../Openterface_QT`（Qt6/C++，Windows/Linux）、`../Openterface_QT/third_party/Openterface_Core` |
+| Core 基线 | `third_party/Openterface_Core` master @ `599931189fe50b8d1fdfd6ecbe71e1ebc0345fde` |
+| 目标平台 | Windows、Linux、macOS（三平台并行） |
+| 支持设备 | Mini-KVM（Gen1）、KVM-GO（Gen3）、V3 |
+| 更新日期 | 2026-12-16 |
+| 状态 | 计划中（Phase 0 未开始） |
+
+---
+
+## 1. 范围与决策
+
+### 1.1 已确认的决策（2026-12-16）
+
+| 编号 | 决策 |
+|---|---|
+| D1 | 一次性支持 Mini-KVM / KVM-GO / V3 三种设备代际 |
+| D2 | 视频采集使用三平台原生后端（Windows: Media Foundation；Linux: V4L2；macOS: AVFoundation），不引入 FFmpeg/GStreamer |
+| D3 | 保留视频芯片 HID 配置（检测、寄存器读写、启动初始化、输入状态轮询）与 USB host/target 模式切换 |
+| D4 | Windows / Linux / macOS 三平台并行开发与验证 |
+
+### 1.2 范围内功能
+
+- **视频**：UVC 采集（优先 MJPEG 1920x1080@30，回退 720p30 / YUYV）、解码、显示、全屏、宽高比保持、无信号提示、断线重连
+- **串口**：设备枚举与匹配、CH9329 / CH32V208 识别、波特率处理、DTR 控制、读线程与粘包解析、串口热插拔重连
+- **HID**：视频芯片 HID feature report 传输（三平台原生/封装）、芯片检测、寄存器读写（`op_video_chip_controller_*`）、启动初始化（GPIO0/SPDIFOUT 同步，否则视频黑帧）、视频输入状态轮询（HDMI 连接/分辨率/帧率）
+- **输入**：键盘（物理键→HID、修饰键、自动重复、失焦释放）、鼠标绝对模式（窗口坐标→0..4096）、鼠标相对模式（指针锁定）、按钮/滚轮；主机按键映射到 Core 输入包构建
+- **USB 模式**：host/target 切换与状态（CH32V208 串口 0x17；MS21xx HID 寄存器；CH9329 路径按现有实现验证）
+- **会话**：连接状态机、热插拔检测（轮询 + 去抖）、重连、基础 UI（视频窗口 + 精简状态栏/切换控件）
+
+### 1.3 非目标（本阶段不做）
+
+- 音频采集/播放/麦克风直通
+- 固件刷写、自定义 EDID 编辑、工厂复位
+- 脚本/宏引擎（Core 宏解析 API 保留可用，不做 UI/执行器）
+- MCP/本地服务、AI 聊天、录制/截图
+- KeyMod 设备支持（Core profile 已有，后续可扩）
+- 多语言 UI、复杂设置页、安卓/移动端
+- 硬件解码（CUDA/QSV/VideoToolbox）——先做软件解码并测量性能，不满足再评估
+
+---
+
+## 2. 设备矩阵
+
+| 设备 | USB 标识 | 视频芯片 | 串口芯片 | 备注 |
+|---|---|---|---|---|
+| Mini-KVM（Gen1） | 复合 `534D:2109`（HID+Camera+Audio）+ 串口 `1A86:7523` | MS2109 | CH9329 | 串口独立端口；芯片 HID 在视频复合设备内 |
+| KVM-GO（Gen3） | 复合 `345F:2132`（HID+Camera+Audio）+ 串口 `1A86:FE0C` | MS2130S | CH32V208 | 串口与视频可能不在同一 USB 端口链 |
+| V3 | 复合 `345F:2109`（HID+Camera+Audio）+ 串口 `1A86:FE0C` | MS2109S | CH32V208 | 寄存器映射按 MS2109S |
+
+代号与 Core 对应：`op_profile_find_by_id("mini-kvm" / "kvm-go" / "kvm-go-gen3" / "kvm-go-v3")`，详见 `../Openterface_QT/third_party/Openterface_Core/src/profile/profile.c`。
+
+已知串口规则（来自 Core `serial_chip_types.h`）：
+
+- CH9329：默认 9600，支持 9600 / 115200，支持命令式配置
+- CH32V208：仅 115200，不支持命令式配置，支持串口 0x17 USB 切换
+
+---
+
+## 3. 架构与技术选型
+
+### 3.1 总体结构
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ app (eframe/egui + wgpu)                                     │
+│   视频显示 · 状态栏 · USB 切换 · 全屏 · 指针捕获开关          │
+└───────────────┬──────────────────────────────────────────────┘
+                │ 事件/状态（channel）
+┌───────────────▼──────────────┐   ┌───────────────────────────┐
+│ kvm（会话编排）               │   │ input（输入映射）           │
+│  Discover→Open→Init→Ready    │◄──┤ winit KeyCode/Mouse → Core │
+│  重连/去抖 · 状态轮询 · USB  │   │ 输入包（键盘/鼠标/媒体键） │
+└───────┬───────────┬──────────┘   └─────────────┬─────────────┘
+        │           │                            │
+┌───────▼─────┐ ┌───▼──────────┐        ┌────────▼─────────┐
+│ video       │ │ platform     │        │ core（Rust 封装） │
+│ 原生后端     │ │ 枚举/匹配    │        │ core-sys FFI      │
+│ MF/V4L2/AVF │ │ HID/串口后端 │◄──────►│ Openterface_Core  │
+└─────────────┘ └──────────────┘        └──────────────────┘
+```
+
+### 3.2 Cargo workspace 布局
+
+```
+Openterface_Rust/
+├── Cargo.toml                  # workspace
+├── rust-toolchain.toml         # 固定 stable 版本
+├── third_party/Openterface_Core/  # git submodule（固定 SHA）
+├── crates/
+│   ├── core-sys/               # Core C 源编译（cc）+ bindgen 绑定；无业务逻辑
+│   ├── core/                   # 安全封装、DeviceInfo 构造、backend trait 与 vtable 桥接
+│   ├── platform/               # 设备枚举与匹配、HID/串口 OS 实现、热插拔轮询
+│   │   src/{linux,windows,macos}.rs + match_rules.rs（纯逻辑）
+│   ├── input/                  # 键鼠事件→HID usage→Core 包构建；坐标映射
+│   ├── video/                  # VideoSource trait + 帧管道；v4l2/windows_mac/macos_avf
+│   ├── kvm/                    # Session 状态机、芯片/串口/视频编排、USB 模式
+│   └── app/                    # 可执行文件：egui UI + 诊断子命令 --probe
+├── docs/
+│   └── Openterface_Rust_Plan.md
+└── tests/fixtures/             # golden 字节向量、样例 MJPEG 帧
+```
+
+### 3.3 Core FFI 策略
+
+- **构建**：`core-sys/build.rs` 用 `cc` crate 按 `third_party/Openterface_Core/CMakeLists.txt` 的源文件清单编译（11 个核心 C 文件 + native 层 11 个 C 文件），不依赖 cmake；`bindgen` 生成绑定（`--allowlist` 限定 `op_*`/`OP_*`）。
+- **ABI 安全**：所有 C 回调 trampoline 内 `catch_unwind`，禁止 panic 跨 `extern "C"`；Core 分配的内存由 Core 的 release/destroy 函数释放（`op_hid_device_session_destroy`、`op_video_chip_controller_destroy`、`op_native_transport_release` 等）。
+- **后端注册**：Rust 构造静态 `op_platform_backends_t`（`op_platform_hid_backend_t` + `op_platform_serial_backend_t`），在 `main` 最早阶段调用 `op_core_register_platform_backends`（参考 `../Openterface_QT/core/qt_platform_backend.cpp`）。
+- **包体/校验规则**：与 Core 一致，直接用 `op_input_build_*` 返回的完整包（含末尾 checksum）发送，**禁止二次追加 checksum**（参考 `../Openterface_QT/target/InputAdapter.cpp` 的 body 封装与发送层契约；Rust 侧以“构建即完整包”为单一规则并用测试锁死）。
+- **串口 transport**：注册后端后通过 `op_native_transport_init_serial` 初始化 `op_transport_t`，收发走 `op_transport_write/read`；Core 的 serial backend 只有 open/close/read/write，波特率切换、DTR、热插拔重连、读线程由 Rust 前端实现（`native_entry.c` 的 control 返回 NOT_SUPPORTED）。
+
+### 3.4 关键约束与已知坑（来自现有实现，实施时必须遵守）
+
+| 主题 | 约束 | 依据 |
+|---|---|---|
+| 启动初始化 | 必须打开芯片 HID 并完成初始化（读 GPIO0→同步 SPDIFOUT），否则采集设备出合法但全黑的帧 | `../Openterface_QT/main.cpp:403`；`../Openterface_QT/video/videohid.cpp` `VideoHid::start()` |
+| Windows HID 打开 | 必须 `GENERIC_READ` + `FILE_FLAG_OVERLAPPED`，只请求读权限；feature 请求失败时按 report id 0x00/0x01 回退重试 | `../Openterface_QT/core/qt_hid_context.cpp:35` |
+| 串口 DTR | 打开后关闭 DTR，避免 CH9329/CH340 被复位/误动作；USB 切换时按现有流程操作 DTR | `../Openterface_QT/serial/SerialPortManager.cpp:2398,3496` |
+| 串口独占 | Windows 串口独占，进程内保证唯一句柄，Core transport 复用该句柄，不二次打开 | `docs/Openterface_Core_Integration_Summary.md`（旧仓库） |
+| 包校验 | 发送层只追加一次 checksum；`op_ch9329_parse_packet` 要求长度严格相等，接收层按 header len 裁剪并保留“校验错仍可用 / 忽略尾随字节”的容错 | 旧仓库 `serial/ProtocolAdapter.cpp`、`tests/core_integration/tst_protocol_adapter.cpp` |
+| 芯片检测 | `op_video_chip_detect_from_device` 优先 `chip_hint`，否则按 VID/PID 或 hid_path 中的 `345F:2132`→MS2130S、`345F:2109`→MS2109S、`534D:2109`→MS2109；构造 DeviceInfo 时必须正确填 `vendor_id/product_id/chip_hint/protocol_flags/capabilities/hid_path/serial_path/camera_path` | `third_party/Openterface_Core/src/chip/chip_detector.c` |
+| USB 切换 | CH32V208 走串口 0x17（`op_usb_mode_serial_provider`）；MS21xx 走 HID 寄存器（spdifout 位，旧固件阈值 `24081309` 决定 bit 0x10/0x01）；CH9329 路径需在真机验证（旧实现为发命令 + DTR toggle） | `third_party/Openterface_Core/src/usb_mode/*`；`serial/SerialPortManager.cpp:3496-3603` |
+| Linux 重枚举 | USB 重枚举后 hidraw 序号、video 节点、tty 节点都会变；禁止缓存设备路径，必须按 VID/PID + 属性重新枚举；视频切换后需等待约 1500ms | `video/transport/LinuxHIDTransport.cpp`；`host/cameramanager.cpp:261-265` |
+| 热插拔 | 断线时释放 transport（`op_native_transport_release`）并在重连后重新绑定；RTS/DTR 复位前先检查端口存活 | 旧仓库 `docs/Openterface_Core_Integration_Summary.md` §6 |
+
+### 3.5 平台实现矩阵（三平台并行）
+
+| 子系统 | Windows | Linux | macOS |
+|---|---|---|---|
+| HID feature | `windows-sys`：`CreateFileW(GENERIC_READ, FILE_FLAG_OVERLAPPED)` + `HidD_SetFeature`/`HidD_GetFeature`，失败回退 report id 0/1；枚举用 `SetupAPI`/`hidapi` | `hidapi`（static hidraw）或直接 `/dev/hidraw*` + `HIDIOCSFEATURE/HIDIOCGFEATURE`；匹配 `/sys/class/hidraw/*/device/uevent` | `hidapi`（IOKit）优先；feature report 行为 Phase 0 验证，异常则直连 `objc2-io-kit` |
+| 串口 | `serialport` crate；阻塞/超时读线程；DTR 控制；Windows 独占 | `serialport` crate；`/dev/ttyACM*` 按 VID/PID 匹配；dialout 权限/udev 说明 | `serialport` crate；`/dev/cu.*`；CH340/CH9329 驱动与命名 Phase 0 实测 |
+| 视频枚举 | MF `IMFActivate` 设备符号链接含 `VID_xxxx&PID_xxxx`；按 Openterface VID/PID 匹配 | `/sys/class/video4linux/videoN`（name、VID/PID、bus_info）；优先取采集节点 | `AVCaptureDeviceDiscoverySession`；VID/PID 需 IOKit 辅助映射（Phase 0 验证）；TCC 摄像头权限 + `Info.plist` |
+| 视频采集 | MF `IMFSourceReader`；协商 MJPG（1920x1080@30）→回退 1280x720@30 / YUYV / NV12；解复用错误处理 | V4L2 ioctl mmap streaming（`v4l` crate 或 `nix` 直调）；`V4L2_PIX_FMT_MJPEG` 优先，YUYV 回退；`poll` 超时 | `objc2-av-foundation`：`AVCaptureSession` + `AVCaptureVideoDataOutput`（BGRA 或逐帧 MJPEG）；GCD 队列 |
+| 解码/转换 | MJPG 用纯 Rust `zune-jpeg`（或 `turbojpeg` 绑定，实测后定）；YUYV/NV12→RGB 用 SIMD | 同左 | AVFoundation 直接输出 BGRA（可省解码） |
+| 渲染 | `eframe/egui`（wgpu）：视频帧上传纹理、等比缩放/黑边、全屏 | 同左（X11/Wayland） | 同左（Metal via wgpu） |
+| 键鼠捕获 | winit 窗口事件 + 指针锁定 `CursorGrabMode::Locked` + `DeviceEvent::MouseMotion` | 同左；Wayland 指针锁定能力实测，不可用回退绝对模式 | 同左；窗口内事件无需辅助功能权限；Command→GUI 修饰键 |
+| 权限/打包 | 无额外驱动（CH340 异常时提示装驱动）；zip/安装包 | udev 规则（hidraw/video/tty）；deb/AppImage | 必须 `.app` bundle + `NSCameraUsageDescription`；ad-hoc/正式签名与公证 |
+
+产品 UI 选型：`eframe/egui`（逻辑 UI 轻量，全屏与纹理上传简单）；平台事件可用 `eframe` 自带 `winit` 接入键盘/指针锁定。
+
+---
+
+## 4. 测试策略
+
+### 4.1 分层
+
+1. **单元测试（`cargo test`，三平台 CI 必跑）**
+   - 协议/包体 golden 字节、checksum 只追加一次、输入映射表、设备匹配规则表、坐标映射、串口接收裁剪容错、芯片检测规则、USB 模式状态、视频格式协商决策表、帧队列丢旧帧行为
+2. **集成测试（mock/进程内假设备，三平台 CI 必跑）**
+   - `MockHidBackend`：实现 vtable，内存寄存器表 + 预设响应；跑 Core `op_video_chip_controller_*` / `op_usb_mode_*` / `op_video_status_poller_*`，逐字节比对 HID feature 请求序列
+   - `MockSerialEndpoint`：记录写入字节、注入响应（键盘回显、GET_INFO、USB_SWITCH、粘包、坏校验）；跑 Core transport + 输入包 + 接收解析全链路
+   - `FakeVideoSource`：固定 MJPEG 帧序列/丢帧/断线；测帧管道、重连
+   - `Session` 状态机：假后端注入断线/重连/延迟，验证去抖、释放与重绑顺序
+3. **真机测试（本地、opt-in，不阻塞 CI）**
+   - `#[ignore]` + 环境变量（如 `OPF_LIVE_SERIAL=COM3`、`OPF_LIVE_HID_...`），参考旧仓库 `tests/core_integration/tst_target_status_live.cpp` 的手动工具模式
+   - 每阶段验收表 + Phase 7 全设备矩阵
+4. **Golden 向量来源（从旧仓库移植到 `tests/fixtures/`）**
+   - `../Openterface_QT/tests/core_integration/tst_input_adapter.cpp`（28 例）
+   - `tst_protocol_adapter.cpp`（23 例）
+   - `tst_script_packets.cpp`（8 例，选择性移植宏/包体用例）
+   - `tst_chip_register.cpp`（9 例）、`tst_chip_controller.cpp`（12 例）
+   - `tst_platform_backend.cpp`（22 例，mock 语义）
+   - `tst_serial_transport.cpp`（14 例）
+   - `tst_core_watchdog.cpp`（8 例，可选，watchdog 属后续）
+   - 旧测试文件保持只读参考，不在旧仓库修改
+
+### 4.2 测试矩阵（按阶段累计）
+
+| 阶段 | 单元测试 | 集成测试（mock） | 真机验证 |
+|---|---|---|---|
+| P0 | FFI 常量/layout、Core version/link | backend vtable 桥接（mock） | Win/Linux `--probe`；macOS 编译/枚举 |
+| P1 | 输入包 golden、解析裁剪、芯片识别、波特率规则 | 串口收发 + 键鼠包 + GET_INFO | Win/Linux target 收到键盘/鼠标；macOS 串口读写 |
+| P2 | 匹配规则 fixture、芯片检测、USB 模式分支 | HID 寄存器序列 golden、USB 切换 mock | 三平台三设备：检测/寄存器/状态/USB 切换 |
+| P3 | 格式协商、MJPEG 解码 golden、帧队列丢弃 | FakeVideoSource 帧管道/断线重连 | 三平台三设备 1080p30 显示、HDMI 拔插、重连 |
+| P4 | 键位表 golden、绝对坐标边界、鼠标增量和分片 | 输入→包→mock 串口全链路 | 三平台 target 键鼠操作（含组合键、失焦释放、捕获切换） |
+| P5 | 会话状态机、去抖/重连时序 | 假设备注入拔插、释放/重绑 | 三平台运行中拔插恢复、USB 切换 |
+| P6 | — | — | 三平台 CI 产物安装/启动 |
+| P7 | — | — | 全设备×全系统矩阵、延迟/CPU/长稳测试 |
+
+---
+
+## 5. 分阶段计划
+
+> 每个阶段完成标准：对应测试全部通过并汇报数量；`cargo fmt --check`、`cargo clippy -- -D warnings`、三平台 `cargo build` 全绿；进度勾选同步更新本文档。
+
+### Phase 0 — 仓库骨架、Core FFI 与三平台可行性 spike
+
+**目标**：证明 Rust 能编译链接 Core、实现 backend vtable，并在三平台完成枚举与最小硬件 I/O。
+
+**代码改动**
+- [ ] 添加 submodule `third_party/Openterface_Core` 并固定在 `599931189fe50b8d1fdfd6ecbe71e1ebc0345fde`
+- [ ] 创建 Cargo workspace、`rust-toolchain.toml`、7 个 crate 骨架
+- [ ] `core-sys`：`build.rs`（`cc` 按 Core 源清单编译 + `bindgen`）；导出 `op_*` FFI；测试链接 `op_core_version`
+- [ ] `core`：`HidBackend` / `SerialBackend` trait + `op_platform_hid_backend_t`/`op_platform_serial_backend_t` vtable 桥（`catch_unwind`）；`DeviceInfo` RAII 构造器；`MockHidBackend`/`MockSerialEndpoint`
+- [ ] `platform`：枚举接口 + 三平台枚举初版（HID VID/PID、串口端口、摄像头设备名/路径）
+- [ ] `app`：`--probe` 子命令打印 Core 版本、枚举结果与匹配到的代际
+- [ ] 文档：`docs/platform-notes.md` 记录 spike 实测结论（见 §7 待验证清单）
+
+**测试**
+- [ ] 单元：FFI 结构体尺寸/常量断言（对照 `include/openterface/*.h` 关键宏）；Core link 测试
+- [ ] 集成：mock backend 注册后调用 `op_hid_device_session_*` / `op_native_transport_init_serial` 成功；未注册返回 `OP_STATUS_NOT_SUPPORTED`
+- [ ] 真机：Windows/Linux 用 `--probe` 识别 Mini-KVM/KVM-GO/V3 的 VID/PID 与节点；macOS 至少编译 + 枚举，有真机则完成 HID feature 读写与串口打开验证
+
+**验收标准**
+- 三平台 `cargo build --all-targets` 与 `cargo test` 通过
+- Windows/Linux 可枚举出正确的视频/串口/HID 节点；HID feature 读取芯片寄存器成功（如 MS2109 0xFA8C）
+- spike 结论清单逐项有“可行/风险/替代方案”的记录
+
+---
+
+### Phase 1 — 串口链路与输入包（三平台并行）
+
+**目标**：通过 Core 输入包 + 串口控制 target 键鼠，三平台串口后端可用。
+
+**代码改动**
+- [ ] `platform` 串口实现：`serialport` 打开/关闭/阻塞+超时读线程/写入串行化；DTR 设置；打开后关 DTR；断线检测
+- [ ] `core`：实现 `SerialBackend` 注册与 Core transport（`op_native_transport_init_serial`）；封装 `op_transport_write/read`
+- [ ] `kvm` 串口会话：按 VID/PID 识别 CH9329 / CH32V208（`op_serial_chip_*`）；CH9329 波特率 9600/115200 探测与切换（命令式配置）；CH32V208 固定 115200；打开失败/占用/权限错误映射
+- [ ] 接收解析：`StreamParser` 环形缓冲 + 按 header len 裁剪 + `op_ch9329_parse_packet`，保留旧容错语义
+- [ ] `input`：键盘状态机（最多 6 键）、鼠标绝对/相对包构建调用 `op_input_build_*`；校验仅一次（完整包直发）
+- [ ] `tests/fixtures`：移植 `tst_input_adapter.cpp` / `tst_protocol_adapter.cpp` / `tst_script_packets.cpp` 的 golden 字节
+
+**测试**
+- [ ] 单元：键盘/鼠标/介质键 golden 字节；checksum 单次性；CH9329 workaround flag 差异；解析器（半包、粘包、垃圾前缀、坏校验、超长长度字段）
+- [ ] 集成：mock 串口回显校验写入字节序列；GET_INFO 响应解析；**串口 0x17 USB 切换包**报文与响应（mock）
+- [ ] 真机：Windows/Linux 发送单键、组合键、绝对鼠标移动/点击；macOS 串口打开与写入
+
+**验收标准**
+- 三平台编译+单测+集成通过
+- Windows/Linux 真机上 target 能收到键盘输入和鼠标移动/点击
+- 串口断线后能检测并报告 Disconnected（重连在 Phase 5 完整化）
+
+---
+
+### Phase 2 — 设备发现、匹配、芯片 HID 与 USB 模式
+
+**目标**：三平台完成设备代际识别、芯片 HID 配置、视频输入状态和 USB host/target 切换。
+
+**代码改动**
+- [ ] `platform/match_rules.rs`（纯逻辑）：代际匹配规则、复合设备 HID 接口选择（vendor-defined 接口）、串口匹配（VID/PID）；输出 `MatchedDevice { profile, camera_path, serial_path, hid_path, serial_chip, video_chip, protocol_flags, capabilities }`
+- [ ] `platform` HID 后端三平台：Linux hidraw ioctl；Windows `windows-sys`（读数权限 + OVERLAPPED + report id 回退）；macOS hidapi/IOKit
+- [ ] `platform` 摄像头枚举与 VID/PID 匹配（Windows 符号链接、Linux sysfs、macOS IOKit）
+- [ ] `kvm` 芯片会话：`op_hid_device_session_create/open`、`op_video_chip_controller_create/detect/get_register_set/read/write`；启动初始化序列（GPIO0 读取→SPDIFOUT 同步；失败保留原状态不强制切 host）；HID 连续失败计数与降级策略
+- [ ] `kvm` 输入状态轮询：`op_video_status_poller_create/poll`（默认 1s，可配置）；发布 HDMI 连接/分辨率/帧率事件
+- [ ] `kvm` USB 模式：`op_usb_mode_endpoint_*` 绑定（device/hid_session/transport/chip_controller）；`op_usb_mode_get/set`；CH9329 旧路径（命令 + DTR）按真机验证结果实现
+- [ ] `app --probe`：输出代际、芯片类型、固件版本、HDMI 状态、USB 模式
+
+**测试**
+- [ ] 单元：匹配规则表 fixture（三设备枚举快照 + 干扰设备）；芯片检测规则；寄存器表地址核对（MS2109/MS2109S/MS2130S）；USB 模式分支
+- [ ] 集成：`MockHidBackend` 寄存器表驱动 Core chip controller，逐字节比对 feature report 序列（移植 `tst_chip_register.cpp` / `tst_chip_controller.cpp` 用例）；mock 串口 USB_SWITCH 查询/设置
+- [ ] 真机（三平台 × 三设备）：`--probe` 识别正确；读固件版本/HDMI 状态/分辨率；host↔target 切换生效
+
+**验收标准**
+- 三平台能正确识别 Mini-KVM / KVM-GO / V3 并选择对应芯片寄存器表
+- HID 寄存器读写成功率与旧实现一致；启动后视频不黑帧（配合 Phase 3 验证）
+- USB 切换在三平台三设备均生效，状态可查询
+
+---
+
+### Phase 3 — 三平台原生视频采集与显示（并行）
+
+**目标**：三平台用原生后端采集 1080p30 视频并在窗口中低延迟显示。
+
+**代码改动**
+- [ ] `video`：`VideoSource` trait、`Frame`、`LatestFrameSlot`（只保留最新帧）、错误模型（未授权/被占用/断开/超时）
+- [ ] Windows 后端：MF SourceReader，设备枚举/协商（MJPG 1080p30 → 720p30 → YUYV/NV12），MJPG 解码（实测选 `zune-jpeg` 或 `turbojpeg`），断线错误恢复
+- [ ] Linux 后端：V4L2 ioctl（`v4l` 或 `nix`），MJPG 优先 + YUYV 回退，`poll` 超时，mmap 缓冲管理，sysfs 匹配
+- [ ] macOS 后端：AVFoundation（`objc2-av-foundation` + GCD 队列），`AVCaptureVideoDataOutput` 输出 BGRA；TCC 权限请求与拒绝提示；开发期 `.app` bundle 与 `Info.plist` 脚本
+- [ ] `app`：egui 渲染视频纹理（等比缩放/黑边/全屏）；FPS 与延迟统计（可选显示）
+- [ ] 解码：统一输出 RGBA/BGRA（YUYV/NV12→RGB 转换函数，SIMD 可选）
+
+**测试**
+- [ ] 单元：格式协商决策表（各后端可支持格式集合 → 选择结果）；`LatestFrameSlot` 覆盖/丢帧行为；MJPEG 解码 golden（样例 jpg → 尺寸与像素 hash）；YUYV→RGB 已知像素 golden
+- [ ] 集成：`FakeVideoSource` 驱动帧管道（正常帧、断线、恢复、切分辨率）；UI 侧只消费最新帧
+- [ ] 真机（三平台）：Mini-KVM / KVM-GO / V3 1080p30 显示；HDMI 未接显示无信号；HDMI 拔插恢复；USB 重插恢复
+
+**验收标准**
+- 三平台真机稳定显示 1080p30，无明显花屏/黑帧
+- 采集到显示延迟目标 ≤ 100ms（本机测量并记录），CPU 占用记录在案
+- 无信号/断线有明确状态，不崩溃不卡死
+
+---
+
+### Phase 4 — 键鼠输入捕获与映射
+
+**目标**：窗口内键鼠操作通过 Core 包正确控制 target。
+
+**代码改动**
+- [ ] `input` 键盘：winit `KeyEvent` → HID usage 表（US 布局起步，支持后期扩展布局表）；修饰键状态（左右 Ctrl/Shift/Alt/GUI）；macOS Command→GUI；自动重复策略（按下只发一次，释放才清）；失焦/切换设备时发送全释放包
+- [ ] `input` 鼠标绝对：窗口坐标→视频显示区域归一化→0..4096；按钮位图、滚轮；视频区域外坐标钳制；按下状态跨移动保持
+- [ ] `input` 鼠标相对：指针锁定（`CursorGrabMode::Locked` + `DeviceEvent::MouseMotion`），累计位移按 i8 分片发送并限速/合并；捕获开关主机热键；Wayland 不支持时自动回退绝对模式
+- [ ] `app`：输入事件路由与模式切换 UI（捕获/释放鼠标）
+- [ ] 键盘布局：先内置 US；非 US 布局表迁移列为后续扩展点（记录自 `../Openterface_QT/target/KeyboardLayouts.cpp` 与 `config/keyboards`）
+
+**测试**
+- [ ] 单元：物理键 + 修饰键 → 14 字节键盘包 golden（含 workaround flag、6 键上限、重复按键不重发）；绝对坐标映射（含 16:9 黑边、极端值 0/4096）；鼠标位移分片（±127 溢出、>255 分段）；失焦释放包
+- [ ] 集成：输入事件→Core 包→mock 串口写出字节序列比对；指针锁定模式切换状态机
+- [ ] 真机（三平台）：打字（字母/数字/符号/功能键/组合键/自动重复）、鼠标移动/点击/拖动/滚轮、捕获释放
+
+**验收标准**
+- 三平台 target 键鼠行为正确，无卡键、无重复字符、失焦不粘键
+- 相对鼠标在 Windows/macOS 可用；Linux 至少 X11 可用，Wayland 有明确回退行为
+
+---
+
+### Phase 5 — 会话编排、热插拔与基础 UI
+
+**目标**：完整会话生命周期与热插拔恢复，提供日常可用的精简 UI。
+
+**代码改动**
+- [ ] `kvm` `Session` 状态机：Discovering→Opening→Initializing→Ready→Reconnecting→Disconnected；错误分类与重试；去抖（Linux USB 重枚举 ≥1500ms，其他 300–500ms）
+- [ ] 热插拔：统一 1s 轮询（HID/串口/摄像头），diff 触发事件；断开时释放 Core transport（`op_native_transport_release`）与 session/controller；重连后重新枚举、重新绑定、重跑启动初始化；避免 RTS/DTR 在海量错误时复位风暴
+- [ ] `app` UI：视频窗口；精简工具栏（连接状态、设备名/代际、USB host/target 切换、全屏、鼠标捕获）；状态栏（HDMI 连接/分辨率、芯片、固件版本、串口/视频状态）；错误横幅
+- [ ] 多设备：枚举到多个设备时允许选择（不实现完整 Windows 端口链/多户唯一配对，先按设备列表选择；限制写入 README/计划）
+
+**测试**
+- [ ] 单元：状态机转换表全覆盖；去抖计时逻辑；重连顺序断言（关闭顺序/重绑顺序/无重复打开串口）
+- [ ] 集成：假后端注入“仅视频断开 / 仅串口断开 / 整体拔出再插入 / 初始化失败”等场景，断言事件序列与最终状态
+- [ ] 真机：三平台运行中拔插 USB、拔插 HDMI、切换 USB host/target，UI 状态与实际一致
+
+**验收标准**
+- 三平台运行 30 分钟无卡死/泄漏式重试；拔插后自动恢复视频与控制
+- 串口始终单句柄打开；无 DTR/RTS 复位循环
+- 基础 UI 可完成全部核心操作
+
+---
+
+### Phase 6 — 三平台打包与 CI
+
+**目标**：三平台 CI 自动构建测试并产出可分发产物。
+
+**代码改动**
+- [ ] `.github/workflows/ci.yml`：矩阵 `windows-latest`、`ubuntu-22.04`、`macos-14`；`submodules: recursive`；Rust stable；`cargo fmt --check`、`clippy -D warnings`、`test`、`build --release`
+- [ ] Linux 打包：udev 规则文件（hidraw/video/ttyACM）、deb（`cargo-deb`）、AppImage 或 tar.gz；安装说明（dialout/uucp）
+- [ ] macOS 打包：`.app` bundle 脚本（`Info.plist` 含 `NSCameraUsageDescription`、版本号）、ad-hoc 签名（分发时再考虑 Developer ID 公证）
+- [ ] Windows 打包：portable zip（release exe + README）；CH340 驱动提示文案
+- [ ] 版本信息：`op_core_version()` 与 app 版本写入状态/About 与 `--version`
+
+**测试**
+- [ ] CI 三平台全绿；构建产物可下载并能启动（手动验证记录）
+- [ ] 打包产物内含 Core 静态链接（submodule 参与构建）；Linux udev 规则安装后免 root 访问设备
+
+**验收标准**
+- 三平台 CI 通过并产出 artifact；从干净系统按 README 步骤可运行
+
+---
+
+### Phase 7 — 全设备真机矩阵验收与性能/稳定性
+
+**目标**：完成支持矩阵的系统性验收，整理已知限制。
+
+**验收矩阵**
+
+| 维度 | 覆盖 |
+|---|---|
+| 设备 | Mini-KVM、KVM-GO、V3（每类至少一台真机） |
+| 主机系统 | Windows 10/11 x64、Ubuntu 22.04/24.04（X11 + Wayland）、macOS 13/14（Intel/Apple Silicon 视可用） |
+| Target 系统 | Windows、Ubuntu、macOS |
+| 场景 | 键鼠控制、视频显示、HDMI 拔插、USB 拔插、USB host/target 切换、全屏、指针捕获、1 小时长稳、20 次热插拔循环 |
+
+**性能/稳定性指标**
+- [ ] 1080p30 采集→显示延迟记录（目标 ≤100ms 典型）
+- [ ] CPU 占用记录（软解 MJPG 1080p30 三平台基线）
+- [ ] 内存无持续增长（1 小时 soak）
+- [ ] 热插拔 20 循环全部恢复或给出可复现缺陷记录
+
+**交付物**
+- [ ] `docs/verification-report.md`：矩阵结果表、性能数据、已知限制（例如多设备端口链配对、非 US 键盘布局、硬件解码等）
+- [ ] README 更新：支持设备、系统要求、权限设置、已知问题
+
+---
+
+## 6. 待验证清单（Spike，Phase 0–3 逐项关闭）
+
+| 编号 | 待验证项 | 影响 | 验证阶段 | 结论 |
+|---|---|---|---|---|
+| S1 | Windows HID feature report：`hidapi` 是否满足，还是必须 `windows-sys` 复刻 `GENERIC_READ+OVERLAPPED` | Phase 2 实现选型 | P0 | 待验证 |
+| S2 | macOS CH340/CH9329 驱动与设备名（`/dev/cu.*`）、`serialport` crate VID/PID 是否可得 | macOS 串口链路 | P0/P1 | 待验证 |
+| S3 | macOS 摄像头↔USB VID/PID 映射方式（IOKit）与 TCC 权限流程（未签名/终端运行的边界） | macOS 枚举/采集 | P0/P3 | 待验证 |
+| S4 | Linux 复合设备多 hidraw 节点的接口选择规则（usage page/interface）；udev 权限规则 | Linux HID | P0/P2 | 待验证 |
+| S5 | Windows MF SourceReader 对 MJPG 1080p30 的协商与稳定性、断开行为 | Windows 视频 | P3 | 待验证 |
+| S6 | Linux V4L2 MJPG/YUYV 能力与重枚举后的节点等待策略 | Linux 视频 | P3 | 待验证 |
+| S7 | macOS AVFoundation 视频输出格式选择（BGRA vs MJPG）与延迟 | macOS 视频 | P3 | 待验证 |
+| S8 | 软件 MJPG 解码 1080p30 在三平台的 CPU 占用（`zune-jpeg` vs `turbojpeg`） | 解码选型 | P3 | 待验证 |
+| S9 | 芯片 HID 启动初始化最小序列（GPIO0 读→SPDIFOUT 同步；避免黑帧）在三设备三平台的行为 | 视频可用性 | P2/P3 | 待验证 |
+| S10 | CH9329 USB 切换（命令 + DTR）与 Core `op_usb_mode_*` 的衔接（Core 仅 CH32V208/MS21xx provider） | USB 切换 | P2 | 待验证 |
+| S11 | CH9329 9600/115200 探测与切换命令序列在三设备上的实际波特率 | 串口连接 | P1 | 待验证 |
+| S12 | Wayland 下 winit 指针锁定/相对移动可用性，不可用时的回退 | 输入 | P4 | 待验证 |
+| S13 | KVM-GO 串口与复合设备跨 USB 端口链时的匹配（不依赖端口链的 VID/PID 匹配是否足够） | 多设备/复插 | P2/P5 | 待验证 |
+| S14 | `egui/wgpu` 在 Linux/X11+Wayland 与 macOS 的构建/运行依赖与性能 | UI | P0/P3 | 待验证 |
+| S15 | Windows 串口独占/打开参数、DTR 行为与旧实现对齐 | 串口 | P1 | 待验证 |
+
+---
+
+## 7. 风险与缓解
+
+| 风险 | 概率/影响 | 缓解 |
+|---|---|---|
+| macOS 完全无现成实现，权限/驱动/枚举耗时超预期 | 高/高 | P0 就验证 S2/S3；把 macOS 列为一等公民并行推进；失败点及时改用原生 API（IOKit/AVFoundation） |
+| 视频原生三套后端工作量大、格式差异多 | 高/中 | 统一 `Frame` 抽象与前缀逻辑；先保证 MJPG 1080p30 主路径；用 fixture/决策表测试兜底 |
+| 热插拔/重枚举竞态（尤其 Linux 和 Windows 串口） | 中/高 | 单一会话状态机 + 串行化设备操作；释放/重绑顺序测试；去抖与 1500ms Linux 等待 |
+| HID feature report 平台差异导致寄存器读写失败 | 中/高 | 直接复用旧实现已验证的打开参数；mock 测试先锁定报文序列；失败降级策略 |
+| 软件解码性能不足 | 中/中 | P3 实测；必要时换 turbojpeg/SIMD 或 GPU shader YUV→RGB |
+| Core 为 C ABI，FFI 生命周期/panic 问题 | 低/高 | 所有回调 `catch_unwind`；RAII 封装 destroy；不跨边界持有 Rust 引用 |
+| 三平台并行导致 CI/环境问题 | 中/中 | CI 从 Phase 0 就跑三平台矩阵；平台差异写入 `docs/platform-notes.md` |
+
+---
+
+## 8. 进度总览
+
+- [ ] Phase 0 — 仓库骨架、Core FFI、三平台 spike
+- [ ] Phase 1 — 串口链路与输入包
+- [ ] Phase 2 — 设备发现、匹配、芯片 HID、USB 模式
+- [ ] Phase 3 — 三平台原生视频采集与显示
+- [ ] Phase 4 — 键鼠输入捕获与映射
+- [ ] Phase 5 — 会话编排、热插拔、基础 UI
+- [ ] Phase 6 — 三平台打包与 CI
+- [ ] Phase 7 — 全设备真机矩阵验收与性能/稳定性
