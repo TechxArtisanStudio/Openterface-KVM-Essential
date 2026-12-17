@@ -1,6 +1,6 @@
-# 平台实测笔记（Phase 0 / Phase 1 / Phase 2）
+# 平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3）
 
-> 记录 Phase 0/1 期间在三平台/本机实测得到的结论、环境差异与待真机验证项。
+> 记录 Phase 0/1/2/3 期间在三平台/本机实测得到的结论、环境差异与待真机验证项。
 > 计划中的待验证清单编号见 `docs/Openterface_Rust_Plan.md` §6。
 
 ## 1. 本机基线（2026-12-16）
@@ -74,10 +74,12 @@
 - macOS 真实后端（`crates/platform/src/macos.rs`，Phase 1 重写）：POSIX termios 打开 `/dev/cu.*`（`O_RDWR|O_NOCTTY|O_NONBLOCK|O_CLOEXEC`、raw 8N1、`CLOCAL|CREAD`、清 `PARENB|CSTOPB|CRTSCTS`、`VMIN=0/VTIME=0`）；波特率由 `resolve_baudrate` 决定（`device.default_baudrate()` 若为受支持速率则优先，否则按 VID/PID 芯片默认，再回退 9600），KVM-GO 的 profile hint 为 9600，`SerialSession` 对 CH32V208 则显式传 115200（实测真机两档均可用）。打开前后都执行 `TIOCMBIC(TIOCM_DTR)` 清 DTR 防 CDC 复位并 `tcflush(TCIOFLUSH)`。读写为后台读线程 + 写锁架构（见 §3.5）：errno 映射 `ENOENT/ENODEV/ENXIO→NotFound`、`EACCES/EPERM/EBUSY→Busy`、`ETIMEDOUT→Timeout`、其余 `Io`；`read` 首块 1500 ms 超时，随后以 60 ms 帧空闲间隔聚合并返回 pending 数据；`write` 持 `write_lock` 并检测断线（`disconnected` → `Status::Io`）；读线程 `poll(fd, POLLIN, 50 ms)` 在 `POLLHUP/POLLERR/POLLNVAL` 且无数据或不可恢复读错误时置断开并发送一次 `Closed(Status::Io)`。
 - 打开 CH32V208 串口时后端内置健康探测与自动恢复：`tcsetattr` 后首条命令可能被固件丢弃，`open` 会以 600 ms 超时重试 `0x17` 查询 2 次；仍无应答则发送 CH9329 软复位 `0x31 CMD_SYSTEM_RESET`（`[57 AB 00 31 00 33]`），等待 USB 重枚举（节点消失后再出现，最多 10 s），重开并最多重试 5 次探测；失败返回超时。详见 §3.4。
 
-### 3.3 摄像头 / 音频（S3 / S18）
+### 3.3 摄像头 / 音频（S3 / S14 / S18）
 
-- Phase 0 未实现 AVFoundation / CoreAudio 后端，仅完成 `video`、`audio` crate 的纯逻辑与 Fake 测试。
-- **待验证**：AVFoundation 设备发现与 VID/PID 映射、摄像头/麦克风 TCC 权限提示与拒绝降级、`Info.plist` 的 `NSCameraUsageDescription` / `NSMicrophoneUsageDescription`。
+- Phase 0 仅完成 `video`、`audio` crate 的纯逻辑与 Fake 测试；**Phase 3** 完成 macOS AVFoundation 视频后端（见 §3.7），音频仍待 Phase 4。
+- **AVFoundation 实测（本机 KVM-GO + 内建/iPhone 摄像头）**：`AVCaptureDevice` 枚举 `USB3 Video` `uniqueID=0x200000345f2132`（与 platform `camera_path` 一致）与 `Ian的iPhone Camera`；KVM-GO 只有 `yuvs`(YUY2)/`420v`(NV12) 原始格式（无 MJPEG），含 1920x1080@25/30/50/60 等；`availableVideoCVPixelFormatTypes` 含 `2vuy yuvs 420v 420f 0x20 BGRA`，当前 shim 直接要求输出 `kBGRA32`。`AVCaptureDeviceTypeExternal`（macOS 14+）与 `BuiltInWideAngleCamera` 用于枚举。
+- **TCC 权限**：本机非交互终端下 `authorizationStatus=0`（not-determined），`requestAccessForMediaType` 返回拒绝（环境限制）；shim 仍保留请求与状态映射（Authorized/NotDetermined/Denied/Restricted/Unknown → `PermissionDenied` 或授权成功），`--video` 实测报告 `authorization=not-determined`、`permission_requested=true`、退出码 3。授权需通过 `scripts/macos-bundle.sh` 生成的 ad-hoc 签名 `target/Openterface.app`（`Info.plist` 含 `NSCameraUsageDescription`），在「系统设置 > 隐私与安全性 > 相机」授权后运行；真机 1080p30 采集/显示与延迟测量待用户授权后验证。
+- **待验证**：CoreAudio 设备发现/匹配、麦克风 TCC（S18，Phase 4）；Linux/Windows 视频/音频后端。
 
 ### 3.4 KVM-GO 真机实测（2026-12-16，macOS arm64）
 
@@ -166,15 +168,34 @@ Core mock 与 `kvm::serial::SerialSession`：
 - **验证结果**：`cargo test --workspace` **173 passed / 0 failed**（app 16、audio 18、core 27、input 20、kvm 50、platform 35、video 7），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。KVM-GO 真机 `--probe`：10 个 USB 节点中 2 个匹配、1 个逻辑设备 `device_id=345f:2132@00200000`，`generation=kvm-go-gen3`、`profile=kvm-go-gen3`、`video_profile=ms2130s-video`、`serial_profile=kvm-go-gen3`、`hid_path=345f:2132@00200000`、`serial_path=/dev/cu.usbmodem02615C0D11011`、`camera_path=0x200000345f2132`、`protocol_flags=0x00000006`（CH32V208|MS21XX_REGISTER）、`capabilities=0x0000000000001fff`、`baudrate=9600`（CH32V208 串口会话仍按芯片固定 115200）；`--hardware` **34 passed / 0 failed (PASS)**（固件 25.05.22.10、`usb_mode_hid=target`、`usb_mode_serial=target`、`serial_session.baudrate=115200`、`input_write=true`）。注意 `kvm-go-gen3` profile 的 `default_baudrate` 为 Core 保留的 9600 历史值，`SerialSession` 打开 CH32V208 时强制 115200，两者均通过真机验证。
 - 未覆盖：Mini-KVM / V3 真机、CH9329 DTR 路径真机、Windows/Linux 的 HID/串口/摄像头/匹配枚举后端（用户单独验证）。
 
+### 3.7 Phase 3 视频采集与预览（2026-12-17，macOS AVFoundation + 跨平台纯逻辑）
+
+- **`openterface-video`（单测 43）**：
+  - `format.rs`：`VideoFormat`/`PixelFormat::{Yuy2,Nv12,Mjpeg,Bgra}`/`Frame`/`FrameFormat::{Rgba8,Bgra8,Rgb24}`，`select_format` 协商决策表（无 MJPEG 时优先 YUY2 1080p30，其次 NV12 等），`VideoError` 含 `PermissionDenied/Busy/Disconnected/Timeout/UnsupportedFormat/NotFound/Decode/InvalidFrame`。
+  - `avf_format.rs`：AVFoundation 原始格式范围（fourcc+分辨率+fps 区间）展开为常见整数帧率（15/24/25/30/48/50/60/120/144/240）并去重/按分辨率与像素格式排序；无匹配时回退 `round(max_fps*1000)`（支持小数 fps）；`fps_supported` 容差 0.05。
+  - `avf.rs` + `native/avf_capture.{h,m}` + `build.rs`：`cc` 以 `-fobjc-arc -fblocks` 编译 Objective-C shim，链接 Foundation/AVFoundation/CoreMedia/CoreVideo/CoreGraphics。`AVCaptureSession`（`sessionPreset=High`）+ `AVCaptureDeviceInput` + `AVCaptureVideoDataOutput`（`alwaysDiscardsLateVideoFrames=YES`，`videoSettings=BGRA`，`activeFormat` 与 `activeVideoMin/MaxFrameDuration` 精确匹配协商 fps）；串行 GCD 投递队列 + `NSCondition` 只保留最新一帧；`AVCaptureSessionRuntimeError`/`AVCaptureDeviceWasDisconnected` 通知映射 `Disconnected`；`AVErrorDeviceAlreadyUsedByAnotherSession(-11804)`→`Busy`、`AVErrorDeviceWasDisconnected(-11808)`→`Disconnected`、`AVErrorApplicationIsNotAuthorizedToUseDevice(-11852)/AVErrorApplicationIsNotAuthorized(-11836)`→`PermissionDenied`。FFI 错误码 1..6 映射到 `VideoError`；`AvfVideoSource` 输出 `Rgba8`（BGRA→RGBA 在 Rust 侧转换，支持行 padding）。
+  - `convert.rs`：BTC.601 limited-range 定点 YCbCr→RGB（`y=((Y-16)*298); r=(y+409*(Cr-128)+128)>>8; g=(y-100*(Cb-128)-208*(Cr-128)+128)>>8; b=(y+516*(Cb-128)+128)>>8`）；YUY2/NV12/BGRA/strided BGRA → RGBA/BGRA/RGB24；非法尺寸/奇数宽/截断缓冲返回 `InvalidFrame`。单测含已知颜色 golden。
+  - `decode.rs`：`zune-jpeg 0.5`（`ZCursor` 输入 + `jpeg_set_out_colorspace`）解码 MJPEG → RGBA/BGRA/RGB24；24x16 四象限 JPEG fixture golden（尺寸+四角颜色，三输出格式一致）；空/损坏/截断载荷→`VideoError::Decode`。
+  - `layout.rs`：`letterbox(source_w, source_h, viewport_w, viewport_h) -> Option<Rect>` 等比居中黑边几何（零/负/非有限返回 None）。
+  - `pipeline.rs`：`CapturePipeline::start(Box<dyn VideoSource>, format, PipelineOptions{frame_timeout=100ms,reconnect_delay=100ms,no_signal_after_timeouts=10})` 后台线程拉帧发布到 `SharedFrameSlot`；统计 `frames_delivered/timeouts/disconnects/reconnects/errors/last_frame_wait/total_frame_wait`、`average_fps`/`average_frame_wait`；`PipelineStatus::{Starting,Streaming,Disconnected,NoSignal,Failed,Stopped}`；断线先 `stop` 再延时 `reconnect`（致命错误 `PermissionDenied/Busy/UnsupportedFormat` 直接 `Failed`），连续超时转 `NoSignal`（含 `Starting` 阶段），仅在 `Failed` 时保留错误。单测含 `FakeVideoSource::with_size_limit` 切分辨率、慢消费者只取最新帧、瞬态/致命错误与恢复重试。
+  - `slot.rs`/`source.rs`/`format.rs` 既有 7 单测保留；`FakeVideoSource` 新增 `with_size_limit` 用于小分辨率/切分辨率测试。
+- **`openterface-app`（单测 23 + CLI 7）**：
+  - `--video [--json] [--device <uid>] [--frames <n>] [--timeout-ms <n>] [--save-frame <path>] [--save-frame-index <n>]`：平台快照（USB/HID/摄像头/串口 + `match_devices`）、AVF 设备列表、自动选择设备（显式 `--device` > 匹配到摄像头路径的候选经 Gen3/chip_registers 排序 > 第一台）、格式协商、TCC 权限、`CapturePipeline` 采集 N 帧并输出统计；`--save-frame` 写二进制 PPM（P6，RGBA/BGRA/RGB24 归一化）；退出码 `0 OK / 1 backend / 2 usage / 3 permission / 4 no-signal·timeout·disconnected / 5 not-found / 6 unsupported`；错误映射含 `permission_denied` 时的系统设置与 bundle 提示。
+  - `--preview [--device <uid>]`：`eframe 0.32.3`（`default-features=false, features=["glow","default_fonts"]`，Rust 1.85 兼容）渲染 egui 纹理，`take()` 只消费最新帧，`ColorImage::from_rgba_unmultiplied` 上传（BGRA/RGB24 预扩展），`letterbox` 等比黑边，F10/F11 切换全屏、Esc 退出全屏，顶栏设备/格式/状态/FPS/平均帧等待、底栏已显示/送达/丢弃/超时/断线/重连/错误与帧尺寸/最后帧等待；`NoSignal/Disconnected/Failed` 红色横幅提示；退出时 `stop()` 管道。`prepare_preview` 在开窗前完成设备选择/协商/权限/打开。
+  - 依赖：根 `[workspace.dependencies]` 新增 `openterface-video`、`zune-jpeg 0.5`；app 仅 macOS 依赖 `eframe 0.32`；`crates/video` build-dep `cc 1`。
+- **`.app` 打包脚本**：`scripts/macos-bundle.sh [debug|release]` 构建二进制并生成 `target/Openterface.app/Contents/{Info.plist,MacOS/openterface}`，`Info.plist` 含 bundle id `studio.techxartisan.openterface.rust`、`NSCameraUsageDescription`，并 `codesign --force --deep --sign -` ad-hoc 签名；`open target/Openterface.app --args --preview` 以 LaunchServices 启动便于 TCC 授权。
+- **验证结果**：`cargo test --workspace` **223 passed / 0 failed**（app 30、audio 18、core 27、input 20、kvm 50、platform 35、video 43）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。KVM-GO 真机 `--video --json`：枚举到 `USB3 Video 0x200000345f2132`、`selected_device=0x200000345f2132`、`selection_reason=matched:345f:2132@00200000`、格式列表含 `1920x1080@30.000 YUY2/NV12` 等、`negotiated_format=1920x1080@30.000 YUY2`；因非交互终端未获 TCC 授权，最终 `ok=false, authorization=not-determined, permission_requested=true, error_kind=permission_denied, exit_code=3`（`--preview` 同样退出码 3 并给出授权提示），未实际采到帧，故 FPS/延迟/CPU 与无信号/拔插恢复真机数据待授权后测量。
+- 未覆盖：Windows MF（含 MJPEG 解码路径）、Linux V4L2 后端；macOS 真机 1080p30 画面/延迟实测；HDMI 未接/拔插与 USB 重插真机恢复；Mini-KVM/V3 真机视频。
+
 ## 4. Spike 结论清单（P0 相关项）
 
 | 编号 | 待验证项 | 当前状态 | 结论 / 风险 / 替代方案 |
 |---|---|---|---|
 | S1 | Windows HID feature report 实现选型 | 待验证（无 Windows 主机） | 计划按旧实现用 `windows-sys`：`CreateFileW(GENERIC_READ, FILE_FLAG_OVERLAPPED)` + `HidD_SetFeature/GetFeature`，失败回退 report id 0/1；风险是 `hidapi` 不满足只读+OVERLAPPED，替代即直接 `windows-sys` |
 | S2 | macOS CH340/CH9329 驱动与 `/dev/cu.*` 命名、`serialport` VID/PID | **KVM-GO 真机验证（macOS Phase 1）** | KVM-GO CH32V208 为原生 CDC-ACM，节点 `/dev/cu.usbmodem02615C0D11011`，POSIX termios 9600（原 `--hardware`）与 115200（`SerialSession`）打开/读写 `0x17`、`GET_INFO` 均正常；固件三处缺陷已修复并真机连续 3 次 `--hardware` 34 passed/0 failed；后端保留探测重试 + `0x31` 软复位重枚举以兼容旧固件（见 §3.4/§3.5）；MINI-KVM 的 CH340/CH9329 尚未验证（仅 mock + QT 协议参考） |
-| S3 | macOS 摄像头 ↔ USB VID/PID 映射、TCC 权限 | Phase 2：`system_profiler SPCameraDataType` 解析 + `select_camera` 已实现，KVM-GO 真机 `--probe` 匹配到 `camera_path=0x200000345f2132` | 风险：`system_profiler` 可能为空/慢（`--probe` 增加约 1–2 s）；替代：IOKit 直接匹配或 AVFoundation `uniqueID`；TCC/采集权限 Phase 3 真机验证 |
+| S3 | macOS 摄像头 ↔ USB VID/PID 映射、TCC 权限 | **Phase 2/3 已实现**：`system_profiler` 解析 + AVFoundation `uniqueID` 列表均匹配到 KVM-GO `0x200000345f2132` 并协商 `1920x1080@30 YUY2`；TCC 权限请求/拒绝提示与 `.app` bundle 脚本已实现 | 当前非交互环境 TCC 仍拒绝（`authorization=not-determined`、退出码 3）；需用户通过 `scripts/macos-bundle.sh` 生成并授权的 `.app` 完成真机采集/显示验证 |
 | S4 | Linux 复合设备多 hidraw 节点选择与 udev 权限 | 待验证（无 Linux 主机） | 计划读 `/sys/class/hidraw/*/device/uevent` + USB interface 描述选 vendor-defined 接口；权限由 udev 规则解决 |
-| S14 | `egui/wgpu` 三平台构建与运行 | 未开始（Phase 3 才引依赖） | 风险：Linux 需要 X11/Wayland 开发库；替代：保持 `eframe` 默认特性，CI 预装依赖；Phase 3 实测 |
+| S14 | `egui/wgpu` 三平台构建与运行 | **macOS 已验证**：`eframe/egui 0.32.3`（`default-features=false` + `glow`/`default_fonts`）兼容 Rust 1.85，`--preview` 窗口代码随 workspace 通过编译与 clippy；窗口显示待授权后实测 | Linux 需要 X11/Wayland 开发库（默认特性）；Windows 未实测；CI 预装依赖 |
 | S16 | Windows WASAPI 端点匹配 Openterface 设备 | 待验证（Phase 4） | 计划 endpoint/实例 ID 或名称含 `Openterface`；本阶段 audio crate 仅完成格式协商/环形缓冲/增益淡入淡出/Fake 回环测试 |
 | S17 | Linux ALSA 设备匹配与 `audio` 组权限 | 待验证（Phase 4） | 计划 `/proc/asound/card*/usb` VID/PID + PCM 名称；Pulse/PipeWire 环境待实测 |
 | S18 | macOS CoreAudio 枚举/匹配 + 麦克风 TCC | 待验证（Phase 4） | 计划 CoreAudio HAL + 名称/IOKit 映射；拒绝授权仅音频静音，不影响视频/控制 |
@@ -200,6 +221,11 @@ Core mock 与 `kvm::serial::SerialSession`：
 | `cargo clippy --workspace --all-targets -- -D warnings`（Phase 2） | 通过，无警告 |
 | `./target/debug/openterface --probe [--json]`（Phase 2） | KVM-GO 真机：10 USB 节点、2 匹配、1 逻辑设备 `345f:2132@00200000`（`kvm-go-gen3`，`ms2130s-video`/`kvm-go-gen3`，HID/串口/摄像头路径与协议能力），JSON 含 `logical_devices` |
 | `./target/debug/openterface --hardware --json`（Phase 2） | KVM-GO 真机：**34 passed, 0 failed (PASS)**（固件 25.05.22.10，`usb_mode_hid=target`、`usb_mode_serial=target`、`serial_session.baudrate=115200`、`input_write=true`，见 §3.6） |
+| `cargo test --workspace`（Phase 3） | **223 passed / 0 failed**（app 30、audio 18、core 27、input 20、kvm 50、platform 35、video 43；新增 video 36、app 14，覆盖格式协商/AVF 格式范围/转换 golden/MJPEG fixture/letterbox/帧管道断线恢复/CLI 退出码） |
+| `cargo fmt --all -- --check`（Phase 3） | 通过 |
+| `cargo clippy --workspace --all-targets -- -D warnings`（Phase 3） | 通过，无警告 |
+| `./target/debug/openterface --video --json`（Phase 3） | KVM-GO 真机：设备/格式枚举与协商成功（`0x200000345f2132`、`matched:345f:2132@00200000`、`1920x1080@30.000 YUY2`）；TCC 未授权环境 `ok=false, exit_code=3`（`permission_denied`），`--preview` 退出码 3 并提示授权路径 |
+| `scripts/macos-bundle.sh debug`（Phase 3） | 生成 `target/Openterface.app`（`Info.plist` 13 项含 `NSCameraUsageDescription`，ad-hoc `codesign` 通过），bundle 内二进制 `--video` 行为一致 |
 
 未完成 / 待后续阶段：
 

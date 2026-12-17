@@ -309,22 +309,24 @@ Openterface UAC 输入（target 音频）
 **目标**：三平台用原生后端采集 1080p30 视频并在窗口中低延迟显示。
 
 **代码改动**
-- [ ] `video`：`VideoSource` trait、`Frame`、`LatestFrameSlot`（只保留最新帧）、错误模型（未授权/被占用/断开/超时）
+- [x] `video`：`VideoSource` trait、`Frame`、`LatestFrameSlot`（只保留最新帧）、错误模型（未授权/被占用/断开/超时）
 - [ ] Windows 后端：MF SourceReader，设备枚举/协商（MJPG 1080p30 → 720p30 → YUYV/NV12），MJPG 解码（实测选 `zune-jpeg` 或 `turbojpeg`），断线错误恢复
 - [ ] Linux 后端：V4L2 ioctl（`v4l` 或 `nix`），MJPG 优先 + YUYV 回退，`poll` 超时，mmap 缓冲管理，sysfs 匹配
-- [ ] macOS 后端：AVFoundation（`objc2-av-foundation` + GCD 队列），`AVCaptureVideoDataOutput` 输出 BGRA；TCC 权限请求与拒绝提示；开发期 `.app` bundle 与 `Info.plist` 脚本
-- [ ] `app`：egui 渲染视频纹理（等比缩放/黑边/全屏）；FPS 与延迟统计（可选显示）
-- [ ] 解码：统一输出 RGBA/BGRA（YUYV/NV12→RGB 转换函数，SIMD 可选）
+- [x] macOS 后端：AVFoundation（实际以 `cc` 编译 Objective-C ARC shim + GCD 串行队列，`AVCaptureVideoDataOutput` 输出 BGRA）；TCC 权限请求与拒绝提示；开发期 `.app` bundle 与 `Info.plist` 脚本（`scripts/macos-bundle.sh`）
+- [x] `app`：egui 渲染视频纹理（等比缩放/黑边/全屏）；FPS 与延迟统计（`--preview` 窗口 + `--video` 诊断）
+- [x] 解码：统一输出 RGBA/BGRA（YUYV/NV12→RGB 转换函数，MJPEG 用 `zune-jpeg`，SIMD 可选）
 
 **测试**
-- [ ] 单元：格式协商决策表（各后端可支持格式集合 → 选择结果）；`LatestFrameSlot` 覆盖/丢帧行为；MJPEG 解码 golden（样例 jpg → 尺寸与像素 hash）；YUYV→RGB 已知像素 golden
-- [ ] 集成：`FakeVideoSource` 驱动帧管道（正常帧、断线、恢复、切分辨率）；UI 侧只消费最新帧
+- [x] 单元：格式协商决策表（各后端可支持格式集合 → 选择结果）；`LatestFrameSlot` 覆盖/丢帧行为；MJPEG 解码 golden（样例 jpg → 尺寸与像素 hash）；YUYV→RGB 已知像素 golden
+- [x] 集成：`FakeVideoSource` 驱动帧管道（正常帧、断线、恢复、切分辨率）；UI 侧只消费最新帧
 - [ ] 真机（三平台）：Mini-KVM / KVM-GO / V3 1080p30 显示；HDMI 未接显示无信号；HDMI 拔插恢复；USB 重插恢复
 
 **验收标准**
 - 三平台真机稳定显示 1080p30，无明显花屏/黑帧
 - 采集到显示延迟目标 ≤ 100ms（本机测量并记录），CPU 占用记录在案
 - 无信号/断线有明确状态，不崩溃不卡死
+
+> Phase 3（macOS 路径 + 跨平台纯逻辑）进度（2026-12-17）：`openterface-video` 新增 `avf`（Objective-C ARC shim：`AVCaptureSession`/`AVCaptureVideoDataOutput` BGRA、GCD 串行投递队列、NSCondition 只保留最新帧、TCC 状态/请求、断线通知）、`avf_format`（AVFoundation 原始格式范围展开/去重/排序与协商）、`convert`（YUYV/NV12/BGRA/strided BGRA→RGBA/BGRA/RGB24）、`decode`（`zune-jpeg`，fixture JPEG golden）、`layout`（`letterbox` 等比黑边几何）、`pipeline`（`CapturePipeline` 后台采集线程、断线重连、无信号超时状态、统计）、`FakeVideoSource::with_size_limit`。`openterface-app` 新增 `--video [--json] [--device] [--frames] [--timeout-ms] [--save-frame] [--save-frame-index]`（报告平台摄像头/AVF 设备/格式/协商/采集统计、PPM 导出、退出码 0/1/2/3/4/5/6 映射）与 `--preview [--device]`（egui 0.32.3/eframe 0.32.3 `glow` 纹理显示、`letterbox` 黑边、F10/F11/Esc 全屏、状态栏 FPS/帧等待/丢帧/断线/无信号错误横幅）。`scripts/macos-bundle.sh [debug|release]` 生成带 `NSCameraUsageDescription` 的 ad-hoc 签名 `target/Openterface.app`。`cargo test --workspace` **223 passed / 0 failed**（app 30、audio 18、core 27、input 20、kvm 50、platform 35、video 43；较 Phase 2 新增 video 36、app 14），fmt/clippy 全绿；KVM-GO 真机 `--video` 正确枚举并协商 `1920x1080@30.000 YUY2`，但当前非交互终端/未授权 TCC 下权限请求被拒，报告 `authorization=not-determined`、`error_kind=permission_denied`、退出码 3；真机 1080p30 显示/延迟/拔插恢复需在已授权 `.app` 中由用户验证。Windows MF / Linux V4L2 后端与真机按约定由用户单独验证。
 
 ---
 
@@ -459,7 +461,7 @@ Openterface UAC 输入（target 音频）
 | S11 | CH9329 9600/115200 探测与切换命令序列在三设备上的实际波特率 | 串口连接 | P1 | 待验证 |
 | S12 | Wayland 下 winit 指针锁定/相对移动可用性，不可用时的回退 | 输入 | P5 | 待验证 |
 | S13 | KVM-GO 串口与复合设备跨 USB 端口链时的匹配（不依赖端口链的 VID/PID 匹配是否足够） | 多设备/复插 | P2/P6 | P0 真机验证通过：视频设备在 USB2 Hub（`USB2 Video@01140000`）与直连端口（`USB3 Video@01200000`）间变化仍正确识别为 KVM-GO Gen3，串口/视频不在同一端口链不影响匹配 |
-| S14 | `egui/wgpu` 在 Linux/X11+Wayland 与 macOS 的构建/运行依赖与性能 | UI | P0/P3 | 未开始（Phase 3 引入依赖后实测） |
+| S14 | `egui/wgpu` 在 Linux/X11+Wayland 与 macOS 的构建/运行依赖与性能 | UI | P0/P3 | macOS 已验证：`eframe/egui 0.32.3`（`default-features=false` + `glow`/`default_fonts`）兼容 Rust 1.85，编译/链接通过；Linux/Windows 待实测 |
 | S15 | Windows 串口独占/打开参数、DTR 行为与旧实现对齐 | 串口 | P1 | 待验证 |
 | S16 | Windows WASAPI 端点与 Openterface USB 音频设备匹配（endpoint/实例 ID 是否可得 VID/PID，否则按名称）、shared-mode 格式 | Windows 音频 | P0/P4 | P0：仅纯逻辑/Fake 回环测试；WASAPI 待 Phase 4 |
 | S17 | Linux 音频后端选型与 PulseAudio/PipeWire 环境下设备匹配（ALSA 名/card 号/`/proc/asound` VID/PID）、`audio` 组权限 | Linux 音频 | P0/P4 | P0：仅纯逻辑/Fake 回环测试；ALSA 待 Phase 4 |
@@ -489,7 +491,7 @@ Openterface UAC 输入（target 音频）
 - [ ] Phase 0 — 仓库骨架、Core FFI、三平台 spike（骨架与测试完成；Windows/Linux 构建与真机 spike 待做）
 - [ ] Phase 1 — 串口链路与输入包（macOS 已完成并真机 34 passed/0 failed；Windows/Linux 串口后端与真机待验证）
 - [x] Phase 2 — 设备发现、匹配、芯片 HID、USB 模式（macOS 路径 + 跨平台纯逻辑已完成，真机 KVM-GO 34 passed/0 failed；Windows/Linux 后端与 Mini-KVM/V3 真机待验证）
-- [ ] Phase 3 — 三平台原生视频采集与显示
+- [x] Phase 3 — 三平台原生视频采集与显示（macOS AVFoundation + 跨平台纯逻辑 + egui 预览已完成；Windows MF / Linux V4L2 与真机待验证）
 - [ ] Phase 4 — 三平台原生音频链路
 - [ ] Phase 5 — 键鼠输入捕获与映射
 - [ ] Phase 6 — 会话编排、热插拔、基础 UI

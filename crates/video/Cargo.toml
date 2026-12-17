@@ -9,3 +9,7 @@ repository.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+zune-jpeg.workspace = true
+
+[build-dependencies]
+cc = "1"

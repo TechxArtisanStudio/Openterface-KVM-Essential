@@ -3,13 +3,20 @@
 //! Phase 0 exposes diagnostic subcommands only:
 //! - `--probe [--json] [--all]`: Core version + USB enumeration + generation matching
 //! - `--hardware [--json] [--serial-path <dev>]`: real HID/serial backend test (macOS)
+//! - `--video [--json] [--device <uid>] [--frames <n>] [--timeout-ms <n>]
+//!   [--save-frame <path>] [--save-frame-index <n>]`: AVFoundation capture diagnostics (macOS)
 //! - `--version`, `--help`
 //!
-//! The egui UI is added in Phase 3+.
+//! The egui preview window (`--preview`) is added on top of the same video backend.
 
 #[cfg(target_os = "macos")]
 mod hardware;
+#[cfg(target_os = "macos")]
+mod macos_video;
+#[cfg(target_os = "macos")]
+mod preview;
 mod probe;
+mod video;
 
 use std::process::ExitCode;
 
@@ -26,20 +33,68 @@ openterface - minimal cross-platform KVM host (Openterface_Rust)
 USAGE:
     openterface --probe [--json] [--all]
     openterface --hardware [--json] [--serial-path <device>]
+    openterface --video [--json] [--device <unique-id>] [--frames <n>]
+                        [--timeout-ms <n>] [--save-frame <path>]
+                        [--save-frame-index <n>]
+    openterface --preview [--device <unique-id>]
     openterface --version
     openterface --help
 
 OPTIONS:
-    --probe          Print Core version, enumerate USB devices and identify
-                     supported Openterface generations
-    --hardware       Run real HID feature-report and serial tests against an
-                     attached device (macOS Phase 1 backend)
-    --serial-path    Override the serial callout device used by --hardware
-                     (default: first /dev/cu.usbmodem*)
-    --json           JSON output (with --probe or --hardware)
-    --all            Include unrelated USB devices in --probe output
-    -V, --version    Print app and Core versions
-    -h, --help       Print this help";
+    --probe            Print Core version, enumerate USB devices and identify
+                       supported Openterface generations
+    --hardware         Run real HID feature-report and serial tests against an
+                       attached device (macOS Phase 1 backend)
+    --video            Capture video frames through AVFoundation (macOS Phase 3
+                       backend), negotiate the best format and report FPS and
+                       frame-wait statistics
+    --preview          Open the egui preview window streaming the captured video
+                       (macOS Phase 3 AVFoundation backend)
+    --device           Video device unique id / camera path for --video/--preview
+                       (default: the matched Openterface camera, else first camera)
+    --frames           Number of frames to measure with --video (default: 30)
+    --timeout-ms       Overall capture deadline for --video in milliseconds
+                       (default: 5000)
+    --save-frame       Write one captured frame as a binary PPM (P6) image
+    --save-frame-index Zero-based captured frame saved by --save-frame (default: 0)
+    --serial-path      Override the serial callout device used by --hardware
+                       (default: first /dev/cu.usbmodem*)
+    --json             JSON output (with --probe, --hardware or --video)
+    --all              Include unrelated USB devices in --probe output
+    -V, --version      Print app and Core versions
+    -h, --help         Print this help";
+
+const EXIT_USAGE: u8 = 2;
+#[cfg(not(target_os = "macos"))]
+const EXIT_VIDEO_UNSUPPORTED: u8 = 6;
+
+fn parse_u32_arg(flag: &str, value: Option<&String>) -> Result<u32, ()> {
+    let Some(value) = value else {
+        eprintln!("{flag} requires a number");
+        return Err(());
+    };
+    match value.parse::<u32>() {
+        Ok(parsed) => Ok(parsed),
+        Err(_) => {
+            eprintln!("{flag} expects a non-negative integer, got '{value}'");
+            Err(())
+        }
+    }
+}
+
+fn parse_u64_arg(flag: &str, value: Option<&String>) -> Result<u64, ()> {
+    let Some(value) = value else {
+        eprintln!("{flag} requires a number");
+        return Err(());
+    };
+    match value.parse::<u64>() {
+        Ok(parsed) => Ok(parsed),
+        Err(_) => {
+            eprintln!("{flag} expects a non-negative integer, got '{value}'");
+            Err(())
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -51,23 +106,66 @@ fn main() -> ExitCode {
     let mut probe_mode = false;
     #[allow(unused_mut)]
     let mut hardware_mode = false;
+    let mut video_mode = false;
+    let mut preview_mode = false;
     let mut json = false;
     let mut all = false;
     let mut serial_path: Option<String> = None;
+    let mut device: Option<String> = None;
+    let mut frames: u32 = 30;
+    let mut timeout_ms: u64 = 5_000;
+    let mut save_frame: Option<String> = None;
+    let mut save_frame_index: u32 = 0;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--probe" => probe_mode = true,
             "--hardware" => hardware_mode = true,
+            "--video" => video_mode = true,
+            "--preview" => preview_mode = true,
             "--json" => json = true,
             "--all" => all = true,
             "--serial-path" => match iter.next() {
                 Some(value) => serial_path = Some(value.clone()),
                 None => {
                     eprintln!("--serial-path requires a device path");
-                    return ExitCode::from(2);
+                    return ExitCode::from(EXIT_USAGE);
                 }
+            },
+            "--device" => match iter.next() {
+                Some(value) => device = Some(value.clone()),
+                None => {
+                    eprintln!("--device requires a device unique id");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            },
+            "--frames" => match parse_u32_arg("--frames", iter.next()) {
+                Ok(value) if value > 0 => frames = value,
+                Ok(_) => {
+                    eprintln!("--frames must be at least 1");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                Err(()) => return ExitCode::from(EXIT_USAGE),
+            },
+            "--timeout-ms" => match parse_u64_arg("--timeout-ms", iter.next()) {
+                Ok(value) if value > 0 => timeout_ms = value,
+                Ok(_) => {
+                    eprintln!("--timeout-ms must be at least 1");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                Err(()) => return ExitCode::from(EXIT_USAGE),
+            },
+            "--save-frame" => match iter.next() {
+                Some(value) => save_frame = Some(value.clone()),
+                None => {
+                    eprintln!("--save-frame requires an output path");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            },
+            "--save-frame-index" => match parse_u32_arg("--save-frame-index", iter.next()) {
+                Ok(value) => save_frame_index = value,
+                Err(()) => return ExitCode::from(EXIT_USAGE),
             },
             "-h" | "--help" => {
                 println!("{HELP}");
@@ -79,25 +177,38 @@ fn main() -> ExitCode {
             }
             other => {
                 eprintln!("unknown argument: {other}\n\n{HELP}");
-                return ExitCode::from(2);
+                return ExitCode::from(EXIT_USAGE);
             }
         }
     }
 
-    if probe_mode && hardware_mode {
-        eprintln!("--probe and --hardware are mutually exclusive");
-        return ExitCode::from(2);
+    let modes = [probe_mode, hardware_mode, video_mode, preview_mode];
+    if modes.iter().filter(|selected| **selected).count() > 1 {
+        eprintln!("--probe, --hardware, --video and --preview are mutually exclusive");
+        return ExitCode::from(EXIT_USAGE);
     }
 
-    if !probe_mode && !hardware_mode {
-        eprintln!("no command given; try --probe, --hardware or --help");
-        return ExitCode::from(2);
+    if !probe_mode && !hardware_mode && !video_mode && !preview_mode {
+        eprintln!("no command given; try --probe, --hardware, --video, --preview or --help");
+        return ExitCode::from(EXIT_USAGE);
     }
+
+    let video_option_used = device.is_some()
+        || frames != 30
+        || timeout_ms != 5_000
+        || save_frame.is_some()
+        || save_frame_index != 0;
 
     if probe_mode {
         if serial_path.is_some() {
             eprintln!("--serial-path only applies to --hardware");
-            return ExitCode::from(2);
+            return ExitCode::from(EXIT_USAGE);
+        }
+        if video_option_used {
+            eprintln!(
+                "--device/--frames/--timeout-ms/--save-frame only apply to --video or --preview"
+            );
+            return ExitCode::from(EXIT_USAGE);
         }
         let usb = enumerate_usb();
         let hid = enumerate_hid_interfaces();
@@ -112,26 +223,98 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if hardware_mode {
+        if video_option_used {
+            eprintln!(
+                "--device/--frames/--timeout-ms/--save-frame only apply to --video or --preview"
+            );
+            return ExitCode::from(EXIT_USAGE);
+        }
+        return run_hardware(hardware_mode, serial_path, json);
+    }
+
+    if video_mode {
+        if serial_path.is_some() {
+            eprintln!("--serial-path only applies to --hardware");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        let options = video::VideoOptions {
+            device,
+            frames,
+            timeout_ms,
+            save_frame,
+            save_frame_index,
+        };
+        let outcome = video::run(&options);
+        if json {
+            println!("{}", video::render_json(&outcome.report));
+        } else {
+            print!("{}", video::render_text(&outcome.report));
+        }
+        return ExitCode::from(outcome.exit_code);
+    }
+
+    // --preview
+    if serial_path.is_some() {
+        eprintln!("--serial-path only applies to --hardware");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    if json {
+        eprintln!("--json is not supported with --preview");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    if frames != 30 || timeout_ms != 5_000 || save_frame.is_some() || save_frame_index != 0 {
+        eprintln!("--frames/--timeout-ms/--save-frame only apply to --video");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    match video::prepare_preview(device.as_deref()) {
+        Ok(prepared) => run_preview(prepared),
+        Err(error) => {
+            eprintln!("preview unavailable: {}", error.message);
+            ExitCode::from(error.exit_code)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_hardware(hardware_mode: bool, serial_path: Option<String>, json: bool) -> ExitCode {
+    let _ = hardware_mode;
+    let options = hardware::HardwareOptions { serial_path };
+    let report = hardware::run(&options);
+    if json {
+        println!("{}", hardware::render_json(&report));
+    } else {
+        print!("{}", hardware::render_text(&report));
+    }
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_hardware(_hardware_mode: bool, _serial_path: Option<String>, _json: bool) -> ExitCode {
+    eprintln!("--hardware is only implemented on macOS in Phase 0");
+    ExitCode::from(EXIT_USAGE)
+}
+
+fn run_preview(prepared: video::PreviewSource) -> ExitCode {
     #[cfg(target_os = "macos")]
     {
-        let options = hardware::HardwareOptions { serial_path };
-        let report = hardware::run(&options);
-        if json {
-            println!("{}", hardware::render_json(&report));
-        } else {
-            print!("{}", hardware::render_text(&report));
-        }
-        if report.ok {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(1)
+        match preview::run(prepared) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("preview failed: {error}");
+                ExitCode::from(1)
+            }
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = serial_path;
-        eprintln!("--hardware is only implemented on macOS in Phase 0");
-        ExitCode::from(2)
+        let _ = prepared;
+        eprintln!("--preview is only implemented on macOS in this phase");
+        ExitCode::from(EXIT_VIDEO_UNSUPPORTED)
     }
 }
 

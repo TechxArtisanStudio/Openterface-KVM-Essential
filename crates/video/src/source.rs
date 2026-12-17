@@ -31,6 +31,8 @@ pub struct FakeVideoSource {
     pending_disconnects: u32,
     /// When true, `next_frame` always fails with `Timeout`.
     always_timeout: bool,
+    /// Synthetic frame dimensions are clamped to this limit (default 4).
+    size_limit: u32,
 }
 
 impl FakeVideoSource {
@@ -41,7 +43,15 @@ impl FakeVideoSource {
             sequence: 0,
             pending_disconnects: 0,
             always_timeout: false,
+            size_limit: 4,
         }
+    }
+
+    /// Clamp synthetic frames to `limit` pixels per axis instead of 4.
+    /// Useful for tests that observe resolution changes.
+    pub fn with_size_limit(mut self, limit: u32) -> Self {
+        self.size_limit = limit.max(1);
+        self
     }
 
     /// Simulate an unplug for the next `frames` frame requests.
@@ -83,8 +93,8 @@ impl VideoSource for FakeVideoSource {
         let sequence = self.sequence;
         self.sequence += 1;
         // Small synthetic frame whose first byte encodes the sequence.
-        let width = format.width.min(4);
-        let height = format.height.min(4);
+        let width = format.width.min(self.size_limit);
+        let height = format.height.min(self.size_limit);
         let len = Frame::expected_len(width, height, FrameFormat::Rgba8);
         let mut data = vec![0u8; len];
         data[0] = sequence as u8;

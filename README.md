@@ -14,9 +14,9 @@
 ## 文档
 
 - [计划方案](docs/Openterface_Rust_Plan.md)
-- [平台实测笔记（Phase 0 / Phase 1）](docs/platform-notes.md)
+- [平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3）](docs/platform-notes.md)
 
-## 快速开始（Phase 0/1 诊断）
+## 快速开始（三平台阶段诊断，当前 macOS 后端最完整）
 
 需要 Rust 1.100.1（由 `rust-toolchain.toml` 固定）、C 编译器与 libclang（bindgen 使用）；Core 源码通过 git submodule 固定在 `third_party/Openterface_Core`。
 
@@ -31,9 +31,18 @@ cargo run -p openterface-app -- --probe --json   # JSON 输出
 # macOS 真机诊断（只读：HID 读 MS2130S 寄存器 + 串口 0x17 查询，不切换 USB 模式）
 cargo run -p openterface-app -- --hardware
 cargo run -p openterface-app -- --hardware --serial-path /dev/cu.usbmodem02615C0D11011 --json
+
+# Phase 3 macOS 视频诊断与预览（AVFoundation；摄像头需要 TCC 授权）
+cargo run -p openterface-app -- --video --json --frames 30 --timeout-ms 5000 --save-frame /tmp/frame.ppm
+cargo run -p openterface-app -- --preview
+# 需要授权提示/系统设置授权时，构建 ad-hoc 签名 .app（Info.plist 含 NSCameraUsageDescription）
+scripts/macos-bundle.sh debug
+open target/Openterface.app --args --preview
 ```
 
 ## 状态
+
+**Phase 3（macOS 路径 + 跨平台纯逻辑）** 已完成：`openterface-video` 新增 AVFoundation 后端（`cc` 编译 Objective-C ARC shim，`AVCaptureSession`/`AVCaptureVideoDataOutput` BGRA、GCD 串行队列 + 只保留最新帧、TCC 状态与请求、断线/占用/权限错误映射）、格式协商（AVF 原始格式范围展开与 `select_format` 决策表）、统一像素转换（YUYV/NV12/BGRA/strided BGRA→RGBA/BGRA/RGB24，BT.601 定点）、MJPEG 解码（`zune-jpeg` + 24x16 fixture golden）、`letterbox` 等比黑边布局、`CapturePipeline`（后台采集线程、断线重连、无信号超时状态、FPS/帧等待/丢帧统计）与 `FakeVideoSource` 测试；`openterface-app` 新增 `--video` 诊断（设备/格式/权限/采集统计、PPM 导出、退出码 0/1/2/3/4/5/6）与 `--preview` egui 窗口（`eframe 0.32.3` `glow` 纹理、等比黑边、F10 全屏、状态栏与无信号/断线错误横幅），`scripts/macos-bundle.sh` 生成带 `NSCameraUsageDescription` 的签名 `.app`。`cargo test --workspace` **223 passed / 0 failed**（app 30、audio 18、core 27、input 20、kvm 50、platform 35、video 43），fmt/clippy 全绿；KVM-GO 真机 `--video` 正确枚举并协商 `1920x1080@30.000 YUY2`，但当前非交互终端未获 TCC 摄像头授权（报告 `permission_denied`、退出码 3），真机 1080p30 显示/延迟/无信号恢复与 Windows MF / Linux V4L2 后端待用户在对应环境验证。
 
 Phase 0 基础框架、**Phase 1（macOS）串口链路与输入包**、**Phase 2（macOS 路径 + 跨平台纯逻辑）设备发现/匹配/芯片 HID/USB 模式**已完成：Core FFI 编译链接、backend vtable 桥接（mock HID/串口）、`MockSerialBackend` 全命令应答（`GET_INFO`/`GET_PARA_CFG`/`SET_PARA_CFG`/`CMD_RESET`/`0x17`/键鼠媒体 ACK）、`kvm::serial::SerialSession`（CH9329 9600/115200 探测切换、CH32V208 固定 115200、错误映射、USB 模式查询/切换）、`input` 键鼠/媒体/Apple Fn 状态与包构建（含 CH9329 workaround flag）、`StreamParser` 容错解析、`tests/fixtures` golden 字节；Phase 2 新增 `platform::match_rules`（`match_devices`/`MatchedDevice`/`select_hid_interface`/`select_camera`/`select_serial_port`）与 macOS 枚举输入（IOKit HID/串口、`system_profiler` 摄像头），`kvm::chip::ChipSession`（三芯片检测/MS2109·MS2109S·MS2130S 寄存器表/固件解码/GPIO0→SPDIFOUT 启动初始化/连续失败降级）、`kvm::video_status::InputStatusMonitor`、`kvm::usb_mode::UsbModeController`（CH32V208 `0x17`、MS21xx SPDIFOUT 位含固件阈值 `24081309`、CH9329 寄存器+DTR 脉冲钩子）；`--probe`/`--hardware` 均改走匹配规则，`--probe` 输出逻辑设备 `logical_devices`（profile、HID/串口/摄像头路径、能力），`--hardware` 由匹配解析 profile 替代硬编码。
 

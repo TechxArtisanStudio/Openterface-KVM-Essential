@@ -159,6 +159,8 @@ pub enum VideoError {
     NotStarted,
     #[error("decode error: {0}")]
     Decode(String),
+    #[error("invalid frame: {0}")]
+    InvalidFrame(String),
     #[error("backend error: {0}")]
     Backend(String),
 }

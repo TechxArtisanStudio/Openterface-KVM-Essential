@@ -14,6 +14,10 @@ path = "src/main.rs"
 [dependencies]
 openterface-core.workspace = true
 openterface-platform.workspace = true
+openterface-video.workspace = true
 openterface-kvm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }

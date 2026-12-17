@@ -72,3 +72,70 @@ fn probe_text_output_mentions_versions() {
     assert!(stdout.contains("core version:"));
     assert!(stdout.contains("usb devices:"));
 }
+
+#[test]
+fn video_usage_errors_exit_with_code_two() {
+    let cases: &[&[&str]] = &[
+        &["--probe", "--video"],
+        &["--video", "--preview"],
+        &["--video", "--frames", "0"],
+        &["--video", "--frames", "abc"],
+        &["--video", "--timeout-ms", "0"],
+        &["--video", "--frames"],
+        &["--probe", "--device", "foo"],
+        &["--video", "--serial-path", "/dev/null"],
+        &["--preview", "--json"],
+        &["--preview", "--frames", "10"],
+    ];
+    for args in cases {
+        let output = binary().args(*args).output().expect("run usage error");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn help_mentions_video_and_preview_modes() {
+    let help = binary().arg("--help").output().expect("run --help");
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("--video"));
+    assert!(stdout.contains("--preview"));
+    assert!(stdout.contains("--save-frame"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn video_json_report_is_machine_readable_and_exit_code_matches() {
+    // Short timeout and a single frame keep the smoke test fast when the
+    // environment has no camera permission or no video signal.
+    let output = binary()
+        .args(["--video", "--json", "--timeout-ms", "300", "--frames", "1"])
+        .output()
+        .expect("run --video --json");
+    let code = output.status.code().expect("exit code");
+    assert_ne!(code, 2, "unexpected usage error");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("video JSON output");
+    assert_eq!(value["app_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["backend"], "AVFoundation");
+    assert!(value["ok"].is_boolean());
+    assert_eq!(value["exit_code"], code);
+    assert!(value["platform_cameras"].is_array());
+    assert!(value["avf_devices"].is_array());
+    assert!(value["formats"].is_array());
+    if !value["ok"].as_bool().unwrap() {
+        assert!(value["error_kind"].is_string());
+        assert!(value["error"].is_string());
+    }
+    // The selected device and negotiated format are decided before the
+    // permission/capture step, so they should be present on a camera host.
+    if !value["avf_devices"].as_array().unwrap().is_empty() {
+        assert!(value["selected_device"].is_string());
+        assert_eq!(value["negotiated_format"], "1920x1080@30.000 YUY2");
+    }
+}

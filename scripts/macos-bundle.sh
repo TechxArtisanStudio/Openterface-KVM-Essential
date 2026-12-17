@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Build the `openterface` binary as a minimal macOS .app bundle with an
+# Info.plist that declares NSCameraUsageDescription.
+#
+# TCC (camera permission) tracks the app bundle identity, so running the
+# bundled executable lets macOS show the "allow camera access" prompt and
+# lets you grant access in System Settings > Privacy & Security > Camera.
+#
+# Usage:
+#   scripts/macos-bundle.sh [debug|release]
+#
+# Output:
+#   target/Openterface.app
+#   target/Openterface.app/Contents/MacOS/openterface
+#
+# Run the bundled diagnostics:
+#   target/Openterface.app/Contents/MacOS/openterface --video
+# Or launch the preview via LaunchServices:
+#   open target/Openterface.app --args --preview
+
+set -euo pipefail
+
+PROFILE="${1:-release}"
+case "$PROFILE" in
+    debug|release) ;;
+    *)
+        echo "usage: $0 [debug|release]" >&2
+        exit 2
+        ;;
+esac
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+export PATH="$HOME/.cargo/bin:$PATH"
+if [ "$PROFILE" = "release" ]; then
+    cargo build --release -p openterface-app
+    BIN="$ROOT/target/release/openterface"
+else
+    cargo build -p openterface-app
+    BIN="$ROOT/target/debug/openterface"
+fi
+
+APP="$ROOT/target/Openterface.app"
+CONTENTS="$APP/Contents"
+MACOS_DIR="$CONTENTS/MacOS"
+RESOURCES_DIR="$CONTENTS/Resources"
+
+rm -rf "$APP"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+cp "$BIN" "$MACOS_DIR/openterface"
+chmod +x "$MACOS_DIR/openterface"
+
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)"
+if [ -z "$VERSION" ]; then
+    VERSION="0.1.0"
+fi
+
+cat > "$CONTENTS/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Openterface</string>
+    <key>CFBundleExecutable</key>
+    <string>openterface</string>
+    <key>CFBundleIdentifier</key>
+    <string>studio.techxartisan.openterface.rust</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Openterface</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$VERSION</string>
+    <key>CFBundleVersion</key>
+    <string>$VERSION</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Openterface captures video from the connected KVM device camera to show the target computer screen.</string>
+</dict>
+</plist>
+PLIST
+
+# Ad-hoc signature so TCC can attribute permissions to this bundle.
+if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$APP" >/dev/null
+fi
+
+echo "Built $APP"
+echo "  binary: $MACOS_DIR/openterface"
+echo "  run:    \"$MACOS_DIR/openterface\" --video"
+echo "  preview: open \"$APP\" --args --preview"
