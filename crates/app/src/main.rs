@@ -14,7 +14,9 @@ mod probe;
 use std::process::ExitCode;
 
 use openterface_core::{core_native_version, core_version, core_version_string};
-use openterface_platform::enumerate_usb;
+use openterface_platform::{
+    enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
+};
 
 use crate::probe::{build_report, render_json, render_text};
 
@@ -97,8 +99,11 @@ fn main() -> ExitCode {
             eprintln!("--serial-path only applies to --hardware");
             return ExitCode::from(2);
         }
-        let devices = enumerate_usb();
-        let report = build_report(devices, all);
+        let usb = enumerate_usb();
+        let hid = enumerate_hid_interfaces();
+        let cameras = enumerate_cameras();
+        let serial_ports = enumerate_serial_ports();
+        let report = build_report(usb, &hid, &cameras, &serial_ports, all);
         if json {
             println!("{}", render_json(&report));
         } else {

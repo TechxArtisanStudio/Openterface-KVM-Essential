@@ -25,6 +25,8 @@ use openterface_core::{
 };
 use serde::Serialize;
 
+use crate::match_rules::SerialPortDescriptor;
+
 pub const BACKEND_NAME: &str = "iokit+posix";
 
 // ── IOKit / CoreFoundation FFI ───────────────────────────────────────────
@@ -36,7 +38,10 @@ type CfTypeId = usize;
 const K_IO_HID_OPTIONS_TYPE_NONE: u32 = 0;
 const K_IO_HID_REPORT_TYPE_FEATURE: c_int = 2;
 const K_CF_NUMBER_SINT32_TYPE: c_int = 3;
+const K_CF_NUMBER_SINT64_TYPE: c_int = 4;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+/// `kIOMainPortDefault` (0) is the modern spelling of `kIOMasterPortDefault`.
+const K_IO_MAIN_PORT_DEFAULT: u32 = 0;
 
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {
@@ -59,6 +64,25 @@ extern "C" {
         report_id: CfIndex,
         report: *mut u8,
         report_length: *mut CfIndex,
+    ) -> IoReturn;
+    fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+    fn IOServiceGetMatchingServices(
+        main_port: u32,
+        matching: *const c_void,
+        existing: *mut u32,
+    ) -> IoReturn;
+    fn IOIteratorNext(iterator: u32) -> u32;
+    fn IOObjectRelease(object: u32) -> IoReturn;
+    fn IORegistryEntryCreateCFProperty(
+        entry: u32,
+        key: *const c_void,
+        allocator: *const c_void,
+        options: u32,
+    ) -> *const c_void;
+    fn IORegistryEntryGetParentEntry(
+        entry: u32,
+        plane: *const c_char,
+        parent: *mut u32,
     ) -> IoReturn;
 }
 
@@ -375,9 +399,11 @@ pub fn enumerate_hid_devices() -> Vec<MacHidDevice> {
 
 /// Locate the HID device described by `device`.
 ///
-/// `hid_path` accepts `"<vid>:<pid>@<location>"` (hex). An empty or
-/// unparsable path falls back to VID/PID from the device info. Among
-/// candidates, a vendor-defined usage page (`0xFF00`) wins.
+/// `hid_path` accepts `"<vid>:<pid>@<location>"` (hex). A parsable locator
+/// selects the HID interface it names even when the device info describes a
+/// companion node (e.g. a serial `DeviceInfo` carrying the video HID locator).
+/// An empty or unparsable path falls back to VID/PID from the device info.
+/// Among candidates, a vendor-defined usage page (`0xFF00`) wins.
 pub fn find_hid_device<'a>(
     devices: &'a [MacHidDevice],
     vendor_id: u16,
@@ -385,10 +411,10 @@ pub fn find_hid_device<'a>(
     hid_path: &str,
 ) -> Option<&'a MacHidDevice> {
     let locator = parse_hid_locator(hid_path);
-    let (vid, pid) = if vendor_id != 0 || product_id != 0 {
-        (vendor_id, product_id)
-    } else if let Some((vid, pid, _)) = locator {
+    let (vid, pid) = if let Some((vid, pid, _)) = locator {
         (vid, pid)
+    } else if vendor_id != 0 || product_id != 0 {
+        (vendor_id, product_id)
     } else {
         return None;
     };
@@ -1224,6 +1250,254 @@ pub fn default_serial_port() -> Option<String> {
     names.first().map(|name| format!("/dev/{name}"))
 }
 
+// ── Serial port enumeration (IOKit) ─────────────────────────────────────
+
+/// USB metadata found on one IOKit ancestor of an `IOSerialBSDClient`.
+///
+/// Walking up the IOService plane goes `IOSerialBSDClient` -> USB ACM data /
+/// interface -> `IOUSBHostDevice`; VID/PID usually appear first and the
+/// port `locationID` only on the device node.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct UsbAncestorProps {
+    vendor_id: Option<u32>,
+    product_id: Option<u32>,
+    location_id: Option<u32>,
+}
+
+/// Merge the first available USB metadata from an ancestor chain ordered from
+/// the serial client towards the root.
+fn merge_serial_metadata(
+    ancestors: &[UsbAncestorProps],
+) -> (Option<u16>, Option<u16>, Option<u32>) {
+    let mut vendor_id = None;
+    let mut product_id = None;
+    let mut location = None;
+    for props in ancestors {
+        if vendor_id.is_none() {
+            vendor_id = props
+                .vendor_id
+                .and_then(|value| u16::try_from(value).ok())
+                .filter(|value| *value != 0);
+        }
+        if product_id.is_none() {
+            product_id = props
+                .product_id
+                .and_then(|value| u16::try_from(value).ok())
+                .filter(|value| *value != 0);
+        }
+        if location.is_none() {
+            location = props.location_id.filter(|value| *value != 0);
+        }
+        if vendor_id.is_some() && product_id.is_some() && location.is_some() {
+            break;
+        }
+    }
+    (vendor_id, product_id, location)
+}
+
+unsafe fn cf_key(key: &str) -> *const c_void {
+    match CString::new(key) {
+        Ok(c_key) => {
+            CFStringCreateWithCString(ptr::null(), c_key.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        }
+        Err(_) => ptr::null(),
+    }
+}
+
+/// Read a registry entry property; returns an owned CF object or null.
+unsafe fn iokit_property(entry: u32, key: &str) -> *const c_void {
+    let cf_key = cf_key(key);
+    if cf_key.is_null() {
+        return ptr::null();
+    }
+    let value = IORegistryEntryCreateCFProperty(entry, cf_key, ptr::null(), 0);
+    CFRelease(cf_key);
+    value
+}
+
+unsafe fn iokit_number_property(entry: u32, key: &str) -> Option<i64> {
+    let value = iokit_property(entry, key);
+    if value.is_null() {
+        return None;
+    }
+    let result = if CFGetTypeID(value) == CFNumberGetTypeID() {
+        let mut out: i64 = 0;
+        if CFNumberGetValue(
+            value,
+            K_CF_NUMBER_SINT64_TYPE,
+            &mut out as *mut i64 as *mut c_void,
+        ) != 0
+        {
+            Some(out)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    CFRelease(value);
+    result
+}
+
+unsafe fn iokit_string_property(entry: u32, key: &str) -> Option<String> {
+    let value = iokit_property(entry, key);
+    if value.is_null() {
+        return None;
+    }
+    let result = if CFGetTypeID(value) == CFStringGetTypeID() {
+        let mut buffer = [0 as c_char; 1024];
+        if CFStringGetCString(
+            value,
+            buffer.as_mut_ptr(),
+            buffer.len() as CfIndex,
+            K_CF_STRING_ENCODING_UTF8,
+        ) != 0
+        {
+            Some(
+                CStr::from_ptr(buffer.as_ptr())
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    CFRelease(value);
+    result
+}
+
+/// Collect USB metadata from the ancestors of `entry` (IOService plane).
+///
+/// The caller keeps ownership of `entry`; every parent reference acquired
+/// here is released before returning.
+unsafe fn collect_usb_ancestors(entry: u32) -> Vec<UsbAncestorProps> {
+    let mut ancestors = Vec::new();
+    let plane = c"IOService";
+    let mut current = entry;
+    let mut owned: Option<u32> = None;
+    for _ in 0..32 {
+        let mut parent: u32 = 0;
+        let kr = IORegistryEntryGetParentEntry(current, plane.as_ptr(), &mut parent as *mut u32);
+        if let Some(object) = owned.take() {
+            IOObjectRelease(object);
+        }
+        if kr != 0 || parent == 0 {
+            break;
+        }
+        owned = Some(parent);
+        current = parent;
+        let props = UsbAncestorProps {
+            vendor_id: iokit_number_property(current, "idVendor")
+                .and_then(|value| u32::try_from(value).ok()),
+            product_id: iokit_number_property(current, "idProduct")
+                .and_then(|value| u32::try_from(value).ok()),
+            location_id: iokit_number_property(current, "locationID")
+                .and_then(|value| u32::try_from(value).ok()),
+        };
+        if props.vendor_id.is_some() || props.product_id.is_some() || props.location_id.is_some() {
+            ancestors.push(props);
+        }
+        if props.vendor_id.is_some() && props.product_id.is_some() && props.location_id.is_some() {
+            break;
+        }
+    }
+    if let Some(object) = owned {
+        IOObjectRelease(object);
+    }
+    ancestors
+}
+
+unsafe fn serial_port_from_entry(entry: u32) -> Option<SerialPortDescriptor> {
+    let raw_path = iokit_string_property(entry, "IOCalloutDevice")?;
+    let path = normalize_serial_path(&raw_path)?;
+    let ancestors = collect_usb_ancestors(entry);
+    let (vendor_id, product_id, location) = merge_serial_metadata(&ancestors);
+    // Skip non-USB nodes (debug console, Bluetooth); they carry no USB
+    // ancestor and would otherwise act as wildcard fallbacks.
+    if vendor_id.is_none() && product_id.is_none() {
+        return None;
+    }
+    Some(SerialPortDescriptor {
+        path,
+        vendor_id,
+        product_id,
+        location,
+    })
+}
+
+/// Enumerate `/dev/cu.*` serial callout devices with USB VID/PID/location.
+///
+/// Uses IOKit directly (`IOSerialBSDClient` -> USB ancestors) so no external
+/// `ioreg` process is spawned and the call stays in the millisecond range.
+pub fn enumerate_serial_ports() -> Vec<SerialPortDescriptor> {
+    unsafe {
+        let matching = IOServiceMatching(c"IOSerialBSDClient".as_ptr());
+        if matching.is_null() {
+            return Vec::new();
+        }
+        let mut iterator: u32 = 0;
+        // `IOServiceGetMatchingServices` consumes the matching dictionary.
+        let kr = IOServiceGetMatchingServices(
+            K_IO_MAIN_PORT_DEFAULT,
+            matching as *const c_void,
+            &mut iterator as *mut u32,
+        );
+        if kr != 0 || iterator == 0 {
+            return Vec::new();
+        }
+        let mut ports = Vec::new();
+        loop {
+            let entry = IOIteratorNext(iterator);
+            if entry == 0 {
+                break;
+            }
+            if let Some(port) = serial_port_from_entry(entry) {
+                ports.push(port);
+            }
+            IOObjectRelease(entry);
+        }
+        IOObjectRelease(iterator);
+        ports.sort_by(|a, b| a.path.cmp(&b.path));
+        ports.dedup_by(|a, b| a.path == b.path);
+        ports
+    }
+}
+
+/// Pulse DTR on a serial callout device.
+///
+/// Legacy CH9329 USB switching expects a short DTR toggle after the serial
+/// command; the Core transport vtable cannot express modem-line control, so
+/// the host backend opens the callout node, asserts DTR, waits `hold`, then
+/// deasserts DTR and closes it again.
+pub fn pulse_serial_dtr(path: &str, hold: Duration) -> bool {
+    let Some(path) = normalize_serial_path(path) else {
+        return false;
+    };
+    let Ok(c_path) = CString::new(path) else {
+        return false;
+    };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    let asserted = set_dtr(fd, true);
+    if asserted {
+        std::thread::sleep(hold);
+    }
+    let deasserted = set_dtr(fd, false);
+    unsafe {
+        libc::close(fd);
+    }
+    asserted && deasserted
+}
+
 fn baud_to_speed(baudrate: u32) -> Option<libc::speed_t> {
     Some(match baudrate {
         1200 => libc::B1200,
@@ -1599,5 +1873,66 @@ mod tests {
         );
 
         context.shutdown();
+    }
+
+    #[test]
+    fn merge_serial_metadata_walks_usb_ancestors() {
+        // Mirrors the real KVM-GO chain:
+        // AppleUSBACMData (vid/pid) -> IOUSBHostInterface (vid/pid) ->
+        // IOUSBHostDevice (locationID 0x00120000).
+        let ancestors = [
+            UsbAncestorProps {
+                vendor_id: Some(0x1A86),
+                product_id: Some(0xFE0C),
+                location_id: None,
+            },
+            UsbAncestorProps {
+                vendor_id: Some(0x1A86),
+                product_id: Some(0xFE0C),
+                location_id: None,
+            },
+            UsbAncestorProps {
+                vendor_id: Some(0x1A86),
+                product_id: Some(0xFE0C),
+                location_id: Some(0x0012_0000),
+            },
+        ];
+        assert_eq!(
+            merge_serial_metadata(&ancestors),
+            (Some(0x1A86), Some(0xFE0C), Some(0x0012_0000))
+        );
+    }
+
+    #[test]
+    fn merge_serial_metadata_ignores_zero_and_overflow() {
+        let ancestors = [
+            UsbAncestorProps {
+                vendor_id: Some(0),
+                product_id: Some(0x1_0000),
+                location_id: Some(0),
+            },
+            UsbAncestorProps {
+                vendor_id: Some(0x534D),
+                product_id: Some(0x2109),
+                location_id: Some(0x0011_0000),
+            },
+        ];
+        assert_eq!(
+            merge_serial_metadata(&ancestors),
+            (Some(0x534D), Some(0x2109), Some(0x0011_0000))
+        );
+        assert_eq!(merge_serial_metadata(&[]), (None, None, None));
+    }
+
+    #[test]
+    fn enumerated_serial_ports_are_usb_callout_nodes() {
+        for port in enumerate_serial_ports() {
+            assert!(
+                port.path.starts_with("/dev/cu."),
+                "unexpected serial path {}",
+                port.path
+            );
+            assert!(port.vendor_id.is_some() && port.product_id.is_some());
+        }
     }
 }

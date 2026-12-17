@@ -31,6 +31,24 @@ pub struct MockHidState {
     pub sent_reports: Vec<Vec<u8>>,
     /// Pending response returned by the next `get_feature_report`.
     pub pending_report: Vec<u8>,
+    /// When true every `send_feature_report` fails with [`Status::Io`].
+    pub fail_all: bool,
+    /// Report ids whose `send_feature_report` fails with
+    /// [`Status::InvalidArgument`] (the chip controller stops retrying).
+    pub invalid_report_ids: Vec<u8>,
+    /// `(report_id, report_len)` pairs whose `send_feature_report` fails with
+    /// [`Status::Io`] (the chip controller falls back to the next attempt).
+    pub fail_reports: Vec<(u8, usize)>,
+    /// `(report_id, report_len)` pairs whose read response is truncated to
+    /// the stored byte count (triggers the next read attempt).
+    pub truncated_responses: HashMap<(u8, usize), usize>,
+    /// When true XDATA write commands (`0xB6`) fail with [`Status::Io`]
+    /// while reads still succeed.
+    pub fail_writes: bool,
+    /// When true `get_feature_report` fails with [`Status::Io`].
+    pub fail_get_report: bool,
+    /// Number of `get_feature_report` calls.
+    pub get_report_calls: usize,
 }
 
 /// HID backend mock with inspectable state.
@@ -83,8 +101,21 @@ impl HidBackend for MockHidBackend {
         }
         let mut state = self.lock();
         state.sent_reports.push(report.to_vec());
+        if state.fail_all {
+            return Status::Io;
+        }
+        let report_id = report[0];
+        if state.invalid_report_ids.contains(&report_id) {
+            return Status::InvalidArgument;
+        }
+        if state.fail_reports.contains(&(report_id, report.len())) {
+            return Status::Io;
+        }
 
         let command = report[1];
+        if state.fail_writes && command == CMD_XDATA_WRITE {
+            return Status::Io;
+        }
         let address = (u16::from(report[2]) << 8) | u16::from(report[3]);
         match command {
             CMD_XDATA_READ => {
@@ -93,6 +124,9 @@ impl HidBackend for MockHidBackend {
                     response.resize(5, 0);
                 }
                 response[4] = state.registers.get(&address).copied().unwrap_or(0);
+                if let Some(&limit) = state.truncated_responses.get(&(report_id, report.len())) {
+                    response.truncate(limit.min(response.len()));
+                }
                 state.pending_report = response;
                 Status::Ok
             }
@@ -117,7 +151,8 @@ impl HidBackend for MockHidBackend {
         buffer: &mut [u8],
     ) -> Result<usize, Status> {
         let mut state = self.lock();
-        if state.pending_report.is_empty() {
+        state.get_report_calls += 1;
+        if state.fail_get_report || state.pending_report.is_empty() {
             return Err(Status::Io);
         }
         let report = std::mem::take(&mut state.pending_report);

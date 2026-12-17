@@ -1,4 +1,4 @@
-# 平台实测笔记（Phase 0 / Phase 1）
+# 平台实测笔记（Phase 0 / Phase 1 / Phase 2）
 
 > 记录 Phase 0/1 期间在三平台/本机实测得到的结论、环境差异与待真机验证项。
 > 计划中的待验证清单编号见 `docs/Openterface_Rust_Plan.md` §6。
@@ -155,13 +155,24 @@ Core mock 与 `kvm::serial::SerialSession`：
 - KVM-GO 真机（`/dev/cu.usbmodem02615C0D11011`）连续 3 次：`34 passed, 0 failed (PASS)`，elapsed 5302–5528 ms；`serial session: chip=CH32V208 baudrate=115200 version=0x01 target_connected=false indicators=0x00 usb_mode=target input_write=true`。
 - 测试总计：`cargo test --workspace` **127 passed / 0 failed**（app 15、audio 18、core 27、input 20、kvm 21、platform 19、video 7）；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 
+### 3.6 Phase 2 设备发现/匹配/芯片 HID/USB 模式（2026-12-16，macOS 路径 + 跨平台纯逻辑）
+
+- **纯逻辑匹配规则**（`crates/platform/src/match_rules.rs`，8 个单测）：`match_devices(&usb, &hid, &cameras, &serial_ports)` 将视频复合节点与同芯片族串口配对（Mini-KVM `534D:2109`+`1A86:7523` CH9329；Gen3 `345F:2132`/V3 `345F:2109`+`1A86:FE0C` CH32V208），产出 `MatchedDevice`（`generation`、`profile`、`video_profile`、`serial_profile`、`device_id`、节点、`hid_path`、`serial_path`、`camera_path`、`serial_chip`、`video_chip`、`protocol_flags`、`interface_flags`、`default_baudrate`、`capabilities`）；HID 选择优先 vendor usage page `0xFF00` 再同 USB location；摄像头按 VID/PID+location；串口按 VID/PID+location（无元数据描述符仅作低优先回退）。`video_device_info`/`serial_device_info`/`control_device_info` 复用 Core profile 表构造 `DeviceInfo`，并提供 `supports_serial_usb_switch`/`supports_chip_registers`/`supports_usb_role_switch`。
+- **macOS 枚举输入**（`crates/platform/src/lib.rs`）：新增 `enumerate_hid_interfaces()`（IOKit HID 设备映射为 `HidInterface`，`path` 为 `"<vid>:<pid>@<location>"` locator）；`enumerate_serial_ports()`（IOKit `IOSerialBSDClient`→USB 祖先取 VID/PID/location）、`enumerate_cameras()`（`system_profiler SPCameraDataType -json`）与 `match_rules` 的输出字段对齐。
+- **`kvm` 芯片会话**（`crates/kvm/src/chip.rs`，单测 2 + 集成 `tests/chip_session.rs` 12）：`ChipSession` 打开 HID 后经 Core `VideoChipController` 检测芯片（MS2109/MS2109S/MS2130S）、取得寄存器表、读取固件（`code` = `a*1e6+b*1e4+c*1e2+d`，任一固件地址为 0 则 `NotSupported`）、启动初始化（读 GPIO0 → 读 SPDIFOUT 目标 → 同值写回，不强制切 host）、连续失败计数降级与 `reset_degradation`、`poll_input_status`（MS2130S 3840x1080→2160、MS2109 pclk>189000 时 width/height×2、无信号回退全零缓存且不计失败）。每次读/写按芯片尝试序列（如 MS2130S 读 `(0x01,11)→(0x00,11)→(0x00,65)`、写同理），`InvalidArgument`/`Uninitialized` 立即停，其余错误继续回退；响应长度不足返回 `Io`。
+- **`kvm` 输入状态轮询**（`crates/kvm/src/video_status.rs`，单测 3）：`InputStatusMonitor` 默认 1 s 间隔（可配置），`update` 对比上次状态产生 `VideoStatusEvent::{HdmiChanged, ResolutionChanged, FpsChanged}` 并去重；`VideoChipController` poller 由 Core `op_video_status_poller_*` 驱动。
+- **`kvm` USB 模式**（`crates/kvm/src/usb_mode.rs`，单测 5 + 集成 `tests/usb_mode_controller.rs` 7）：`UsbModeController` 绑定 `UsbModeEndpoint`（device/hid session/chip controller/serial transport，`SerialSession::transport()` 暴露借用 transport）；路由优先级：`CH32V208` 串口 `0x17`（`SerialCommand`）→ MS21xx 寄存器 SPDIFOUT 位（`ChipRegister`，固件代码 `< 24081309` 用 bit `0x10`/mask `0xEF`，否则 bit `0x01`/mask `0xFE`；`spdifout==0` 报 `NotSupported`）→ CH9329 寄存器写 + DTR 脉冲（`ChipRegisterWithDtrPulse`，`DtrPulse` trait 可注入，`LEGACY_DTR_PULSE_MS=500`）；Core `get` 在 provider 失败但已有缓存时返回缓存值；能力缺失时 `Status(NotSupported)`；`bind` 无可用路由返回 `Unsupported`。
+- **`app --probe` / `--hardware` 接入**：`--probe` 收集四类快照（USB/HID/摄像头/串口）经 `match_devices` 输出每 USB 节点的 `profile`/`device_id`/`hid_path`/`serial_path`/`camera_path`/`protocol_flags`/`capabilities`/`default_baudrate` 及 `logical_devices` 数组（JSON）与文本段；`--hardware` 用 `match_devices` 选择当前设备并取 `video_device_info`/`serial_device_info` 替代硬编码 `ms2130s-video`/`kvm-go-gen3`，`--serial-path` 仍可覆盖，检查名与报告字段保持不变。
+- **验证结果**：`cargo test --workspace` **173 passed / 0 failed**（app 16、audio 18、core 27、input 20、kvm 50、platform 35、video 7），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。KVM-GO 真机 `--probe`：10 个 USB 节点中 2 个匹配、1 个逻辑设备 `device_id=345f:2132@00200000`，`generation=kvm-go-gen3`、`profile=kvm-go-gen3`、`video_profile=ms2130s-video`、`serial_profile=kvm-go-gen3`、`hid_path=345f:2132@00200000`、`serial_path=/dev/cu.usbmodem02615C0D11011`、`camera_path=0x200000345f2132`、`protocol_flags=0x00000006`（CH32V208|MS21XX_REGISTER）、`capabilities=0x0000000000001fff`、`baudrate=9600`（CH32V208 串口会话仍按芯片固定 115200）；`--hardware` **34 passed / 0 failed (PASS)**（固件 25.05.22.10、`usb_mode_hid=target`、`usb_mode_serial=target`、`serial_session.baudrate=115200`、`input_write=true`）。注意 `kvm-go-gen3` profile 的 `default_baudrate` 为 Core 保留的 9600 历史值，`SerialSession` 打开 CH32V208 时强制 115200，两者均通过真机验证。
+- 未覆盖：Mini-KVM / V3 真机、CH9329 DTR 路径真机、Windows/Linux 的 HID/串口/摄像头/匹配枚举后端（用户单独验证）。
+
 ## 4. Spike 结论清单（P0 相关项）
 
 | 编号 | 待验证项 | 当前状态 | 结论 / 风险 / 替代方案 |
 |---|---|---|---|
 | S1 | Windows HID feature report 实现选型 | 待验证（无 Windows 主机） | 计划按旧实现用 `windows-sys`：`CreateFileW(GENERIC_READ, FILE_FLAG_OVERLAPPED)` + `HidD_SetFeature/GetFeature`，失败回退 report id 0/1；风险是 `hidapi` 不满足只读+OVERLAPPED，替代即直接 `windows-sys` |
 | S2 | macOS CH340/CH9329 驱动与 `/dev/cu.*` 命名、`serialport` VID/PID | **KVM-GO 真机验证（macOS Phase 1）** | KVM-GO CH32V208 为原生 CDC-ACM，节点 `/dev/cu.usbmodem02615C0D11011`，POSIX termios 9600（原 `--hardware`）与 115200（`SerialSession`）打开/读写 `0x17`、`GET_INFO` 均正常；固件三处缺陷已修复并真机连续 3 次 `--hardware` 34 passed/0 failed；后端保留探测重试 + `0x31` 软复位重枚举以兼容旧固件（见 §3.4/§3.5）；MINI-KVM 的 CH340/CH9329 尚未验证（仅 mock + QT 协议参考） |
-| S3 | macOS 摄像头 ↔ USB VID/PID 映射、TCC 权限 | **P0 部分**：USB 枚举可用（ioreg 回退），摄像头映射未验证 | 风险：`system_profiler` 可能为空/慢；替代：IOKit 直接匹配或 AVFoundation `uniqueID`；Phase 3 真机验证 |
+| S3 | macOS 摄像头 ↔ USB VID/PID 映射、TCC 权限 | Phase 2：`system_profiler SPCameraDataType` 解析 + `select_camera` 已实现，KVM-GO 真机 `--probe` 匹配到 `camera_path=0x200000345f2132` | 风险：`system_profiler` 可能为空/慢（`--probe` 增加约 1–2 s）；替代：IOKit 直接匹配或 AVFoundation `uniqueID`；TCC/采集权限 Phase 3 真机验证 |
 | S4 | Linux 复合设备多 hidraw 节点选择与 udev 权限 | 待验证（无 Linux 主机） | 计划读 `/sys/class/hidraw/*/device/uevent` + USB interface 描述选 vendor-defined 接口；权限由 udev 规则解决 |
 | S14 | `egui/wgpu` 三平台构建与运行 | 未开始（Phase 3 才引依赖） | 风险：Linux 需要 X11/Wayland 开发库；替代：保持 `eframe` 默认特性，CI 预装依赖；Phase 3 实测 |
 | S16 | Windows WASAPI 端点匹配 Openterface 设备 | 待验证（Phase 4） | 计划 endpoint/实例 ID 或名称含 `Openterface`；本阶段 audio crate 仅完成格式协商/环形缓冲/增益淡入淡出/Fake 回环测试 |
@@ -184,9 +195,14 @@ Core mock 与 `kvm::serial::SerialSession`：
 | `cargo fmt --all -- --check`（Phase 1） | 通过 |
 | `cargo clippy --workspace --all-targets -- -D warnings`（Phase 1） | 通过，无警告 |
 | `./target/debug/openterface --hardware --serial-path /dev/cu.usbmodem02615C0D11011`（Phase 1） | KVM-GO 真机：**34 passed, 0 failed (PASS)**，连续 3 次通过（新增 `serial.session_open/info/usb_mode/input_write/close`；CH32V208 以 115200 打开并完成 `GET_INFO`/`0x17`/零报告写入，elapsed 5302–5528 ms，见 §3.5） |
+| `cargo test --workspace`（Phase 2） | **173 passed / 0 failed**（app 16、audio 18、core 27、input 20、kvm 50、platform 35、video 7，新增 `match_rules`、`chip_session`、`usb_mode_controller`、`--probe` 匹配输出测试） |
+| `cargo fmt --all -- --check`（Phase 2） | 通过 |
+| `cargo clippy --workspace --all-targets -- -D warnings`（Phase 2） | 通过，无警告 |
+| `./target/debug/openterface --probe [--json]`（Phase 2） | KVM-GO 真机：10 USB 节点、2 匹配、1 逻辑设备 `345f:2132@00200000`（`kvm-go-gen3`，`ms2130s-video`/`kvm-go-gen3`，HID/串口/摄像头路径与协议能力），JSON 含 `logical_devices` |
+| `./target/debug/openterface --hardware --json`（Phase 2） | KVM-GO 真机：**34 passed, 0 failed (PASS)**（固件 25.05.22.10，`usb_mode_hid=target`、`usb_mode_serial=target`、`serial_session.baudrate=115200`、`input_write=true`，见 §3.6） |
 
 未完成 / 待后续阶段：
 
-- Windows、Linux 的 `cargo build --all-targets` 与 `cargo test` 尚未在对应主机/CI 上运行（当前仅 macOS；Windows/Linux 串口后端与 Phase 1 验证由用户在对应系统单独验证）。
-- 真机验证：KVM-GO 的 macOS HID feature 读寄存器、串口 `0x17` 查询、`GET_INFO` 及 `SerialSession` 115200 链路均已通过（Phase 0 29 项 + Phase 1 新增 5 项 = 34 项，连续 3 次 34 passed/0 failed，见 §3.4/§3.5）；CH9329（`1A86:7523`）与 Mini-KVM / V3 设备无真机，仅 mock/单元/集成覆盖；Windows/Linux 真机输入验证待做。
+- Windows、Linux 的 `cargo build --all-targets` 与 `cargo test` 尚未在对应主机/CI 上运行（当前仅 macOS；Windows/Linux 串口/HID/摄像头后端与 Phase 1/2 验证由用户在对应系统单独验证）。
+- 真机验证：KVM-GO 的 macOS HID feature 读寄存器、串口 `0x17` 查询、`GET_INFO` 及 `SerialSession` 115200 链路、Phase 2 匹配规则/芯片会话/USB 模式均已通过（`--hardware` 34 项，见 §3.4/§3.5/§3.6）；CH9329（`1A86:7523`）与 Mini-KVM / V3 设备无真机，仅 mock/单元/集成覆盖；Windows/Linux 真机输入验证待做。
 - CI workflow（`.github/workflows/ci.yml`）按计划在 Phase 7 落地；建议提前补齐三平台构建以尽早关闭 S1/S4 等平台差异项。

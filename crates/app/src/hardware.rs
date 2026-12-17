@@ -10,19 +10,21 @@
 
 use std::time::Instant;
 
-use openterface_core::device::{apply_profile, find_profile_by_id};
 use openterface_core::input::build_keyboard;
 use openterface_core::protocol::{
     build_usb_switch_packet, parse_usb_switch_response, usb_switch_request, USB_SWITCH_PKT_SIZE,
     USB_SWITCH_RESPONSE_SIZE,
 };
 use openterface_core::{
-    core_version, core_version_string, DeviceInfo, HidSession, SerialTransport, UsbMode,
-    UsbModeEndpoint, VideoChipController, VideoChipKind, VideoStatusPoller,
+    core_version, core_version_string, DeviceInfo, HidSession, SerialChipKind, SerialTransport,
+    UsbMode, UsbModeEndpoint, VideoChipController, VideoChipKind, VideoStatusPoller,
 };
 use openterface_kvm::serial::SerialSession;
 use openterface_platform::macos::{self, MacHidDevice};
-use openterface_platform::{enumerate_usb, identify, DeviceRole, Generation, UsbDevice};
+use openterface_platform::{
+    enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb, identify,
+    match_devices, Generation, HidInterface, MatchedDevice, UsbDevice,
+};
 use serde::Serialize;
 
 const HID_LABEL: &str = "iokit";
@@ -278,8 +280,21 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
         "usb.enumerate",
         format!("{} USB device(s)", usb_devices.len()),
     );
-    report.video_node = select_video_node(&usb_devices).and_then(NodeView::from_usb);
-    report.serial_node = select_serial_node(&usb_devices).and_then(NodeView::from_usb);
+    // Match host snapshots through the pure matching rules so the profile,
+    // HID locator, serial callout and camera come from the resolved device
+    // instead of hard-coded ids.
+    let hid_interfaces: Vec<HidInterface> = enumerate_hid_interfaces();
+    let cameras = enumerate_cameras();
+    let serial_ports = enumerate_serial_ports();
+    let matched = match_devices(&usb_devices, &hid_interfaces, &cameras, &serial_ports);
+    let video_match = select_video_match(&matched);
+    let serial_match = select_serial_match(&matched);
+    report.video_node = video_match
+        .and_then(|device| device.video_node.as_ref())
+        .and_then(NodeView::from_usb);
+    report.serial_node = serial_match
+        .and_then(|device| device.serial_node.as_ref())
+        .and_then(NodeView::from_usb);
 
     for (name, node) in [
         ("usb.video_node", &report.video_node),
@@ -322,12 +337,17 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
     );
 
     // ── HID / video chip path ────────────────────────────────────────────
-    let selected_hid = report.video_node.as_ref().and_then(|node| {
-        let vid = u16::from_str_radix(&node.id[..4], 16).ok()?;
-        let pid = u16::from_str_radix(&node.id[5..9], 16).ok()?;
-        macos::find_hid_device(&hid_devices, vid, pid, "").cloned()
-    });
-    if let Some(hid) = &selected_hid {
+    let selected_hid = video_match
+        .and_then(|device| device.hid_path.as_deref())
+        .and_then(|path| hid_devices.iter().find(|device| device.locator() == path))
+        .or_else(|| {
+            report.video_node.as_ref().and_then(|node| {
+                let vid = u16::from_str_radix(&node.id[..4], 16).ok()?;
+                let pid = u16::from_str_radix(&node.id[5..9], 16).ok()?;
+                macos::find_hid_device(&hid_devices, vid, pid, "")
+            })
+        });
+    if let Some(hid) = selected_hid {
         recorder.pass(
             "hid.select",
             format!(
@@ -342,49 +362,48 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
         recorder.fail("hid.select", "no IOKit HID interface for video node");
     }
 
-    let video_id = report.video_node.as_ref().and_then(|node| {
-        Some((
-            u16::from_str_radix(&node.id[..4], 16).ok()?,
-            u16::from_str_radix(&node.id[5..9], 16).ok()?,
-        ))
-    });
-    if let Some((vendor_id, product_id)) = video_id {
-        let mut hid_info = DeviceInfo::new();
-        if let Some(profile) = find_profile_by_id("ms2130s-video") {
-            match apply_profile(&profile, &mut hid_info) {
-                Ok(()) => recorder.pass("hid.profile", "ms2130s-video"),
-                Err(error) => recorder.fail("hid.profile", error.to_string()),
+    match video_match.and_then(|device| {
+        let hid_profile = device
+            .video_profile
+            .clone()
+            .unwrap_or_else(|| device.profile.clone());
+        device.video_device_info().map(|info| (hid_profile, info))
+    }) {
+        Some((hid_profile, mut hid_info)) => {
+            if hid_info.profile_id() == hid_profile {
+                recorder.pass("hid.profile", hid_profile);
+            } else {
+                recorder.fail("hid.profile", format!("profile {hid_profile} missing"));
             }
-        } else {
-            recorder.fail("hid.profile", "profile ms2130s-video missing");
-        }
-        hid_info.set_vendor_product(vendor_id, product_id);
-        if let Some(hid) = &selected_hid {
-            hid_info.set_hid_path(&hid.locator());
-        }
-        recorder.pass(
-            "hid.device_info",
-            format!(
-                "vid:pid={:04x}:{:04x} profile={} if=0x{:x} proto=0x{:x} caps=0x{:x} hid_path={}",
-                hid_info.vendor_id(),
-                hid_info.product_id(),
-                hid_info.profile_id(),
-                hid_info.interface_flags(),
-                hid_info.protocol_flags(),
-                hid_info.capabilities(),
-                hid_info.hid_path()
-            ),
-        );
+            if hid_info.hid_path().is_empty() {
+                if let Some(hid) = selected_hid {
+                    hid_info.set_hid_path(&hid.locator());
+                }
+            }
+            recorder.pass(
+                "hid.device_info",
+                format!(
+                    "vid:pid={:04x}:{:04x} profile={} if=0x{:x} proto=0x{:x} caps=0x{:x} hid_path={}",
+                    hid_info.vendor_id(),
+                    hid_info.product_id(),
+                    hid_info.profile_id(),
+                    hid_info.interface_flags(),
+                    hid_info.protocol_flags(),
+                    hid_info.capabilities(),
+                    hid_info.hid_path()
+                ),
+            );
 
-        run_hid_checks(&hid_info, &mut report, &mut recorder);
-    } else {
-        recorder.fail("hid.device_info", "no video node VID/PID");
+            run_hid_checks(&hid_info, &mut report, &mut recorder);
+        }
+        None => recorder.fail("hid.device_info", "no video node VID/PID"),
     }
 
     // ── Serial path ──────────────────────────────────────────────────────
     let port = options
         .serial_path
         .clone()
+        .or_else(|| serial_match.and_then(|device| device.serial_path.clone()))
         .or_else(macos::default_serial_port);
     report.serial_port = port.clone();
     match &port {
@@ -392,39 +411,42 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
         None => recorder.fail("serial.port", "no /dev/cu.usbmodem* callout device"),
     }
 
-    let serial_id = report.serial_node.as_ref().and_then(|node| {
-        Some((
-            u16::from_str_radix(&node.id[..4], 16).ok()?,
-            u16::from_str_radix(&node.id[5..9], 16).ok()?,
-        ))
-    });
-    if let (Some(port), Some((vendor_id, product_id))) = (port.as_deref(), serial_id) {
-        let mut serial_info = DeviceInfo::new();
-        if let Some(profile) = find_profile_by_id("kvm-go-gen3") {
-            match apply_profile(&profile, &mut serial_info) {
-                Ok(()) => recorder.pass("serial.profile", "kvm-go-gen3"),
-                Err(error) => recorder.fail("serial.profile", error.to_string()),
+    match (port.as_deref(), serial_match) {
+        (Some(port), Some(matched_serial)) => {
+            let serial_profile = matched_serial
+                .serial_profile
+                .clone()
+                .unwrap_or_else(|| matched_serial.profile.clone());
+            match matched_serial.serial_device_info() {
+                Some(mut serial_info) => {
+                    if serial_info.profile_id() == serial_profile {
+                        recorder.pass("serial.profile", serial_profile);
+                    } else {
+                        recorder.fail(
+                            "serial.profile",
+                            format!("profile {serial_profile} missing"),
+                        );
+                    }
+                    serial_info.set_serial_path(port);
+                    recorder.pass(
+                        "serial.device_info",
+                        format!(
+                            "vid:pid={:04x}:{:04x} profile={} proto=0x{:x} caps=0x{:x} serial_path={}",
+                            serial_info.vendor_id(),
+                            serial_info.product_id(),
+                            serial_info.profile_id(),
+                            serial_info.protocol_flags(),
+                            serial_info.capabilities(),
+                            serial_info.serial_path()
+                        ),
+                    );
+                    run_serial_checks(&serial_info, &mut report, &mut recorder);
+                }
+                None => recorder.fail("serial.device_info", "no serial node VID/PID"),
             }
-        } else {
-            recorder.fail("serial.profile", "profile kvm-go-gen3 missing");
         }
-        serial_info.set_vendor_product(vendor_id, product_id);
-        serial_info.set_serial_path(port);
-        recorder.pass(
-            "serial.device_info",
-            format!(
-                "vid:pid={:04x}:{:04x} profile={} proto=0x{:x} caps=0x{:x} serial_path={}",
-                serial_info.vendor_id(),
-                serial_info.product_id(),
-                serial_info.profile_id(),
-                serial_info.protocol_flags(),
-                serial_info.capabilities(),
-                serial_info.serial_path()
-            ),
-        );
-        run_serial_checks(&serial_info, &mut report, &mut recorder);
-    } else if port.is_some() {
-        recorder.fail("serial.device_info", "no serial node VID/PID");
+        (Some(_), None) => recorder.fail("serial.device_info", "no serial node VID/PID"),
+        _ => {}
     }
 
     recorder.pass("elapsed", format!("{} ms", started.elapsed().as_millis()));
@@ -433,34 +455,35 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
     report
 }
 
-fn select_video_node(devices: &[UsbDevice]) -> Option<&UsbDevice> {
-    let mut candidates: Vec<&UsbDevice> = devices
+/// Prefer a matched KVM-GO Gen3 video device (chip-register capable) as the
+/// active video session, mirroring the historical selection priority.
+fn select_video_match(matched: &[MatchedDevice]) -> Option<&MatchedDevice> {
+    let mut candidates: Vec<&MatchedDevice> = matched
         .iter()
-        .filter(|device| {
-            identify(device.vendor_id, device.product_id)
-                .is_some_and(|identity| identity.role == DeviceRole::VideoComposite)
-        })
+        .filter(|device| device.video_node.is_some())
         .collect();
     candidates.sort_by_key(|device| {
-        let identity = identify(device.vendor_id, device.product_id);
-        u8::from(!identity.is_some_and(|identity| identity.generation == Generation::KvmGoGen3))
+        (
+            u8::from(device.generation != Generation::KvmGoGen3),
+            u8::from(!device.supports_chip_registers()),
+            device.device_id.clone(),
+        )
     });
     candidates.first().copied()
 }
 
-fn select_serial_node(devices: &[UsbDevice]) -> Option<&UsbDevice> {
-    let mut candidates: Vec<&UsbDevice> = devices
+/// Prefer a CH32V208 serial companion (KVM-GO Gen3 / V3), then any other.
+fn select_serial_match(matched: &[MatchedDevice]) -> Option<&MatchedDevice> {
+    let mut candidates: Vec<&MatchedDevice> = matched
         .iter()
-        .filter(|device| {
-            identify(device.vendor_id, device.product_id)
-                .is_some_and(|identity| identity.role == DeviceRole::Serial)
-        })
+        .filter(|device| device.serial_node.is_some())
         .collect();
     candidates.sort_by_key(|device| {
-        let identity = identify(device.vendor_id, device.product_id);
-        u8::from(!identity.is_some_and(|identity| {
-            identity.serial_chip.map(|chip| chip.label()) == Some("CH32V208")
-        }))
+        (
+            u8::from(device.serial_chip != Some(SerialChipKind::Ch32v208)),
+            u8::from(device.generation != Generation::KvmGoGen3),
+            device.device_id.clone(),
+        )
     });
     candidates.first().copied()
 }

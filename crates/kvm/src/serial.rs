@@ -240,6 +240,12 @@ impl SerialSession {
         &self.device
     }
 
+    /// Borrow the underlying serial transport (bound into Core USB-mode
+    /// endpoints by [`crate::usb_mode::UsbModeController`]).
+    pub fn transport(&self) -> Option<&SerialTransport> {
+        self.transport.as_ref()
+    }
+
     pub fn is_open(&self) -> bool {
         self.transport
             .as_ref()

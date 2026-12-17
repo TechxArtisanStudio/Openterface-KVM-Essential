@@ -8,7 +8,7 @@
 | 目标平台 | Windows、Linux、macOS（三平台并行） |
 | 支持设备 | Mini-KVM（Gen1）、KVM-GO（Gen3）、V3 |
 | 更新日期 | 2026-12-16 |
-| 状态 | 进行中（Phase 0 骨架完成；macOS Phase 1 串口链路与输入包完成并真机 34 passed/0 failed；Windows/Linux Phase 0/1 构建与真机待补） |
+| 状态 | 进行中（Phase 0 骨架完成；macOS Phase 1 串口链路与输入包完成并真机 34 passed/0 failed；Phase 2 macOS 设备发现/匹配/芯片 HID/USB 模式完成并真机 34 passed/0 failed；Windows/Linux Phase 0/1/2 待验证） |
 
 ---
 
@@ -282,23 +282,25 @@ Openterface UAC 输入（target 音频）
 **目标**：三平台完成设备代际识别、芯片 HID 配置、视频输入状态和 USB host/target 切换。
 
 **代码改动**
-- [ ] `platform/match_rules.rs`（纯逻辑）：代际匹配规则、复合设备 HID 接口选择（vendor-defined 接口）、串口匹配（VID/PID）；输出 `MatchedDevice { profile, camera_path, serial_path, hid_path, serial_chip, video_chip, protocol_flags, capabilities }`
-- [ ] `platform` HID 后端三平台：Linux hidraw ioctl；Windows `windows-sys`（读数权限 + OVERLAPPED + report id 回退）；macOS hidapi/IOKit
-- [ ] `platform` 摄像头枚举与 VID/PID 匹配（Windows 符号链接、Linux sysfs、macOS IOKit）
-- [ ] `kvm` 芯片会话：`op_hid_device_session_create/open`、`op_video_chip_controller_create/detect/get_register_set/read/write`；启动初始化序列（GPIO0 读取→SPDIFOUT 同步；失败保留原状态不强制切 host）；HID 连续失败计数与降级策略
-- [ ] `kvm` 输入状态轮询：`op_video_status_poller_create/poll`（默认 1s，可配置）；发布 HDMI 连接/分辨率/帧率事件
-- [ ] `kvm` USB 模式：`op_usb_mode_endpoint_*` 绑定（device/hid_session/transport/chip_controller）；`op_usb_mode_get/set`；CH9329 旧路径（命令 + DTR）按真机验证结果实现
-- [ ] `app --probe`：输出代际、芯片类型、固件版本、HDMI 状态、USB 模式
+- [x] `platform/match_rules.rs`（纯逻辑）：代际匹配规则、复合设备 HID 接口选择（vendor-defined 接口）、串口匹配（VID/PID）、摄像头匹配（VID/PID + location）；输出 `MatchedDevice { profile, video_profile, serial_profile, device_id, video_node, serial_node, hid_path, serial_path, camera_path, serial_chip, video_chip, protocol_flags, interface_flags, default_baudrate, capabilities }`；`video_device_info`/`serial_device_info`/`control_device_info` 构造 Core `DeviceInfo`；`platform::enumerate_hid_interfaces`/`enumerate_serial_ports`/`enumerate_cameras` 提供输入快照
+- [ ] `platform` HID 后端三平台：Linux hidraw ioctl；Windows `windows-sys`（读数权限 + OVERLAPPED + report id 回退）；macOS IOKit 已完成（Phase 0/1，见 `platform-notes.md` §3.4）
+- [ ] `platform` 摄像头枚举与 VID/PID 匹配：macOS `system_profiler SPCameraDataType` 解析与 `select_camera` 已完成；Windows 符号链接、Linux sysfs 待实现
+- [x] `kvm` 芯片会话：`ChipSession` 封装 `op_hid_device_session_create/open`、`op_video_chip_controller_create/detect/get_register_set/read/write`；启动初始化序列（GPIO0 读取→SPDIFOUT 同值同步，失败保留原状态不强制切 host）；HID 连续失败计数与降级策略（`ChipOptions`/`Degraded`/`reset_degradation`）
+- [x] `kvm` 输入状态轮询：`InputStatusMonitor` 封装 `op_video_status_poller_create/poll`（默认 1s，可配置）；发布 HDMI 连接/分辨率/帧率事件并去重
+- [x] `kvm` USB 模式：`UsbModeController` 绑定 `op_usb_mode_endpoint_*`（device/hid_session/transport/chip_controller）；`get/set`；路由 `SerialCommand`（CH32V208 `0x17` 优先）/`ChipRegister`（MS21xx SPDIFOUT 位，固件阈值 `24081309` 选 `0x10`/`0x01`）/`ChipRegisterWithDtrPulse`（CH9329 寄存器写 + DTR 脉冲钩子，无真机仅 mock）
+- [x] `app --probe`：输出代际、芯片类型、匹配规则解析的 profile/`device_id`/HID/串口/摄像头路径/协议能力；固件版本、HDMI 状态、USB 模式保留在 `--hardware` 输出（需真实 HID/串口 I/O）；`app --hardware` 改用 `match_devices` 解析 video/serial profile 替换硬编码 `ms2130s-video`/`kvm-go-gen3`
 
 **测试**
-- [ ] 单元：匹配规则表 fixture（三设备枚举快照 + 干扰设备）；芯片检测规则；寄存器表地址核对（MS2109/MS2109S/MS2130S）；USB 模式分支
-- [ ] 集成：`MockHidBackend` 寄存器表驱动 Core chip controller，逐字节比对 feature report 序列（移植 `tst_chip_register.cpp` / `tst_chip_controller.cpp` 用例）；mock 串口 USB_SWITCH 查询/设置
-- [ ] 真机（三平台 × 三设备）：`--probe` 识别正确；读固件版本/HDMI 状态/分辨率；host↔target 切换生效
+- [x] 单元：匹配规则表 fixture（三设备枚举快照 + 干扰设备：`match_rules` 8 测试）；芯片检测与寄存器表地址核对（MS2109/MS2109S/MS2130S，`chip_session`）；USB 模式分支（`usb_mode` + `usb_mode_controller`）
+- [x] 集成：`MockHidBackend` 寄存器表驱动 Core chip controller，逐字节比对 feature report 序列（`chip_session` 12 测试：读/写尝试序列、回退、降级、启动同步、输入状态归一化）；mock 串口 USB_SWITCH 查询/设置（`usb_mode_controller` 7 测试：CH32V208 `0x17`、MS2130S/MS2109S 寄存器位、旧固件 bit、CH9329 DTR 脉冲、能力校验）
+- [ ] 真机（三平台 × 三设备）：macOS KVM-GO（Gen3）已通过 `--probe`（匹配到 `device_id=345f:2132@00200000`、profile `kvm-go-gen3`、HID/串口/摄像头路径）与 `--hardware` 34 passed/0 failed；Mini-KVM/V3 与 Windows/Linux 真机待验证
 
 **验收标准**
 - 三平台能正确识别 Mini-KVM / KVM-GO / V3 并选择对应芯片寄存器表
 - HID 寄存器读写成功率与旧实现一致；启动后视频不黑帧（配合 Phase 3 验证）
 - USB 切换在三平台三设备均生效，状态可查询
+
+> Phase 2（macOS 路径 + 跨平台纯逻辑）进度（2026-12-16）：`match_rules` 纯逻辑与 macOS 枚举输入接入（`enumerate_hid_interfaces`/`enumerate_serial_ports`/`enumerate_cameras`），`kvm` 新增 `chip.rs`/`video_status.rs`/`usb_mode.rs` 及 `SerialSession::transport()`；`--probe` 与 `--hardware` 已切换至 `match_devices`，`--probe` 输出 `logical_devices`（profile/paths/能力）。`cargo test --workspace` 全绿（app 16、audio 18、core 27、input 20、kvm 50、platform 35、video 7），fmt/clippy 通过；KVM-GO 真机 `--probe` 正确匹配 Gen3，`--hardware` **34 passed/0 failed (PASS)**（固件 25.05.22.10、模式 target）。Windows/Linux 枚举/HID/串口后端与真机由用户单独验证。
 
 ---
 
@@ -486,7 +488,7 @@ Openterface UAC 输入（target 音频）
 
 - [ ] Phase 0 — 仓库骨架、Core FFI、三平台 spike（骨架与测试完成；Windows/Linux 构建与真机 spike 待做）
 - [ ] Phase 1 — 串口链路与输入包（macOS 已完成并真机 34 passed/0 failed；Windows/Linux 串口后端与真机待验证）
-- [ ] Phase 2 — 设备发现、匹配、芯片 HID、USB 模式
+- [x] Phase 2 — 设备发现、匹配、芯片 HID、USB 模式（macOS 路径 + 跨平台纯逻辑已完成，真机 KVM-GO 34 passed/0 failed；Windows/Linux 后端与 Mini-KVM/V3 真机待验证）
 - [ ] Phase 3 — 三平台原生视频采集与显示
 - [ ] Phase 4 — 三平台原生音频链路
 - [ ] Phase 5 — 键鼠输入捕获与映射
