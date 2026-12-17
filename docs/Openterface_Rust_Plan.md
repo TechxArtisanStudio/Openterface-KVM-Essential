@@ -8,7 +8,7 @@
 | 目标平台 | Windows、Linux、macOS（三平台并行） |
 | 支持设备 | Mini-KVM（Gen1）、KVM-GO（Gen3）、V3 |
 | 更新日期 | 2026-12-16 |
-| 状态 | 进行中（Phase 0 骨架完成；macOS Phase 1 串口链路与输入包完成并真机 34 passed/0 failed；Phase 2 macOS 设备发现/匹配/芯片 HID/USB 模式完成并真机 34 passed/0 failed；Windows/Linux Phase 0/1/2 待验证） |
+| 状态 | 进行中（Phase 0 骨架完成；macOS Phase 1 串口链路与输入包、Phase 2 设备发现/匹配/芯片 HID/USB 模式、Phase 3 视频采集与预览、Phase 4 音频回环、Phase 5 键鼠输入捕获与映射完成并真机 `--hardware` 34 passed/0 failed；Windows/Linux 后端与真机待验证） |
 
 ---
 
@@ -361,20 +361,22 @@ Openterface UAC 输入（target 音频）
 **目标**：窗口内键鼠操作通过 Core 包正确控制 target。
 
 **代码改动**
-- [ ] `input` 键盘：winit `KeyEvent` → HID usage 表（US 布局起步，支持后期扩展布局表）；修饰键状态（左右 Ctrl/Shift/Alt/GUI）；macOS Command→GUI；自动重复策略（按下只发一次，释放才清）；失焦/切换设备时发送全释放包
-- [ ] `input` 鼠标绝对：窗口坐标→视频显示区域归一化→0..4096；按钮位图、滚轮；视频区域外坐标钳制；按下状态跨移动保持
-- [ ] `input` 鼠标相对：指针锁定（`CursorGrabMode::Locked` + `DeviceEvent::MouseMotion`），累计位移按 i8 分片发送并限速/合并；捕获开关主机热键；Wayland 不支持时自动回退绝对模式
-- [ ] `app`：输入事件路由与模式切换 UI（捕获/释放鼠标）
-- [ ] 键盘布局：先内置 US；非 US 布局表迁移列为后续扩展点（记录自 `../Openterface_QT/target/KeyboardLayouts.cpp` 与 `config/keyboards`）
+- [x] `input` 键盘：物理键→HID usage 表（`physical::PhysicalKey`，US 布局起步，Shift 符号与大小写不改变物理位置）；修饰键状态（8 个左右 Ctrl/Shift/Alt/GUI）；macOS Command→GUI（`ModifierSnapshot` 在 app 层映射）；自动重复策略（按下只发一次，释放才清；重复事件计数不重发）；6 键上限；失焦/切换设备/切换模式时发送全释放包
+- [x] `input` 鼠标绝对：窗口坐标→视频显示区域归一化→0..4096（`Viewport`/`map_absolute_to_range`，16:9 黑边与极端值钳制）；按钮位图、滚轮（超 ±127 分片）；视频区域外坐标钳制；按下状态跨移动保持；同坐标去重
+- [x] `input` 鼠标相对：指针锁定（`CursorGrabMode::Locked` + `DeviceEvent::MouseMotion`，`PointerCapture`/`RelativePointerPolicy` 平台策略）；`RelativeMotion` 累计位移按 i8 分片发送并限速/合并（默认每帧 8 包、小数余量与丢弃统计）；捕获开关主机热键（`F9` 捕获/释放、`Esc` 释放）；Wayland 不支持时自动回退绝对模式
+- [x] `app`：输入事件路由与模式切换 UI（`preview_input::HostInput`：egui 事件/修饰键→`InputRouter`→完整 CH9329 包逐字节写入串口；捕获/释放、绝对/相对切换、失焦释放、拖出面板按钮释放、串口重连先全释放；底栏状态/统计/错误与 `--log` 字段）
+- [x] 键盘布局：先内置 US；非 US 布局表迁移列为后续扩展点（记录自 `../Openterface_QT/target/KeyboardLayouts.cpp` 与 `config/keyboards`）；主键盘/小键盘键位区分留待 winit 物理键层扩展
 
 **测试**
-- [ ] 单元：物理键 + 修饰键 → 14 字节键盘包 golden（含 workaround flag、6 键上限、重复按键不重发）；绝对坐标映射（含 16:9 黑边、极端值 0/4096）；鼠标位移分片（±127 溢出、>255 分段）；失焦释放包
-- [ ] 集成：输入事件→Core 包→mock 串口写出字节序列比对；指针锁定模式切换状态机
-- [ ] 真机（三平台）：打字（字母/数字/符号/功能键/组合键/自动重复）、鼠标移动/点击/拖动/滚轮、捕获释放
+- [x] 单元：物理键 + 修饰键 → 14 字节键盘包 golden（含 workaround flag、6 键上限、重复按键不重发）；绝对坐标映射（含 16:9 黑边、极端值 0/4096）；鼠标位移分片（±127 溢出、>255 分段、限速、小数余量）；失焦释放包
+- [x] 集成：输入事件→Core 包→mock 串口写出字节序列比对（`kvm/tests/input_forwarding.rs` 与 `app` mock 串口端到端单测）；指针锁定模式切换状态机（`PointerCapture` + `InputRouter::switch_mode`）
+- [ ] 真机（三平台）：打字（字母/数字/符号/功能键/组合键/自动重复）、鼠标移动/点击/拖动/滚轮、捕获释放（macOS KVM-GO 已完成 14 字节键盘释放报告写入 + `GET_INFO` 链路存活 smoke；target 实际交互需在已授权 `.app` 中由用户验证；Windows/Linux 待验证）
 
 **验收标准**
 - 三平台 target 键鼠行为正确，无卡键、无重复字符、失焦不粘键
 - 相对鼠标在 Windows/macOS 可用；Linux 至少 X11 可用，Wayland 有明确回退行为
+
+> Phase 5（macOS 路径 + 跨平台纯逻辑）进度（2026-12-17）：`openterface-input` 新增 `physical`（`PhysicalKey` 覆盖字母/数字/标点/F1–F24/导航编辑/小键盘/8 个左右修饰键，`label`/`hid_usage`/`MODIFIER_KEYS`/`modifier_bit`，左 Ctrl/Shift/Alt/Meta→LGUI、右→RGUI）、`capture`（`MouseMode`/`GrabMode`/`HostPlatform` 含 `current()` 与 `detect_linux_session`、`RelativePointerPolicy`：macOS/Windows `Locked`、Linux X11 `Confined`、Wayland 不支持时自动回退 absolute，`PointerCapture` 捕获/释放/切换/失焦/抓取失败状态机）、`router`（`ModifierSnapshot`、`InputPacket::{Keyboard(14B),MouseAbsolute(13B),MouseRelative(11B),Media(10B),AppleFn(8B)}`、`InputStats`、`InputRouter`：重复按下与自动重复不重发、6 键上限、修饰键同步、绝对同坐标去重且拖动保持按钮、滚轮分片、`switch_mode` 先发旧模式全释放、`release_all` 键盘+当前模式鼠标释放）、`mouse` 扩展 `MouseButton`、`Viewport`/`map_absolute_to_range` 黑边钳制与 `RelativeMotion`（小数余量、±127 分片、默认每帧 8 包限速与丢弃统计）；`tests/router_golden.rs` + `tests/fixtures/input_golden.json` 逐字节校验物理键/修饰键/绝对/相对与 workaround flag。`openterface-app` 新增 `preview_input.rs`（仅 macOS 编译）：`HostInput` 通过 `match_devices` 选中与预览相机同设备的串口（回退 CH32V208/KVM-GO/默认节点）并打开 `SerialSession`，将 egui `Event::{Key,PointerMoved,PointerButton,MouseMoved,MouseWheel,WindowFocused,PointerGone}` 与每帧 `Modifiers` 路由到 `InputPacket` 并逐包写入串口；macOS `Command`→GUI，`F9` 捕获/释放、`Esc` 释放、`F10/F11` 全屏不转发；绝对模式按视频面板 rect（`VideoGeometry`）映射并处理拖出面板按钮释放、相对模式按帧 `flush_relative()`、滚轮 `WheelAccumulator`（Line/Page/Point 累积转行）；失焦一次性全释放并退出捕获、切换模式先释放旧模式、串口重连先发全释放；`CursorGrab`（macOS Locked）/`CursorVisible` 经 `ViewportCommand` 下发，串口失败仅提示不阻塞视频/音频；`--preview` 底栏加入 `input:` 状态（connected/capture/mouse 模式/grab/统计/错误 + Capture/Release、Mouse 模式与 Reconnect input 按钮，捕获中禁用全屏与音量控件），`--log` 每秒与退出追加 `input_*` 字段。`openterface-kvm` 新增 `tests/input_forwarding.rs`（事件→`InputRouter`→`MockSerialBackend` 逐字节写出与 `parse_ch9329_packet` 严格校验；指针捕获状态切换模式与 grab 策略）。`cargo test --workspace` **297 passed / 0 failed**（app 51（43+8 CLI）、audio 32、core 27、input 49（38 单测+7 fixture+4 router golden）、kvm 60（30+12+2+4+5+7）、platform 35、video 43；较 Phase 4 新增 42：input +29、kvm +2、app +11），fmt/clippy 全绿；KVM-GO 真机 `--hardware` 34 passed/0 failed（含 `serial.session_input_write` 14 字节键盘释放报告写入 + `GET_INFO` 链路存活）。未覆盖：egui 无法区分主键盘与小键盘键位（映射主键位置，winit 层物理键扩展点）；真实指针锁定下的相对 Y 方向与滚轮方向/速度手感、target 实际打字/点击/拖动/滚轮/捕获的 `.app` 交互验证（当前非交互终端摄像头 TCC 拒绝无法进入窗口）；Windows/Linux 输入后端与真机按约定由用户单独验证。
 
 ---
 
@@ -461,7 +463,7 @@ Openterface UAC 输入（target 音频）
 | S9 | 芯片 HID 启动初始化最小序列（GPIO0 读→SPDIFOUT 同步；避免黑帧）在三设备三平台的行为 | 视频可用性 | P2/P3 | 待验证 |
 | S10 | CH9329 USB 切换（命令 + DTR）与 Core `op_usb_mode_*` 的衔接（Core 仅 CH32V208/MS21xx provider） | USB 切换 | P2 | 待验证 |
 | S11 | CH9329 9600/115200 探测与切换命令序列在三设备上的实际波特率 | 串口连接 | P1 | 待验证 |
-| S12 | Wayland 下 winit 指针锁定/相对移动可用性，不可用时的回退 | 输入 | P5 | 待验证 |
+| S12 | Wayland 下 winit 指针锁定/相对移动可用性，不可用时的回退 | 输入 | P5 | 跨平台纯逻辑已验证：`relative_pointer_policy`（macOS/Windows `Locked`、X11 `Confined`、Wayland 不支持时自动回退 absolute）与 `PointerCapture`/`InputRouter` 模式切换测试通过，macOS `CursorGrab::Locked` 已接入 `--preview`；Wayland 真机与真实相对移动手感待验证 |
 | S13 | KVM-GO 串口与复合设备跨 USB 端口链时的匹配（不依赖端口链的 VID/PID 匹配是否足够） | 多设备/复插 | P2/P6 | P0 真机验证通过：视频设备在 USB2 Hub（`USB2 Video@01140000`）与直连端口（`USB3 Video@01200000`）间变化仍正确识别为 KVM-GO Gen3，串口/视频不在同一端口链不影响匹配 |
 | S14 | `egui/wgpu` 在 Linux/X11+Wayland 与 macOS 的构建/运行依赖与性能 | UI | P0/P3 | macOS 已验证：`eframe/egui 0.32.3`（`default-features=false` + `glow`/`default_fonts`）兼容 Rust 1.85，编译/链接通过；Linux/Windows 待实测 |
 | S15 | Windows 串口独占/打开参数、DTR 行为与旧实现对齐 | 串口 | P1 | 待验证 |
@@ -495,7 +497,7 @@ Openterface UAC 输入（target 音频）
 - [x] Phase 2 — 设备发现、匹配、芯片 HID、USB 模式（macOS 路径 + 跨平台纯逻辑已完成，真机 KVM-GO 34 passed/0 failed；Windows/Linux 后端与 Mini-KVM/V3 真机待验证）
 - [x] Phase 3 — 三平台原生视频采集与显示（macOS AVFoundation + 跨平台纯逻辑 + egui 预览已完成；Windows MF / Linux V4L2 与真机待验证）
 - [x] Phase 4 — 三平台原生音频链路（macOS CoreAudio + 跨平台纯逻辑已完成；Windows WASAPI / Linux ALSA 与真机待验证）
-- [ ] Phase 5 — 键鼠输入捕获与映射
+- [x] Phase 5 — 键鼠输入捕获与映射（macOS 路径 + 跨平台纯逻辑已完成，KVM-GO 真机 `--hardware` 含输入报告写入 smoke 34 passed/0 failed；target 交互打字/鼠标/捕获与 Windows/Linux 后端待用户验证）
 - [ ] Phase 6 — 会话编排、热插拔、基础 UI
 - [ ] Phase 7 — 三平台打包与 CI
 - [ ] Phase 8 — 全设备真机矩阵验收与性能/稳定性

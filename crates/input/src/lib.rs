@@ -1,21 +1,40 @@
 //! Keyboard/mouse/media state and event → Core packet mapping.
 //!
-//! Phase 0/1 implements the host-independent state machines:
 //! - [`KeyboardState`]: modifier bitmask, up to 6 pressed HID usages, release
 //!   all on focus loss, US layout char lookup through Core, optional CH9329
 //!   workaround flags
+//! - [`physical`]: host physical key (`KeyA`, `ControlLeft`, ...) → US-layout
+//!   HID usage table and left/right modifier bits (macOS Command → GUI)
 //! - [`MouseState`]: absolute coordinates mapped into the displayed video rect
 //!   (letterbox aware, 0..=4096), relative delta splitting into i8 chunks
+//! - [`RelativeMotion`]: relative motion accumulator with fractional carry,
+//!   coalescing and per-flush packet rate limiting
+//! - [`capture`]: pointer capture state machine and host pointer-grab policy
+//!   (macOS/Windows Locked, X11 Confined, Wayland auto-fallback to absolute)
+//! - [`InputRouter`]: routes physical keys, modifiers, mouse buttons, wheel
+//!   and relative motion to complete [`InputPacket`]s for the serial link
 //! - [`MediaState`] / [`AppleFnState`]: media bitmap and Apple function-row
 //!   packets
 
+pub mod capture;
 pub mod keymap;
 pub mod media;
 pub mod mouse;
+pub mod physical;
+pub mod router;
 
+pub use capture::{
+    detect_linux_session, relative_pointer_policy, GrabMode, HostPlatform, MouseMode,
+    PointerCapture, PointerCaptureState, RelativePointerPolicy,
+};
 pub use keymap::KeyboardState;
 pub use media::{
     apple_fn_bits, apple_fn_packet, consumer_media_packet, media_packet, media_report,
     AppleFnState, MediaState,
 };
-pub use mouse::{map_absolute_to_range, MouseState, Viewport};
+pub use mouse::{
+    map_absolute_to_range, MouseButton, MouseState, RelativeMotion, Viewport, ABS_MAX,
+    DEFAULT_MAX_REL_PACKETS, REL_STEP,
+};
+pub use physical::{hid_usage, is_modifier, modifier_bit, PhysicalKey, MODIFIER_KEYS};
+pub use router::{InputPacket, InputRouter, InputStats, ModifierSnapshot};

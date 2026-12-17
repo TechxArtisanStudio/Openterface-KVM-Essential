@@ -14,7 +14,7 @@
 ## 文档
 
 - [计划方案](docs/Openterface_Rust_Plan.md)
-- [平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3 / Phase 4）](docs/platform-notes.md)
+- [平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3 / Phase 4 / Phase 5）](docs/platform-notes.md)
 
 ## 快速开始（三平台阶段诊断，当前 macOS 后端最完整）
 
@@ -44,9 +44,13 @@ scripts/macos-bundle.sh debug
 open target/Openterface.app --args --preview
 # 排查卡帧/无信号：把 AVFoundation 事件、每秒采集/上屏统计与帧指纹写入日志
 open target/Openterface.app --args --preview --log /tmp/op_preview.log
+# 预览窗口键鼠控制 target：F9 捕获/释放鼠标（相对模式锁定光标），Esc 释放捕获，F10/F11 全屏
+# 底栏 input 行显示串口连接、捕获/鼠标模式、grab 与包统计，可切换 Mouse 模式或 Reconnect input
 ```
 
 ## 状态
+
+**Phase 5（macOS 路径 + 跨平台纯逻辑）** 已完成：`openterface-input` 新增 `physical`（物理键→US HID usage 表、左右修饰键位、macOS Command→GUI）、`capture`（`PointerCapture` 状态机与 `RelativePointerPolicy`：macOS/Windows `Locked`、Linux X11 `Confined`、Wayland 自动回退绝对模式）、`router`（`InputRouter`/`InputPacket`/`InputStats`：重复按下与自动重复不重发、6 键上限、修饰键同步、绝对坐标黑边钳制/同坐标去重/拖动保持按钮、滚轮分片、相对位移 ±127 分片与限速、切换模式先释放旧模式、失焦/全释放）、`mouse` 扩展 `MouseButton`/`Viewport`/`RelativeMotion`；`tests/router_golden.rs` 逐字节 golden。`openterface-app` `--preview` 新增键鼠转发：egui 事件/修饰键经 `InputRouter` 生成完整 CH9329 包逐字节写入 `SerialSession`（`F9` 捕获/释放、`Esc` 释放、`F10/F11` 全屏），底栏 `input:` 状态/统计/错误与 Capture/Release、Mouse 模式、Reconnect input 按钮，`--log` 每秒与退出追加 `input_*` 统计；`openterface-kvm` 新增 mock 串口逐字节转发测试。`cargo test --workspace` **297 passed / 0 failed**（app 51、audio 32、core 27、input 49、kvm 60、platform 35、video 43），fmt/clippy 全绿；KVM-GO 真机 `--hardware` **34 passed / 0 failed**（含 14 字节键盘释放报告写入与链路存活校验）。target 实际打字/鼠标/捕获交互、真实指针锁定手感与 Windows/Linux 输入后端待用户在对应环境验证。
 
 **Phase 4（macOS 路径 + 跨平台纯逻辑）** 已完成：`openterface-audio` 新增 CoreAudio 后端（`cc` 编译 Objective-C ARC shim，CoreAudio HAL 设备枚举/`model_uid` VID:PID 匹配、AUHAL 输入/默认输出播放、单生产者单消费者原子 FIFO、麦克风 TCC 状态/请求、日志）、`matching`（只匹配 Openterface USB 音频输入、绝不回退默认麦克风、默认输出选择、格式协商）、`loopback`（有界环→音量/静音/淡入淡出→声道转换/线性重采样、`AudioLoopback` 后台线程单一所有者停流/释放、断线重连、统计，正弦与 48k→44.1k golden hash）、`openterface-kvm::audio::AudioSession` 状态机（首次连接静音后淡入、断线重连、权限拒绝仅音频静音、`audio_ok/muted/permission_denied` 状态上报）；`openterface-app` 新增 `--audio [--json] [--device] [--duration-ms] [--volume] [--mute] [--log]` 诊断（退出码 0/1/2/3/4/5/6）与 `--preview` 音频控制（音量滑块 0–100%、Mute/Unmute、状态/统计、400ms 后首次淡入、best-effort 失败仅静音不影响视频）；`scripts/macos-bundle.sh` 的 `Info.plist` 增加 `NSMicrophoneUsageDescription`。`cargo test --workspace` **255 passed / 0 failed**（app 40、audio 32、core 27、input 20、kvm 58、platform 35、video 43），fmt/clippy 全绿；KVM-GO + EarPods 真机 `--audio` 选中 `USB2 Digital Audio (matched:345f:2132)` → 默认输出 EarPods（48kHz 2ch→44.1kHz 2ch 重采样），`streaming` 无 underrun/overflow、退出码 0，`--mute --volume 50` 生效；target 可闻输出、`.app` 首次授权/拒绝两条路径、热插拔无爆音与 Windows WASAPI / Linux ALSA 后端待用户在对应环境验证。
 

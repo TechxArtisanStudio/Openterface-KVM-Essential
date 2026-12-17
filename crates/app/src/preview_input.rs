@@ -1,0 +1,1642 @@
+//! Host input routing for the `--preview` window (macOS Phase 5).
+//!
+//! egui/winit events are translated into [`HostInput`] calls:
+//! - physical key / modifier events feed [`InputRouter`] (US layout, left/right
+//!   modifiers, macOS Command → GUI, auto-repeat dropped, 6-key rollover)
+//! - absolute pointer mapping uses the video panel rect and captured frame
+//!   size (letterbox/pillarbox aware, clamped to the video edges)
+//! - relative pointer mode uses raw `MouseMoved` deltas accumulated and split
+//!   into i8 HID reports by the router
+//! - [`PointerCapture`] drives grab/cursor-visibility viewport commands and
+//!   switches the router between absolute and relative mode, falling back to
+//!   absolute where the platform cannot lock the pointer (Wayland)
+//! - focus loss releases every key/button and drops the grab
+//!
+//! Complete [`InputPacket`]s are written byte-for-byte to the KVM serial
+//! session opened at startup; if the serial port is unavailable the preview
+//! keeps running (video/audio unaffected) and reports the error in the UI.
+
+use eframe::egui;
+use openterface_core::input::keyboard_flags;
+use openterface_core::SerialChipKind;
+use openterface_input::{
+    GrabMode, HostPlatform, InputPacket, InputRouter, InputStats, ModifierSnapshot, MouseButton,
+    MouseMode, PhysicalKey, PointerCapture, PointerCaptureState, Viewport,
+};
+use openterface_kvm::serial::SerialSession;
+use openterface_platform::{
+    enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
+    match_devices, Generation, MatchedDevice,
+};
+
+/// Hotkey toggling pointer capture (Esc releases capture while active).
+pub const CAPTURE_HOTKEY: egui::Key = egui::Key::F9;
+/// Precise-scroll points accumulated per HID wheel line.
+pub const POINTS_PER_WHEEL_LINE: f32 = 40.0;
+/// Lines emitted per page scroll event.
+pub const PAGE_WHEEL_LINES: i32 = 10;
+
+/// Map an egui logical/physical key to a US-layout [`PhysicalKey`].
+///
+/// egui's `Key` mirrors winit `KeyCode` names for the main key block. Its
+/// shifted punctuation variants (`Plus`, `Exclamationmark`, ...) map back to
+/// the corresponding unshifted physical position because the modifier byte
+/// already carries Shift. Numpad keys are not distinguishable through egui
+/// (`NumpadEnter`/`Numpad0` surface as `Enter`/`Num0`), so they map to the
+/// main-block positions; numpad-specific usages remain a window-layer
+/// extension point.
+pub fn physical_key_from_egui(key: egui::Key) -> Option<PhysicalKey> {
+    use egui::Key;
+    Some(match key {
+        Key::ArrowDown => PhysicalKey::ArrowDown,
+        Key::ArrowLeft => PhysicalKey::ArrowLeft,
+        Key::ArrowRight => PhysicalKey::ArrowRight,
+        Key::ArrowUp => PhysicalKey::ArrowUp,
+        Key::Escape => PhysicalKey::Escape,
+        Key::Tab => PhysicalKey::Tab,
+        Key::Backspace => PhysicalKey::Backspace,
+        Key::Enter => PhysicalKey::Enter,
+        Key::Space => PhysicalKey::Space,
+        Key::Insert => PhysicalKey::Insert,
+        Key::Delete => PhysicalKey::Delete,
+        Key::Home => PhysicalKey::Home,
+        Key::End => PhysicalKey::End,
+        Key::PageUp => PhysicalKey::PageUp,
+        Key::PageDown => PhysicalKey::PageDown,
+
+        // Shifted / alternate punctuation maps to its physical position.
+        Key::Colon | Key::Semicolon => PhysicalKey::Semicolon,
+        Key::Comma => PhysicalKey::Comma,
+        Key::Backslash | Key::Pipe => PhysicalKey::Backslash,
+        Key::Slash | Key::Questionmark => PhysicalKey::Slash,
+        Key::Exclamationmark | Key::Num1 => PhysicalKey::Digit1,
+        Key::OpenBracket | Key::OpenCurlyBracket => PhysicalKey::BracketLeft,
+        Key::CloseBracket | Key::CloseCurlyBracket => PhysicalKey::BracketRight,
+        Key::Backtick => PhysicalKey::Backquote,
+        Key::Minus => PhysicalKey::Minus,
+        Key::Period => PhysicalKey::Period,
+        Key::Plus | Key::Equals => PhysicalKey::Equal,
+        Key::Quote => PhysicalKey::Quote,
+
+        Key::Num0 => PhysicalKey::Digit0,
+        Key::Num2 => PhysicalKey::Digit2,
+        Key::Num3 => PhysicalKey::Digit3,
+        Key::Num4 => PhysicalKey::Digit4,
+        Key::Num5 => PhysicalKey::Digit5,
+        Key::Num6 => PhysicalKey::Digit6,
+        Key::Num7 => PhysicalKey::Digit7,
+        Key::Num8 => PhysicalKey::Digit8,
+        Key::Num9 => PhysicalKey::Digit9,
+
+        Key::A => PhysicalKey::KeyA,
+        Key::B => PhysicalKey::KeyB,
+        Key::C => PhysicalKey::KeyC,
+        Key::D => PhysicalKey::KeyD,
+        Key::E => PhysicalKey::KeyE,
+        Key::F => PhysicalKey::KeyF,
+        Key::G => PhysicalKey::KeyG,
+        Key::H => PhysicalKey::KeyH,
+        Key::I => PhysicalKey::KeyI,
+        Key::J => PhysicalKey::KeyJ,
+        Key::K => PhysicalKey::KeyK,
+        Key::L => PhysicalKey::KeyL,
+        Key::M => PhysicalKey::KeyM,
+        Key::N => PhysicalKey::KeyN,
+        Key::O => PhysicalKey::KeyO,
+        Key::P => PhysicalKey::KeyP,
+        Key::Q => PhysicalKey::KeyQ,
+        Key::R => PhysicalKey::KeyR,
+        Key::S => PhysicalKey::KeyS,
+        Key::T => PhysicalKey::KeyT,
+        Key::U => PhysicalKey::KeyU,
+        Key::V => PhysicalKey::KeyV,
+        Key::W => PhysicalKey::KeyW,
+        Key::X => PhysicalKey::KeyX,
+        Key::Y => PhysicalKey::KeyY,
+        Key::Z => PhysicalKey::KeyZ,
+
+        Key::F1 => PhysicalKey::F1,
+        Key::F2 => PhysicalKey::F2,
+        Key::F3 => PhysicalKey::F3,
+        Key::F4 => PhysicalKey::F4,
+        Key::F5 => PhysicalKey::F5,
+        Key::F6 => PhysicalKey::F6,
+        Key::F7 => PhysicalKey::F7,
+        Key::F8 => PhysicalKey::F8,
+        Key::F9 => PhysicalKey::F9,
+        Key::F10 => PhysicalKey::F10,
+        Key::F11 => PhysicalKey::F11,
+        Key::F12 => PhysicalKey::F12,
+        Key::F13 => PhysicalKey::F13,
+        Key::F14 => PhysicalKey::F14,
+        Key::F15 => PhysicalKey::F15,
+        Key::F16 => PhysicalKey::F16,
+        Key::F17 => PhysicalKey::F17,
+        Key::F18 => PhysicalKey::F18,
+        Key::F19 => PhysicalKey::F19,
+        Key::F20 => PhysicalKey::F20,
+        Key::F21 => PhysicalKey::F21,
+        Key::F22 => PhysicalKey::F22,
+        Key::F23 => PhysicalKey::F23,
+        Key::F24 => PhysicalKey::F24,
+
+        // HID usage table ends at F24; editor commands / browser keys are
+        // host UI concepts rather than target keys.
+        Key::F25
+        | Key::F26
+        | Key::F27
+        | Key::F28
+        | Key::F29
+        | Key::F30
+        | Key::F31
+        | Key::F32
+        | Key::F33
+        | Key::F34
+        | Key::F35
+        | Key::Copy
+        | Key::Cut
+        | Key::Paste
+        | Key::BrowserBack => return None,
+    })
+}
+
+/// Convert egui modifier flags into a router modifier snapshot.
+///
+/// On macOS egui-winit reports Command as both `mac_cmd` and `command`; both
+/// map to the GUI modifier bit (the router emits LGUI, matching the macOS
+/// Command→GUI rule). On other hosts `command` mirrors Ctrl, so only the
+/// explicit Mac Command flag is used to avoid mistaking Ctrl for GUI.
+pub fn modifier_snapshot(modifiers: egui::Modifiers) -> ModifierSnapshot {
+    let gui = if cfg!(target_os = "macos") {
+        modifiers.mac_cmd || modifiers.command
+    } else {
+        modifiers.mac_cmd
+    };
+    ModifierSnapshot {
+        ctrl: modifiers.ctrl,
+        shift: modifiers.shift,
+        alt: modifiers.alt,
+        gui,
+    }
+}
+
+/// Map an egui pointer button to the CH9329 button set.
+pub fn mouse_button_from_egui(button: egui::PointerButton) -> Option<MouseButton> {
+    match button {
+        egui::PointerButton::Primary => Some(MouseButton::Left),
+        egui::PointerButton::Secondary => Some(MouseButton::Right),
+        egui::PointerButton::Middle => Some(MouseButton::Middle),
+        egui::PointerButton::Extra1 | egui::PointerButton::Extra2 => None,
+    }
+}
+
+/// Converts egui wheel events into signed HID wheel lines (positive = up).
+///
+/// egui reports deltas in the content coordinate system: positive y moves
+/// content down (revealing content above), which is scrolling up and thus a
+/// positive HID wheel value. Line deltas are used as-is; precise trackpad
+/// `Point` deltas are accumulated until a full [`POINTS_PER_WHEEL_LINE`] line
+/// is reached so small trackpad motions are not lost; `Page` deltas expand to
+/// [`PAGE_WHEEL_LINES`] lines.
+#[derive(Debug, Clone, Default)]
+pub struct WheelAccumulator {
+    points: f32,
+}
+
+impl WheelAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop any accumulated fractional scroll (focus loss / mode switch).
+    pub fn reset(&mut self) {
+        self.points = 0.0;
+    }
+
+    #[cfg(test)]
+    pub fn pending_points(&self) -> f32 {
+        self.points
+    }
+
+    pub fn lines(&mut self, unit: egui::MouseWheelUnit, delta: egui::Vec2) -> i32 {
+        match unit {
+            egui::MouseWheelUnit::Line => delta.y.round() as i32,
+            egui::MouseWheelUnit::Page => (delta.y * PAGE_WHEEL_LINES as f32).round() as i32,
+            egui::MouseWheelUnit::Point => {
+                if !delta.y.is_finite() {
+                    return 0;
+                }
+                self.points += delta.y;
+                let lines = (self.points / POINTS_PER_WHEEL_LINE).trunc();
+                if lines != 0.0 {
+                    self.points -= lines * POINTS_PER_WHEEL_LINE;
+                }
+                lines as i32
+            }
+        }
+    }
+}
+
+/// Screen-space rectangle of the video panel plus the frame size.
+///
+/// The panel rect is the full allocated video area including any letterbox
+/// or pillarbox bars; [`Viewport`] maps cursor positions inside it to
+/// 0..=4096 while clamping positions in the bars to the video edges. Pointer
+/// events outside the panel (toolbar/footer) are ignored.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoGeometry {
+    pub min: [f32; 2],
+    pub size: [f32; 2],
+    pub video: [u32; 2],
+}
+
+impl VideoGeometry {
+    pub fn new(min: [f32; 2], size: [f32; 2], video: [u32; 2]) -> Self {
+        Self { min, size, video }
+    }
+
+    pub fn contains(&self, point: [f32; 2]) -> bool {
+        point[0] >= self.min[0]
+            && point[0] < self.min[0] + self.size[0]
+            && point[1] >= self.min[1]
+            && point[1] < self.min[1] + self.size[1]
+    }
+
+    /// Build a [`Viewport`] for a pointer position inside the video panel.
+    pub fn viewport(&self, point: [f32; 2]) -> Option<Viewport> {
+        if self.size[0] <= 0.0 || self.size[1] <= 0.0 || self.video[0] == 0 || self.video[1] == 0 {
+            return None;
+        }
+        if !self.contains(point) {
+            return None;
+        }
+        Some(Viewport::new(
+            point[0] - self.min[0],
+            point[1] - self.min[1],
+            self.size[0],
+            self.size[1],
+            self.video[0] as f32,
+            self.video[1] as f32,
+        ))
+    }
+}
+
+/// Viewport grab/cursor commands implied by a capture state.
+pub fn cursor_commands(state: &PointerCaptureState) -> (egui::viewport::CursorGrab, bool) {
+    let grab = match state.grab {
+        GrabMode::None => egui::viewport::CursorGrab::None,
+        GrabMode::Locked => egui::viewport::CursorGrab::Locked,
+        GrabMode::Confined => egui::viewport::CursorGrab::Confined,
+    };
+    let visible = !(state.active && state.mouse_mode == MouseMode::Relative);
+    (grab, visible)
+}
+
+/// Copy of the input status used by the footer UI.
+#[derive(Debug, Clone)]
+pub struct InputSnapshot {
+    pub connected: bool,
+    pub serial_error: Option<String>,
+    pub send_error: Option<String>,
+    pub capture: PointerCaptureState,
+    pub relative_supported: bool,
+    pub policy_reason: &'static str,
+    pub stats: InputStats,
+    pub sent_packets: u64,
+}
+
+/// Input session for the preview window: capture state + router + serial link.
+pub struct HostInput {
+    router: InputRouter,
+    capture: PointerCapture,
+    serial: Option<SerialSession>,
+    serial_error: Option<String>,
+    send_error: Option<String>,
+    wheel: WheelAccumulator,
+    pointer: Option<egui::Pos2>,
+    last_viewport: Option<Viewport>,
+    applied_grab: Option<egui::viewport::CursorGrab>,
+    cursor_visible: bool,
+    was_focused: bool,
+    sent_packets: u64,
+}
+
+impl HostInput {
+    /// Session without a serial transport (used by tests and as fallback).
+    pub fn detached(platform: HostPlatform) -> Self {
+        Self {
+            router: InputRouter::with_keyboard_flags(keyboard_flags::NONE),
+            capture: PointerCapture::new(platform),
+            serial: None,
+            serial_error: None,
+            send_error: None,
+            wheel: WheelAccumulator::new(),
+            pointer: None,
+            last_viewport: None,
+            applied_grab: None,
+            cursor_visible: true,
+            was_focused: false,
+            sent_packets: 0,
+        }
+    }
+
+    /// Open the matched device's serial session (best-effort).
+    pub fn connect(preferred_camera_id: Option<&str>) -> Self {
+        let mut input = Self::detached(HostPlatform::current());
+        input.try_open_serial(preferred_camera_id);
+        input
+    }
+
+    /// Retry opening the serial session after a failure.
+    pub fn reconnect(&mut self, preferred_camera_id: Option<&str>) {
+        self.try_open_serial(preferred_camera_id);
+    }
+
+    fn try_open_serial(&mut self, preferred_camera_id: Option<&str>) {
+        self.close_serial();
+        match open_serial_session(preferred_camera_id) {
+            Ok(session) => {
+                self.serial = Some(session);
+                self.serial_error = None;
+                self.send_error = None;
+                // The target may have missed releases while the link was down
+                // (or while a previous session was open); start from a clean
+                // all-released state.
+                if let Ok(packets) = self.router.release_all() {
+                    let _ = self.emit(packets);
+                }
+            }
+            Err(error) => {
+                self.serial = None;
+                self.serial_error = Some(error);
+            }
+        }
+    }
+
+    fn close_serial(&mut self) {
+        if let Some(mut session) = self.serial.take() {
+            let _ = session.close();
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.serial.is_some()
+    }
+
+    pub fn serial_error(&self) -> Option<&str> {
+        self.serial_error.as_deref()
+    }
+
+    pub fn capture_state(&self) -> PointerCaptureState {
+        self.capture.state()
+    }
+
+    pub fn relative_supported(&self) -> bool {
+        self.capture.policy().supported
+    }
+
+    pub fn policy_reason(&self) -> &'static str {
+        self.capture.policy().reason
+    }
+
+    pub fn stats(&self) -> InputStats {
+        self.router.stats()
+    }
+
+    #[cfg(test)]
+    pub fn router(&self) -> &InputRouter {
+        &self.router
+    }
+
+    pub fn sent_packets(&self) -> u64 {
+        self.sent_packets
+    }
+
+    pub fn snapshot(&self) -> InputSnapshot {
+        InputSnapshot {
+            connected: self.connected(),
+            serial_error: self.serial_error().map(str::to_string),
+            send_error: self.send_error.clone(),
+            capture: self.capture.state(),
+            relative_supported: self.relative_supported(),
+            policy_reason: self.policy_reason(),
+            stats: self.stats(),
+            sent_packets: self.sent_packets(),
+        }
+    }
+
+    /// Enable or disable input capture; releases the old mode before switching.
+    pub fn set_capture(&mut self, active: bool) -> Vec<InputPacket> {
+        if active {
+            self.capture.activate();
+        } else {
+            self.capture.deactivate();
+        }
+        self.sync_router_mode()
+    }
+
+    pub fn toggle_capture(&mut self) -> Vec<InputPacket> {
+        let active = self.capture.is_active();
+        self.set_capture(!active)
+    }
+
+    /// Toggle the absolute/relative preference (matches the capture state).
+    pub fn toggle_relative(&mut self) -> Vec<InputPacket> {
+        let want = self.capture.state().want_relative;
+        self.set_relative(!want)
+    }
+
+    pub fn set_relative(&mut self, relative: bool) -> Vec<InputPacket> {
+        self.capture.set_relative(relative);
+        self.sync_router_mode()
+    }
+
+    fn sync_router_mode(&mut self) -> Vec<InputPacket> {
+        let target = self.capture.state().mouse_mode;
+        if self.router.mode() == target {
+            return Vec::new();
+        }
+        match self.router.switch_mode(target) {
+            Ok(packets) => self.emit(packets),
+            Err(_) => {
+                self.router.set_mode(target);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Release everything and drop capture (focus loss / window shutdown).
+    pub fn focus_lost(&mut self) -> Vec<InputPacket> {
+        self.capture.focus_lost();
+        let packets = match self.router.release_all() {
+            Ok(packets) => self.emit(packets),
+            Err(_) => Vec::new(),
+        };
+        // Everything was just released in the old mode; align silently.
+        self.router.set_mode(self.capture.state().mouse_mode);
+        self.wheel.reset();
+        packets
+    }
+
+    fn emit(&mut self, packets: Vec<InputPacket>) -> Vec<InputPacket> {
+        if let Some(serial) = self.serial.as_mut() {
+            for packet in &packets {
+                match serial.send_packet(packet.as_bytes()) {
+                    Ok(()) => {
+                        self.sent_packets += 1;
+                        self.send_error = None;
+                    }
+                    Err(error) => {
+                        self.send_error = Some(format!("input send failed: {error}"));
+                    }
+                }
+            }
+        }
+        packets
+    }
+
+    fn route_key(&mut self, key: PhysicalKey, pressed: bool, repeat: bool) -> Vec<InputPacket> {
+        match self.router.handle_key(key, pressed, repeat) {
+            Ok(Some(packet)) => self.emit(vec![packet]),
+            Ok(None) => Vec::new(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Process one frame of egui events and return all packets produced.
+    ///
+    /// UI hotkeys (`F9` capture toggle, `F10`/`F11` fullscreen, `Esc` while
+    /// fullscreen or capturing) are consumed here and never forwarded. Call
+    /// [`HostInput::sync_viewport`] afterwards to apply grab/cursor changes.
+    pub fn handle_frame(
+        &mut self,
+        events: &[egui::Event],
+        modifiers: egui::Modifiers,
+        focused: bool,
+        fullscreen: bool,
+        geometry: Option<VideoGeometry>,
+        pointer_fallback: Option<egui::Pos2>,
+    ) -> Vec<InputPacket> {
+        if !focused {
+            if self.was_focused {
+                self.was_focused = false;
+                return self.focus_lost();
+            }
+            return Vec::new();
+        }
+        self.was_focused = true;
+        if self.pointer.is_none() {
+            self.pointer = pointer_fallback;
+        }
+        let mut produced = Vec::new();
+
+        // Logical modifier state (egui reports modifiers separately from key
+        // events; modifiers have no Event::Key of their own).
+        if let Ok(Some(packet)) = self.router.sync_modifiers(modifier_snapshot(modifiers)) {
+            produced.extend(self.emit(vec![packet]));
+        }
+
+        for event in events {
+            match event {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    repeat,
+                    ..
+                } => {
+                    if matches!(key, egui::Key::F10 | egui::Key::F11) {
+                        continue;
+                    }
+                    if *key == CAPTURE_HOTKEY {
+                        if *pressed && !*repeat {
+                            produced.extend(self.toggle_capture());
+                        }
+                        continue;
+                    }
+                    if *key == egui::Key::Escape && (fullscreen || self.capture.is_active()) {
+                        if *pressed && !*repeat && self.capture.is_active() {
+                            produced.extend(self.set_capture(false));
+                        }
+                        continue;
+                    }
+                    let mapped = physical_key
+                        .and_then(physical_key_from_egui)
+                        .or_else(|| physical_key_from_egui(*key));
+                    if let Some(physical) = mapped {
+                        produced.extend(self.route_key(physical, *pressed, *repeat));
+                    }
+                }
+                egui::Event::PointerMoved(pos) => {
+                    self.pointer = Some(*pos);
+                    if self.router.mode() == MouseMode::Absolute {
+                        if let Some(viewport) =
+                            geometry.and_then(|geometry| geometry.viewport([pos.x, pos.y]))
+                        {
+                            self.last_viewport = Some(viewport);
+                            if let Ok(Some(packet)) = self.router.pointer_move(Some(&viewport)) {
+                                produced.extend(self.emit(vec![packet]));
+                            }
+                        }
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    self.pointer = Some(*pos);
+                    let Some(button) = mouse_button_from_egui(*button) else {
+                        continue;
+                    };
+                    match self.router.mode() {
+                        MouseMode::Absolute => {
+                            let viewport = geometry
+                                .and_then(|geometry| geometry.viewport([pos.x, pos.y]))
+                                .or_else(|| {
+                                    // A drag that leaves the video panel (e.g. over the
+                                    // toolbar) must still release the held button on the
+                                    // target at its last mapped position.
+                                    if !*pressed && self.router.mouse().is_button_down(button) {
+                                        self.last_viewport
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(viewport) = viewport {
+                                if *pressed {
+                                    self.last_viewport = Some(viewport);
+                                }
+                                if let Ok(Some(packet)) =
+                                    self.router
+                                        .pointer_button(Some(&viewport), button, *pressed)
+                                {
+                                    produced.extend(self.emit(vec![packet]));
+                                }
+                            }
+                        }
+                        MouseMode::Relative => {
+                            if let Ok(Some(packet)) =
+                                self.router.pointer_button(None, button, *pressed)
+                            {
+                                produced.extend(self.emit(vec![packet]));
+                            }
+                        }
+                    }
+                }
+                egui::Event::MouseMoved(delta) => {
+                    if self.router.mode() == MouseMode::Relative {
+                        self.router.motion_relative(delta.x, delta.y);
+                    }
+                }
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    let lines = self.wheel.lines(*unit, *delta);
+                    if lines == 0 {
+                        continue;
+                    }
+                    match self.router.mode() {
+                        MouseMode::Relative => {
+                            if let Ok(packets) = self.router.wheel(lines) {
+                                produced.extend(self.emit(packets));
+                            }
+                        }
+                        MouseMode::Absolute => {
+                            let inside = geometry
+                                .and_then(|geometry| {
+                                    self.pointer.and_then(|pointer| {
+                                        geometry.viewport([pointer.x, pointer.y])
+                                    })
+                                })
+                                .is_some();
+                            if inside {
+                                if let Ok(packets) = self.router.wheel(lines) {
+                                    produced.extend(self.emit(packets));
+                                }
+                            }
+                        }
+                    }
+                }
+                egui::Event::PointerGone => {
+                    self.pointer = None;
+                }
+                egui::Event::WindowFocused(false) if self.was_focused => {
+                    self.was_focused = false;
+                    produced.extend(self.focus_lost());
+                }
+                _ => {}
+            }
+        }
+
+        if self.router.mode() == MouseMode::Relative {
+            if let Ok(packets) = self.router.flush_relative() {
+                if !packets.is_empty() {
+                    produced.extend(self.emit(packets));
+                }
+            }
+        }
+        produced
+    }
+
+    /// Apply cursor grab / visibility commands only when they changed.
+    pub fn sync_viewport(&mut self, ctx: &egui::Context) {
+        let state = self.capture.state();
+        let (grab, visible) = cursor_commands(&state);
+        if self.applied_grab != Some(grab) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(grab));
+            self.applied_grab = Some(grab);
+        }
+        if self.cursor_visible != visible {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(visible));
+            self.cursor_visible = visible;
+        }
+    }
+
+    /// Release all inputs and close the serial session on window exit.
+    pub fn shutdown(&mut self) {
+        if let Ok(packets) = self.router.release_all() {
+            let _ = self.emit(packets);
+        }
+        self.capture.deactivate();
+        self.close_serial();
+    }
+
+    /// Compact state line for the `--log` start line.
+    pub fn summary(&self) -> String {
+        let state = self.capture.state();
+        format!(
+            "connected={} capture={} want_relative={} mouse_mode={} grab={} fallback={} sent_packets={} serial_error={} send_error={}",
+            self.connected(),
+            state.active,
+            state.want_relative,
+            state.mouse_mode.label(),
+            state.grab.label(),
+            state.fallback_active,
+            self.sent_packets,
+            self.serial_error.as_deref().unwrap_or("-"),
+            self.send_error.as_deref().unwrap_or("-"),
+        )
+    }
+
+    /// Per-second diagnostic fields appended to the `--log` status line.
+    pub fn log_fields(&self) -> String {
+        let stats = self.router.stats();
+        let state = self.capture.state();
+        format!(
+            "input_connected={} input_capture={} input_mode={} input_grab={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_error={}",
+            self.connected(),
+            state.active,
+            state.mouse_mode.label(),
+            state.grab.label(),
+            self.sent_packets,
+            stats.keyboard_packets,
+            stats.mouse_absolute_packets,
+            stats.mouse_relative_packets,
+            stats.keys_pressed,
+            stats.repeats_ignored,
+            stats.relative_dropped_pixels,
+            stats.release_all_count,
+            if self.serial_error.is_some() || self.send_error.is_some() {
+                "true"
+            } else {
+                "false"
+            }
+        )
+    }
+}
+
+/// Prefer the serial companion of the previewed camera, then a CH32V208
+/// KVM-GO Gen3 device, then any matched serial device.
+fn select_serial_device<'a>(
+    matched: &'a [MatchedDevice],
+    preferred_camera_id: Option<&str>,
+) -> Option<&'a MatchedDevice> {
+    if let Some(camera_id) = preferred_camera_id {
+        if let Some(device) = matched.iter().find(|device| {
+            device.serial_node.is_some() && device.camera_path.as_deref() == Some(camera_id)
+        }) {
+            return Some(device);
+        }
+    }
+    let mut candidates: Vec<&MatchedDevice> = matched
+        .iter()
+        .filter(|device| device.serial_node.is_some())
+        .collect();
+    candidates.sort_by_key(|device| {
+        (
+            u8::from(device.serial_chip != Some(SerialChipKind::Ch32v208)),
+            u8::from(device.generation != Generation::KvmGoGen3),
+            device.device_id.clone(),
+        )
+    });
+    candidates.first().copied()
+}
+
+fn open_serial_session(preferred_camera_id: Option<&str>) -> Result<SerialSession, String> {
+    openterface_platform::register_host_backends()
+        .map_err(|error| format!("register host backends: {error}"))?;
+    let usb = enumerate_usb();
+    let hid = enumerate_hid_interfaces();
+    let cameras = enumerate_cameras();
+    let serial_ports = enumerate_serial_ports();
+    let matched = match_devices(&usb, &hid, &cameras, &serial_ports);
+    let device = select_serial_device(&matched, preferred_camera_id)
+        .ok_or_else(|| "no matched Openterface serial device".to_string())?;
+    let port = device
+        .serial_path
+        .clone()
+        .or_else(openterface_platform::macos::default_serial_port)
+        .ok_or_else(|| "no serial callout device (/dev/cu.usbmodem*)".to_string())?;
+    let mut info = device
+        .serial_device_info()
+        .ok_or_else(|| "matched device has no serial node".to_string())?;
+    info.set_serial_path(&port);
+    SerialSession::open(&info).map_err(|error| format!("open {port}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openterface_core::input::modifiers;
+    use openterface_input::{InputPacket, MouseMode};
+
+    fn key_event(key: egui::Key, physical: Option<egui::Key>, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: physical,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn frame(
+        host: &mut HostInput,
+        events: &[egui::Event],
+        geometry: Option<VideoGeometry>,
+    ) -> Vec<InputPacket> {
+        host.handle_frame(events, egui::Modifiers::NONE, true, false, geometry, None)
+    }
+
+    fn wheel_event(unit: egui::MouseWheelUnit, dy: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit,
+            delta: egui::vec2(0.0, dy),
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn keyboard_bytes(packet: &InputPacket) -> &[u8] {
+        match packet {
+            InputPacket::Keyboard(bytes) => bytes.as_slice(),
+            other => panic!("expected keyboard packet, got {}", other.kind()),
+        }
+    }
+
+    fn panel_geometry() -> VideoGeometry {
+        // 1000x700 panel with 1920x1080 video: letterbox bars top/bottom
+        // (displayed video is 1000x562.5 at y offset 68.75).
+        VideoGeometry::new([100.0, 50.0], [1000.0, 700.0], [1920, 1080])
+    }
+
+    #[test]
+    fn physical_key_mapping_covers_common_keys_and_rejects_non_keys() {
+        use egui::Key;
+        assert_eq!(physical_key_from_egui(Key::A), Some(PhysicalKey::KeyA));
+        assert_eq!(physical_key_from_egui(Key::Z), Some(PhysicalKey::KeyZ));
+        assert_eq!(physical_key_from_egui(Key::Num0), Some(PhysicalKey::Digit0));
+        assert_eq!(physical_key_from_egui(Key::Num1), Some(PhysicalKey::Digit1));
+        assert_eq!(
+            physical_key_from_egui(Key::Exclamationmark),
+            Some(PhysicalKey::Digit1)
+        );
+        assert_eq!(
+            physical_key_from_egui(Key::Semicolon),
+            Some(PhysicalKey::Semicolon)
+        );
+        assert_eq!(
+            physical_key_from_egui(Key::Colon),
+            Some(PhysicalKey::Semicolon)
+        );
+        assert_eq!(
+            physical_key_from_egui(Key::OpenBracket),
+            Some(PhysicalKey::BracketLeft)
+        );
+        assert_eq!(
+            physical_key_from_egui(Key::CloseCurlyBracket),
+            Some(PhysicalKey::BracketRight)
+        );
+        assert_eq!(physical_key_from_egui(Key::Plus), Some(PhysicalKey::Equal));
+        assert_eq!(
+            physical_key_from_egui(Key::Questionmark),
+            Some(PhysicalKey::Slash)
+        );
+        assert_eq!(
+            physical_key_from_egui(Key::Backtick),
+            Some(PhysicalKey::Backquote)
+        );
+        assert_eq!(physical_key_from_egui(Key::Enter), Some(PhysicalKey::Enter));
+        assert_eq!(physical_key_from_egui(Key::Space), Some(PhysicalKey::Space));
+        assert_eq!(
+            physical_key_from_egui(Key::ArrowLeft),
+            Some(PhysicalKey::ArrowLeft)
+        );
+        assert_eq!(
+            physical_key_from_egui(Key::PageDown),
+            Some(PhysicalKey::PageDown)
+        );
+        assert_eq!(physical_key_from_egui(Key::F1), Some(PhysicalKey::F1));
+        assert_eq!(physical_key_from_egui(Key::F12), Some(PhysicalKey::F12));
+        assert_eq!(physical_key_from_egui(Key::F24), Some(PhysicalKey::F24));
+        assert_eq!(physical_key_from_egui(Key::F25), None);
+        assert_eq!(physical_key_from_egui(Key::Copy), None);
+        assert_eq!(physical_key_from_egui(Key::Paste), None);
+        assert_eq!(physical_key_from_egui(Key::BrowserBack), None);
+    }
+
+    #[test]
+    fn modifier_snapshot_maps_command_to_gui() {
+        let snapshot = modifier_snapshot(egui::Modifiers {
+            alt: true,
+            ctrl: false,
+            shift: true,
+            mac_cmd: true,
+            command: true,
+        });
+        assert!(snapshot.alt && snapshot.shift && snapshot.gui && !snapshot.ctrl);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            snapshot.bits(),
+            modifiers::LALT | modifiers::LSHIFT | modifiers::LGUI
+        );
+        // Command-only (the egui-winit macOS state) must set GUI.
+        let command_only = modifier_snapshot(egui::Modifiers {
+            command: true,
+            mac_cmd: true,
+            ..Default::default()
+        });
+        assert!(command_only.gui);
+        assert_eq!(
+            modifier_snapshot(egui::Modifiers::NONE),
+            ModifierSnapshot::default()
+        );
+    }
+
+    #[test]
+    fn wheel_accumulator_handles_lines_pages_and_fractional_points() {
+        let mut wheel = WheelAccumulator::new();
+        assert_eq!(
+            wheel.lines(egui::MouseWheelUnit::Line, egui::vec2(0.0, 2.0)),
+            2
+        );
+        assert_eq!(
+            wheel.lines(egui::MouseWheelUnit::Line, egui::vec2(0.0, -1.0)),
+            -1
+        );
+        assert_eq!(
+            wheel.lines(egui::MouseWheelUnit::Page, egui::vec2(0.0, 1.0)),
+            PAGE_WHEEL_LINES
+        );
+
+        // Trackpad points: 20 + 20 points = one line, remainder keeps accumulating.
+        assert_eq!(
+            wheel.lines(egui::MouseWheelUnit::Point, egui::vec2(0.0, 20.0)),
+            0
+        );
+        assert_eq!(
+            wheel.lines(egui::MouseWheelUnit::Point, egui::vec2(0.0, 20.0)),
+            1
+        );
+        assert_eq!(wheel.pending_points(), 0.0);
+        // Negative scroll crosses zero with a fractional remainder.
+        assert_eq!(
+            wheel.lines(egui::MouseWheelUnit::Point, egui::vec2(0.0, -50.0)),
+            -1
+        );
+        assert!((wheel.pending_points() + 10.0).abs() < 1e-4);
+        // Non-finite deltas are ignored.
+        assert_eq!(
+            wheel.lines(egui::MouseWheelUnit::Point, egui::vec2(0.0, f32::NAN)),
+            0
+        );
+        wheel.reset();
+        assert_eq!(wheel.pending_points(), 0.0);
+    }
+
+    #[test]
+    fn geometry_maps_letterboxed_pointer_and_clamps_bars() {
+        let geometry = panel_geometry();
+        // Center of the panel is the center of the video.
+        let center = geometry.viewport([600.0, 400.0]).expect("center");
+        assert_eq!(center.map(), (2048, 2048));
+        // Displayed video runs from y=118.75 to y=681.25 in window coords.
+        let inside_top = geometry.viewport([600.0, 118.75]).expect("top edge");
+        assert_eq!(inside_top.map(), (2048, 0));
+        let inside_bottom = geometry.viewport([600.0, 681.25]).expect("bottom edge");
+        assert_eq!(inside_bottom.map(), (2048, 4096));
+        // Points in the letterbox bars clamp to the video top/bottom.
+        assert_eq!(geometry.viewport([600.0, 60.0]).unwrap().map(), (2048, 0));
+        assert_eq!(
+            geometry.viewport([600.0, 740.0]).unwrap().map(),
+            (2048, 4096)
+        );
+        // Horizontal edges (continuous panel coordinates: 1 px before the
+        // right edge maps to 4096 * 999/1000 ≈ 4092).
+        assert_eq!(geometry.viewport([100.0, 400.0]).unwrap().map(), (0, 2048));
+        assert_eq!(
+            geometry.viewport([1099.0, 400.0]).unwrap().map(),
+            (4092, 2048)
+        );
+        // Pillarbox bars clamp to the video left/right edges.
+        let pillarbox = VideoGeometry::new([0.0, 0.0], [1400.0, 700.0], [1920, 1080]);
+        assert_eq!(
+            pillarbox.viewport([700.0, 350.0]).unwrap().map(),
+            (2048, 2048)
+        );
+        assert_eq!(pillarbox.viewport([20.0, 350.0]).unwrap().map(), (0, 2048));
+        assert_eq!(
+            pillarbox.viewport([1390.0, 350.0]).unwrap().map(),
+            (4096, 2048)
+        );
+        // Outside the panel (toolbar/footer) or degenerate geometry yields None.
+        assert!(geometry.viewport([50.0, 400.0]).is_none());
+        assert!(geometry.viewport([600.0, 50.0 - 1.0]).is_none());
+        let empty = VideoGeometry::new([0.0, 0.0], [100.0, 100.0], [0, 0]);
+        assert!(empty.viewport([50.0, 50.0]).is_none());
+    }
+
+    #[test]
+    fn cursor_commands_track_grab_and_visibility() {
+        let capture = PointerCapture::new(HostPlatform::MacOs);
+        let (grab, visible) = cursor_commands(&capture.state());
+        assert_eq!(grab, egui::viewport::CursorGrab::None);
+        assert!(visible);
+
+        let mut capture = PointerCapture::new(HostPlatform::MacOs);
+        capture.activate();
+        let (grab, visible) = cursor_commands(&capture.state());
+        assert_eq!(grab, egui::viewport::CursorGrab::Locked);
+        assert!(!visible);
+
+        // Absolute mode with capture active keeps the cursor visible.
+        capture.set_relative(false);
+        let (grab, visible) = cursor_commands(&capture.state());
+        assert_eq!(grab, egui::viewport::CursorGrab::None);
+        assert!(visible);
+
+        // Wayland falls back to absolute with no grab.
+        let mut wayland = PointerCapture::new(HostPlatform::LinuxWayland);
+        wayland.activate();
+        let state = wayland.state();
+        assert!(state.fallback_active);
+        let (grab, visible) = cursor_commands(&state);
+        assert_eq!(grab, egui::viewport::CursorGrab::None);
+        assert!(visible);
+    }
+
+    #[test]
+    fn key_events_route_and_hotkeys_are_consumed() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+
+        // 'a' press/release → keyboard packets with usage 0x04.
+        let packets = frame(
+            &mut host,
+            &[
+                key_event(egui::Key::A, Some(egui::Key::A), true),
+                key_event(egui::Key::A, Some(egui::Key::A), false),
+            ],
+            None,
+        );
+        assert_eq!(packets.len(), 2);
+        assert_eq!(keyboard_bytes(&packets[0])[7], 0x04);
+        assert_eq!(&keyboard_bytes(&packets[1])[7..13], &[0u8; 6]);
+
+        // F10/F11 fullscreen keys are never forwarded.
+        let packets = frame(
+            &mut host,
+            &[
+                key_event(egui::Key::F10, Some(egui::Key::F10), true),
+                key_event(egui::Key::F11, Some(egui::Key::F11), true),
+                key_event(egui::Key::F10, Some(egui::Key::F10), false),
+            ],
+            None,
+        );
+        assert!(packets.is_empty());
+
+        // Escape is a normal target key when neither fullscreen nor captured.
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::Escape, Some(egui::Key::Escape), true)],
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(keyboard_bytes(&packets[0])[7], 0x29);
+        frame(
+            &mut host,
+            &[key_event(egui::Key::Escape, Some(egui::Key::Escape), false)],
+            None,
+        );
+
+        // F9 activates capture: switches Absolute→Relative, releases old mode.
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::F9, Some(egui::Key::F9), true)],
+            None,
+        );
+        assert!(host.capture_state().active);
+        assert_eq!(host.router().mode(), MouseMode::Relative);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[1].kind(), "mouse_abs"); // release in old mode
+                                                    // F9 release does nothing.
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::F9, Some(egui::Key::F9), false)],
+            None,
+        );
+        assert!(packets.is_empty());
+
+        // Esc releases capture instead of reaching the target.
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::Escape, Some(egui::Key::Escape), true)],
+            None,
+        );
+        assert!(!host.capture_state().active);
+        assert_eq!(host.router().mode(), MouseMode::Absolute);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[1].kind(), "mouse_rel"); // release in relative mode
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::Escape, Some(egui::Key::Escape), false)],
+            None,
+        );
+        assert!(packets.is_empty());
+    }
+
+    #[test]
+    fn capture_switches_pointer_events_between_absolute_and_relative() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let geometry = panel_geometry();
+
+        // Absolute move in the video panel center.
+        let packets = frame(
+            &mut host,
+            &[egui::Event::PointerMoved(egui::pos2(600.0, 400.0))],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].kind(), "mouse_abs");
+        // Same coordinate again is deduplicated.
+        let packets = frame(
+            &mut host,
+            &[egui::Event::PointerMoved(egui::pos2(600.0, 400.0))],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+        // Move outside the video panel (toolbar) is ignored.
+        let packets = frame(
+            &mut host,
+            &[egui::Event::PointerMoved(egui::pos2(20.0, 20.0))],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+
+        // Left button press/release inside the panel keeps the position.
+        let packets = frame(
+            &mut host,
+            &[
+                egui::Event::PointerButton {
+                    pos: egui::pos2(600.0, 400.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(600.0, 400.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 2);
+        match &packets[0] {
+            InputPacket::MouseAbsolute(bytes) => {
+                assert_eq!(bytes[6], 0x01);
+                assert_eq!(u16::from_le_bytes([bytes[7], bytes[8]]), 2048);
+                assert_eq!(u16::from_le_bytes([bytes[9], bytes[10]]), 2048);
+            }
+            other => panic!("expected absolute packet, got {}", other.kind()),
+        }
+        match &packets[1] {
+            InputPacket::MouseAbsolute(bytes) => assert_eq!(bytes[6], 0),
+            other => panic!("expected absolute packet, got {}", other.kind()),
+        }
+
+        // Enter relative mode with F9.
+        frame(
+            &mut host,
+            &[key_event(egui::Key::F9, Some(egui::Key::F9), true)],
+            Some(geometry),
+        );
+        assert_eq!(host.router().mode(), MouseMode::Relative);
+        let rel_before = host.stats().mouse_relative_packets;
+
+        // Absolute pointer movement is ignored in relative mode.
+        let packets = frame(
+            &mut host,
+            &[egui::Event::PointerMoved(egui::pos2(700.0, 300.0))],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+        // Raw motion is accumulated then flushed at frame end.
+        let packets = frame(
+            &mut host,
+            &[egui::Event::MouseMoved(egui::vec2(30.0, -10.0))],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        match &packets[0] {
+            InputPacket::MouseRelative(bytes) => {
+                assert_eq!(bytes[7] as i8, 30);
+                assert_eq!(bytes[8] as i8, -10);
+            }
+            other => panic!("expected relative packet, got {}", other.kind()),
+        }
+
+        // Large motion is split into ±127 chunks.
+        frame(
+            &mut host,
+            &[egui::Event::MouseMoved(egui::vec2(300.0, 0.0))],
+            Some(geometry),
+        );
+        assert_eq!(host.stats().mouse_relative_packets, rel_before + 4);
+
+        // Wheel in relative mode sends a relative wheel report (byte 9).
+        let packets = frame(
+            &mut host,
+            &[wheel_event(egui::MouseWheelUnit::Line, 1.0)],
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        match &packets[0] {
+            InputPacket::MouseRelative(bytes) => assert_eq!(bytes[9] as i8, 1),
+            other => panic!("expected relative wheel packet, got {}", other.kind()),
+        }
+
+        // Buttons work in relative mode even outside the panel rect.
+        let packets = frame(
+            &mut host,
+            &[egui::Event::PointerButton {
+                pos: egui::pos2(10.0, 10.0),
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        match &packets[0] {
+            // Relative report: [hdr(2), 0, 5, 5, report_id=1, buttons, dx, dy, wheel, checksum]
+            InputPacket::MouseRelative(bytes) => assert_eq!(bytes[6], 0x02),
+            other => panic!("expected relative button packet, got {}", other.kind()),
+        }
+
+        // F9 again leaves relative mode after releasing in the old mode.
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::F9, Some(egui::Key::F9), true)],
+            Some(geometry),
+        );
+        assert!(!host.capture_state().active);
+        assert_eq!(host.router().mode(), MouseMode::Absolute);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[1].kind(), "mouse_rel");
+        // A drag that leaves the video panel still releases the target button.
+        let mut drag = HostInput::detached(HostPlatform::MacOs);
+        frame(
+            &mut drag,
+            &[egui::Event::PointerButton {
+                pos: egui::pos2(600.0, 400.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            Some(geometry),
+        );
+        frame(
+            &mut drag,
+            &[egui::Event::PointerMoved(egui::pos2(20.0, 20.0))],
+            Some(geometry),
+        );
+        let packets = frame(
+            &mut drag,
+            &[egui::Event::PointerButton {
+                pos: egui::pos2(20.0, 20.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        match &packets[0] {
+            InputPacket::MouseAbsolute(bytes) => {
+                assert_eq!(bytes[6], 0);
+                assert_eq!(u16::from_le_bytes([bytes[7], bytes[8]]), 2048);
+                assert_eq!(u16::from_le_bytes([bytes[9], bytes[10]]), 2048);
+            }
+            other => panic!("expected absolute release packet, got {}", other.kind()),
+        }
+        assert!(!drag.router().mouse().is_button_down(MouseButton::Left));
+
+        // Absolute pointer tracking resumes (a new coordinate emits a report).
+        let packets = frame(
+            &mut host,
+            &[egui::Event::PointerMoved(egui::pos2(500.0, 300.0))],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].kind(), "mouse_abs");
+        // Returning to the previous coordinate re-emits it after the mode switch.
+        let packets = frame(
+            &mut host,
+            &[egui::Event::PointerMoved(egui::pos2(600.0, 400.0))],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].kind(), "mouse_abs");
+    }
+
+    #[test]
+    fn focus_loss_releases_all_keys_and_capture_once() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let geometry = panel_geometry();
+
+        // Hold A, capture relative, hold B.
+        frame(
+            &mut host,
+            &[key_event(egui::Key::A, Some(egui::Key::A), true)],
+            Some(geometry),
+        );
+        frame(
+            &mut host,
+            &[key_event(egui::Key::F9, Some(egui::Key::F9), true)],
+            Some(geometry),
+        );
+        frame(
+            &mut host,
+            &[key_event(egui::Key::B, Some(egui::Key::B), true)],
+            Some(geometry),
+        );
+        assert!(host.capture_state().active);
+        assert_eq!(host.router().mode(), MouseMode::Relative);
+        let release_before = host.stats().release_all_count;
+
+        // Focus lost: capture dropped, all keys released, relative mouse up.
+        let packets = host.handle_frame(
+            &[],
+            egui::Modifiers::NONE,
+            false,
+            false,
+            Some(geometry),
+            None,
+        );
+        assert_eq!(packets.len(), 2);
+        assert_eq!(keyboard_bytes(&packets[0])[5], 0);
+        assert!(keyboard_bytes(&packets[0])[7..13]
+            .iter()
+            .all(|byte| *byte == 0));
+        assert_eq!(packets[1].kind(), "mouse_rel");
+        assert!(!host.capture_state().active);
+        assert_eq!(host.router().mode(), MouseMode::Absolute);
+        assert_eq!(host.stats().release_all_count, release_before + 1);
+
+        // Repeated unfocused frames do not resend release packets.
+        let packets = host.handle_frame(
+            &[],
+            egui::Modifiers::NONE,
+            false,
+            false,
+            Some(geometry),
+            None,
+        );
+        assert!(packets.is_empty());
+
+        // A WindowFocused(false) event while the snapshot was still focused
+        // behaves the same and is not duplicated on the next frame.
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        frame(
+            &mut host,
+            &[key_event(egui::Key::C, Some(egui::Key::C), true)],
+            Some(geometry),
+        );
+        let packets = frame(
+            &mut host,
+            &[egui::Event::WindowFocused(false)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 2);
+        let packets = host.handle_frame(
+            &[],
+            egui::Modifiers::NONE,
+            false,
+            false,
+            Some(geometry),
+            None,
+        );
+        assert!(packets.is_empty());
+    }
+
+    #[test]
+    fn absolute_wheel_requires_pointer_in_panel_and_splits() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let geometry = panel_geometry();
+
+        frame(
+            &mut host,
+            &[egui::Event::PointerMoved(egui::pos2(600.0, 400.0))],
+            Some(geometry),
+        );
+        let packets = frame(
+            &mut host,
+            &[wheel_event(egui::MouseWheelUnit::Line, 3.0)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        match &packets[0] {
+            InputPacket::MouseAbsolute(bytes) => assert_eq!(bytes[11] as i8, 3),
+            other => panic!("expected absolute wheel packet, got {}", other.kind()),
+        }
+        // Negative scroll (wheel down) sends negative wheel values.
+        let packets = frame(
+            &mut host,
+            &[wheel_event(egui::MouseWheelUnit::Line, -2.0)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        match &packets[0] {
+            InputPacket::MouseAbsolute(bytes) => assert_eq!(bytes[11] as i8, -2),
+            other => panic!("expected absolute wheel packet, got {}", other.kind()),
+        }
+        // Wheel beyond ±127 splits into multiple reports.
+        let packets = frame(
+            &mut host,
+            &[wheel_event(egui::MouseWheelUnit::Line, 300.0)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 3);
+        let wheels: Vec<i8> = packets
+            .iter()
+            .map(|packet| match packet {
+                InputPacket::MouseAbsolute(bytes) => bytes[11] as i8,
+                other => panic!("expected absolute wheel packet, got {}", other.kind()),
+            })
+            .collect();
+        assert_eq!(wheels, vec![127, 127, 46]);
+
+        // Pointer over the toolbar: wheel is ignored.
+        frame(
+            &mut host,
+            &[egui::Event::PointerMoved(egui::pos2(20.0, 20.0))],
+            Some(geometry),
+        );
+        let packets = frame(
+            &mut host,
+            &[wheel_event(egui::MouseWheelUnit::Line, 1.0)],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+
+        // Precise point deltas accumulate across frames and clamp to the bar.
+        frame(
+            &mut host,
+            &[egui::Event::PointerMoved(egui::pos2(600.0, 60.0))],
+            Some(geometry),
+        );
+        let packets = frame(
+            &mut host,
+            &[wheel_event(egui::MouseWheelUnit::Point, 20.0)],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+        let packets = frame(
+            &mut host,
+            &[wheel_event(egui::MouseWheelUnit::Point, 20.0)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        match &packets[0] {
+            InputPacket::MouseAbsolute(bytes) => {
+                assert_eq!(bytes[11] as i8, 1);
+                assert_eq!(u16::from_le_bytes([bytes[9], bytes[10]]), 0);
+            }
+            other => panic!("expected absolute wheel packet, got {}", other.kind()),
+        }
+    }
+
+    #[test]
+    fn routed_events_write_exact_packets_to_mock_serial() {
+        use openterface_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_core::DeviceInfo;
+
+        let serial = MockSerialBackend::new();
+        let state = serial.state();
+        state.lock().unwrap().device_baudrate = Some(115200);
+        let _registration = openterface_core::register_backends(MockHidBackend::new(), serial)
+            .expect("register mock backends");
+        let mut device = DeviceInfo::new();
+        device
+            .set_vendor_product(0x1A86, 0xFE0C)
+            .set_serial_path("mock://serial")
+            .set_profile_id("mock")
+            .set_interface_flags(openterface_core::interface::SERIAL)
+            .set_default_baudrate(115200);
+        let session = SerialSession::open(&device).expect("open mock serial session");
+        let start = state.lock().unwrap().written.len();
+        assert!(start > 0, "session handshake should write before input");
+
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        host.serial = Some(session);
+        let geometry = panel_geometry();
+        let mut expected = Vec::new();
+        let mut expected_packets = 0u64;
+
+        // Key press/release bytes are written verbatim.
+        let packets = frame(
+            &mut host,
+            &[
+                key_event(egui::Key::A, Some(egui::Key::A), true),
+                key_event(egui::Key::A, Some(egui::Key::A), false),
+            ],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 2);
+        for packet in &packets {
+            expected.extend_from_slice(packet.as_bytes());
+            expected_packets += 1;
+        }
+
+        // Capture switches modes; old-mode release packets are written.
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::F9, Some(egui::Key::F9), true)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 2);
+        for packet in &packets {
+            expected.extend_from_slice(packet.as_bytes());
+            expected_packets += 1;
+        }
+
+        // Relative motion and button reports are written in relative format.
+        let packets = frame(
+            &mut host,
+            &[
+                egui::Event::MouseMoved(egui::vec2(30.0, -10.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(10.0, 10.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            Some(geometry),
+        );
+        assert!(!packets.is_empty());
+        for packet in &packets {
+            expected.extend_from_slice(packet.as_bytes());
+            expected_packets += 1;
+        }
+
+        // Focus loss releases everything.
+        let packets = host.handle_frame(
+            &[],
+            egui::Modifiers::NONE,
+            false,
+            false,
+            Some(geometry),
+            None,
+        );
+        assert_eq!(packets.len(), 2);
+        for packet in &packets {
+            expected.extend_from_slice(packet.as_bytes());
+            expected_packets += 1;
+        }
+
+        host.shutdown();
+        expected_packets += 2; // shutdown release_all
+        assert_eq!(host.sent_packets(), expected_packets);
+        let written = state.lock().unwrap().written.clone();
+        let tail = &written[start..];
+        assert!(tail.starts_with(&expected));
+        // shutdown() aligns the router back to Absolute and sends a keyboard
+        // release (14 bytes) plus an absolute mouse release (13 bytes).
+        assert_eq!(tail.len(), expected.len() + 14 + 13);
+        let frames = split_serial_frames(tail);
+        assert_eq!(frames.len() as u64, expected_packets);
+        for frame in &frames {
+            openterface_core::protocol::parse_ch9329_packet(frame)
+                .unwrap_or_else(|error| panic!("invalid ch9329 frame: {error}"));
+        }
+    }
+
+    fn split_serial_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        let mut index = 0usize;
+        while index < bytes.len() {
+            assert_eq!(bytes[index], 0x57, "frame header at {index}");
+            assert_eq!(bytes[index + 1], 0xAB, "frame header at {index}");
+            let data_len = usize::from(bytes[index + 4]);
+            let frame_len = 5 + data_len + 1;
+            frames.push(bytes[index..index + frame_len].to_vec());
+            index += frame_len;
+        }
+        frames
+    }
+
+    #[test]
+    fn modifiers_sync_and_snapshot_fields() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let packets = host.handle_frame(
+            &[],
+            egui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            true,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(keyboard_bytes(&packets[0])[5], modifiers::LSHIFT);
+        // Same modifiers next frame do not resend.
+        let packets = host.handle_frame(
+            &[],
+            egui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            true,
+            false,
+            None,
+            None,
+        );
+        assert!(packets.is_empty());
+
+        let snapshot = host.snapshot();
+        assert!(!snapshot.connected);
+        assert!(!snapshot.capture.active);
+        assert!(snapshot.relative_supported);
+        assert_eq!(snapshot.stats.keyboard_packets, 1);
+        assert_eq!(snapshot.sent_packets, 0);
+
+        let log = host.log_fields();
+        assert!(log.contains("input_connected=false"));
+        assert!(log.contains("input_mode=absolute"));
+        assert!(log.contains("input_keyboard_packets=1"));
+        assert!(host.summary().contains("connected=false"));
+    }
+}

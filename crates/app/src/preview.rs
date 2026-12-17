@@ -16,6 +16,7 @@ use openterface_video::{
 };
 
 use crate::audio::{prepare_preview_audio, PreviewAudio};
+use crate::preview_input::{HostInput, VideoGeometry};
 use crate::video::{map_video_error, PreviewSource};
 
 const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
@@ -159,6 +160,8 @@ struct PreviewApp {
     audio_volume_percent: u8,
     audio_muted: bool,
     audio_auto_unmute_at: Option<Instant>,
+    input: HostInput,
+    video_geometry: Option<VideoGeometry>,
 }
 
 impl PreviewApp {
@@ -192,6 +195,8 @@ impl PreviewApp {
             Err(error) => (None, Some(error)),
         };
         let audio_auto_unmute_at = audio.as_ref().map(|_| now + AUDIO_FADE_IN_DELAY);
+        let input = HostInput::connect(Some(&prepared.device_unique_id));
+        log.line(&format!("input {}", input.summary()));
         log.line(&format!(
             "start version={} device={} selection={} format={} log=enabled",
             env!("CARGO_PKG_VERSION"),
@@ -245,6 +250,8 @@ impl PreviewApp {
             audio_volume_percent: 80,
             audio_muted: true,
             audio_auto_unmute_at,
+            input,
+            video_geometry: None,
         }
     }
 
@@ -377,7 +384,7 @@ impl PreviewApp {
             ),
         };
         let line = format!(
-            "t={:.1}s status={} delivered={} shown={} dropped={} timeouts={} disconnects={} reconnects={} errors={} fps={} avg_wait_ms={} seq={} hash={:016x} identical_streak={} identical_total={} ({:.1}%) frame_age_ms={} ui_updates={} last_error={} {}",
+            "t={:.1}s status={} delivered={} shown={} dropped={} timeouts={} disconnects={} reconnects={} errors={} fps={} avg_wait_ms={} seq={} hash={:016x} identical_streak={} identical_total={} ({:.1}%) frame_age_ms={} ui_updates={} last_error={} {} {}",
             self.started.elapsed().as_secs_f32(),
             stats.status.label(),
             stats.frames_delivered,
@@ -407,6 +414,7 @@ impl PreviewApp {
             self.ui_updates,
             stats.last_error.as_deref().unwrap_or("-"),
             audio_summary,
+            self.input.log_fields(),
         );
         self.log.line(&line);
     }
@@ -440,6 +448,10 @@ impl PreviewApp {
     }
 
     fn draw_status_bar(&mut self, ctx: &egui::Context) {
+        // While pointer capture is active the cursor is locked/hidden and
+        // mouse buttons go to the target; disable interactive controls so a
+        // click cannot also trigger the widget under the frozen cursor.
+        let capturing = self.input.capture_state().active;
         egui::TopBottomPanel::top("openterface-preview-status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Openterface Preview");
@@ -474,7 +486,10 @@ impl PreviewApp {
                     } else {
                         "Fullscreen (F10)"
                     };
-                    if ui.button(label).clicked() {
+                    if ui
+                        .add_enabled(!capturing, egui::Button::new(label))
+                        .clicked()
+                    {
                         self.toggle_fullscreen(ctx);
                     }
                     if !self.selection_reason.is_empty() {
@@ -487,6 +502,10 @@ impl PreviewApp {
         let mut volume = self.audio_volume_percent;
         let mut muted = self.audio_muted;
         let mut user_toggled_mute = false;
+        let input = self.input.snapshot();
+        let mut request_toggle_capture = false;
+        let mut request_toggle_relative = false;
+        let mut request_reconnect_input = false;
         egui::TopBottomPanel::bottom("openterface-preview-footer").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!(
@@ -545,14 +564,14 @@ impl PreviewApp {
                     }
                 }
                 ui.add_enabled(
-                    audio_available,
+                    audio_available && !capturing,
                     egui::Slider::new(&mut volume, 0..=100)
                         .suffix("%")
                         .text("volume"),
                 );
                 let mute_label = if muted { "Unmute" } else { "Mute" };
                 if ui
-                    .add_enabled(audio_available, egui::Button::new(mute_label))
+                    .add_enabled(audio_available && !capturing, egui::Button::new(mute_label))
                     .clicked()
                 {
                     muted = !muted;
@@ -577,7 +596,90 @@ impl PreviewApp {
                     );
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("input:");
+                if input.connected {
+                    ui.colored_label(egui::Color32::from_rgb(90, 200, 120), "connected");
+                    let capture_label = if input.capture.active {
+                        "Release mouse (F9)"
+                    } else {
+                        "Capture mouse (F9)"
+                    };
+                    if ui
+                        .add_enabled(!input.capture.active, egui::Button::new(capture_label))
+                        .clicked()
+                    {
+                        request_toggle_capture = true;
+                    }
+                    let mode_label = if input.capture.want_relative {
+                        "Relative"
+                    } else {
+                        "Absolute"
+                    };
+                    if ui
+                        .add_enabled(
+                            input.relative_supported && !input.capture.active,
+                            egui::Button::new(format!("Mouse: {mode_label}")),
+                        )
+                        .clicked()
+                    {
+                        request_toggle_relative = true;
+                    }
+                    ui.separator();
+                    ui.label(format!(
+                        "mode {}  grab {}",
+                        input.capture.mouse_mode.label(),
+                        input.capture.grab.label()
+                    ));
+                    if input.capture.fallback_active {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 190, 80),
+                            input.policy_reason,
+                        );
+                    }
+                    ui.separator();
+                    let stats = input.stats;
+                    ui.label(format!(
+                        "sent {}  kbd {}  abs {}  rel {}  keys {}  repeats {}  dropped_px {}  releases {}",
+                        input.sent_packets,
+                        stats.keyboard_packets,
+                        stats.mouse_absolute_packets,
+                        stats.mouse_relative_packets,
+                        stats.keys_pressed,
+                        stats.repeats_ignored,
+                        stats.relative_dropped_pixels,
+                        stats.release_all_count,
+                    ));
+                    if let Some(error) = &input.send_error {
+                        ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error);
+                        if ui.button("Reconnect input").clicked() {
+                            request_reconnect_input = true;
+                        }
+                    }
+                } else {
+                    ui.colored_label(egui::Color32::from_rgb(230, 190, 80), "unavailable");
+                    if ui.button("Reconnect input").clicked() {
+                        request_reconnect_input = true;
+                    }
+                    if let Some(error) = &input.serial_error {
+                        ui.label(error);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label("F9: capture/release mouse  Esc: release capture");
+                });
+            });
         });
+
+        if request_toggle_capture {
+            self.input.toggle_capture();
+        }
+        if request_toggle_relative {
+            self.input.toggle_relative();
+        }
+        if request_reconnect_input {
+            self.input.reconnect(Some(&self.device_unique_id));
+        }
 
         if volume != self.audio_volume_percent {
             self.audio_volume_percent = volume;
@@ -596,12 +698,19 @@ impl PreviewApp {
         }
     }
 
-    fn draw_video(&self, ctx: &egui::Context) {
+    fn draw_video(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
             .show(ctx, |ui| {
                 let available = ui.available_size();
                 let (rect, _response) = ui.allocate_exact_size(available, egui::Sense::hover());
+                self.video_geometry = self.frame_size.map(|[width, height]| {
+                    VideoGeometry::new(
+                        [rect.min.x, rect.min.y],
+                        [rect.width(), rect.height()],
+                        [width as u32, height as u32],
+                    )
+                });
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
 
@@ -657,6 +766,7 @@ impl PreviewApp {
 impl eframe::App for PreviewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ui_updates += 1;
+        let was_fullscreen = self.fullscreen;
         let toggle_requested = ctx
             .input(|input| input.key_pressed(egui::Key::F10) || input.key_pressed(egui::Key::F11));
         if toggle_requested {
@@ -664,6 +774,25 @@ impl eframe::App for PreviewApp {
         }
         if self.fullscreen && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.toggle_fullscreen(ctx);
+        }
+
+        let (events, modifiers, focused, pointer) = ctx.input(|input| {
+            (
+                input.events.clone(),
+                input.modifiers,
+                input.focused,
+                input.pointer.latest_pos(),
+            )
+        });
+        if self.input.connected() {
+            self.input.handle_frame(
+                &events,
+                modifiers,
+                focused,
+                was_fullscreen || self.fullscreen,
+                self.video_geometry,
+                pointer,
+            );
         }
 
         if let Some(at) = self.audio_auto_unmute_at {
@@ -682,6 +811,7 @@ impl eframe::App for PreviewApp {
         self.refresh_stats();
         self.log_tick();
         self.draw_status_bar(ctx);
+        self.input.sync_viewport(ctx);
         self.draw_video(ctx);
 
         ctx.request_repaint_after(REPAINT_INTERVAL);
@@ -694,15 +824,17 @@ impl eframe::App for PreviewApp {
         if let Some(audio) = self.audio.as_mut() {
             audio.loopback.stop();
         }
+        self.input.shutdown();
         self.log.line(&format!(
-            "exit t={:.1}s shown={} ui_updates={} identical_total={} last_sequence={} audio_volume={} audio_muted={}",
+            "exit t={:.1}s shown={} ui_updates={} identical_total={} last_sequence={} audio_volume={} audio_muted={} input {}",
             self.started.elapsed().as_secs_f32(),
             self.frames_shown,
             self.ui_updates,
             self.identical_frames_total,
             self.last_sequence,
             self.audio_volume_percent,
-            self.audio_muted
+            self.audio_muted,
+            self.input.summary()
         ));
     }
 }

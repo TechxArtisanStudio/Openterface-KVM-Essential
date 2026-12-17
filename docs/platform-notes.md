@@ -76,7 +76,7 @@
 
 ### 3.3 摄像头 / 音频（S3 / S14 / S18）
 
-- Phase 0 仅完成 `video`、`audio` crate 的纯逻辑与 Fake 测试；**Phase 3** 完成 macOS AVFoundation 视频后端（见 §3.7）；**Phase 4** 完成 macOS CoreAudio 音频后端与跨平台音频回环逻辑（见 §3.8）。
+- Phase 0 仅完成 `video`、`audio` crate 的纯逻辑与 Fake 测试；**Phase 3** 完成 macOS AVFoundation 视频后端（见 §3.7）；**Phase 4** 完成 macOS CoreAudio 音频后端与跨平台音频回环逻辑（见 §3.8）；**Phase 5** 完成跨平台输入映射/路由/捕获状态机与 `--preview` 键鼠转发（见 §3.9）。
 - **AVFoundation 实测（本机 KVM-GO + 内建/iPhone 摄像头）**：`AVCaptureDevice` 枚举 `USB3 Video` `uniqueID=0x200000345f2132`（与 platform `camera_path` 一致）与 `Ian的iPhone Camera`；KVM-GO 只有 `yuvs`(YUY2)/`420v`(NV12) 原始格式（无 MJPEG），含 1920x1080@25/30/50/60 等；`availableVideoCVPixelFormatTypes` 含 `2vuy yuvs 420v 420f 0x20 BGRA`，当前 shim 直接要求输出 `kBGRA32`。`AVCaptureDeviceTypeExternal`（macOS 14+）与 `BuiltInWideAngleCamera` 用于枚举。
 - **TCC 权限**：本机非交互终端下 `authorizationStatus=0`（not-determined），`requestAccessForMediaType` 返回拒绝（环境限制）；shim 仍保留请求与状态映射（Authorized/NotDetermined/Denied/Restricted/Unknown → `PermissionDenied` 或授权成功），`--video` 实测报告 `authorization=not-determined`、`permission_requested=true`、退出码 3。授权需通过 `scripts/macos-bundle.sh` 生成的 ad-hoc 签名 `target/Openterface.app`（`Info.plist` 含 `NSCameraUsageDescription`），在「系统设置 > 隐私与安全性 > 相机」授权后运行；真机 1080p30 采集/显示与延迟测量待用户授权后验证。
 - **CoreAudio 实测（Phase 4，本机 KVM-GO + EarPods）**：见 §3.8（设备枚举/`model_uid` 匹配、48kHz 2ch 输入→默认输出 44.1kHz 2ch 重采样回环、TCC 状态/请求、`NSMicrophoneUsageDescription`）。
@@ -206,6 +206,21 @@ Core mock 与 `kvm::serial::SerialSession`：
 - **验证结果**：`cargo test --workspace` **255 passed / 0 failed**（app 40、audio 32、core 27、input 20、kvm 58、platform 35、video 43）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - 未覆盖：Windows WASAPI（`windows` crate，S16）、Linux ALSA/PulseAudio（S17）后端与真机；target 实际播放声音→扬声器可闻、热插拔/输出切换无爆音、macOS `.app` 首次授权/拒绝两条路径、端到端延迟与 CPU 实测；Mini-KVM/V3 音频设备匹配真机；`--preview` 音频 UI 在已授权 `.app` 中的实际交互（当前非交互终端摄像头 TCC 拒绝，`--preview` 在开窗前退出码 3，无法进入窗口）。
 
+### 3.9 Phase 5 键鼠输入捕获与映射（2026-12-17，macOS 路径 + 跨平台纯逻辑）
+
+- **`openterface-input`（单测 38 + 集成 11）**：
+  - `physical.rs`：`PhysicalKey` 枚举（KeyA..KeyZ、Digit1..Digit0、Enter/Escape/Backspace/Tab/Space、标点、F1..F24、导航/编辑键、小键盘、左右 Ctrl/Shift/Alt/Meta 共 8 个修饰键），`label()`、`hid_usage()`（US 布局表）、`MODIFIER_KEYS`、`modifier_bit()`（左 Ctrl/Shift/Alt/Meta→LCTRL/LSHIFT/LALT/LGUI，右→RSHIFT 等，Meta 即 GUI）、`is_modifier()`。
+  - `capture.rs`：`MouseMode{Absolute,Relative}`、`GrabMode{None,Locked,Confined}`、`HostPlatform{MacOs,Windows,LinuxX11,LinuxWayland,Other}` + `current()`（Linux 由 `WAYLAND_DISPLAY`/`XDG_SESSION_TYPE` 判定）+ 可测纯函数 `detect_linux_session()`；`RelativePointerPolicy`/`relative_pointer_policy()`：macOS/Windows `Locked` 支持相对、Linux X11 仅 `Confined` 但原始位移可用、Wayland 不支持并自动回退 Absolute（S12）；`PointerCapture` 状态机（`activate/deactivate/toggle/set_relative/grab_failed/clear_grab_failure/focus_lost`，初始 `want_relative=true`，不支持时 `fallback_active=true` 且有效模式保持 Absolute）。
+  - `router.rs`：`ModifierSnapshot{ctrl,shift,alt,gui}`（`bits()` 映射左手位、`gui`→LGUI）；`InputPacket::{Keyboard([u8;14]),MouseAbsolute([u8;13]),MouseRelative([u8;11]),Media([u8;10]),AppleFn([u8;8])}`（`as_bytes()`/`kind()`）；`InputStats{keyboard_packets,mouse_absolute_packets,mouse_relative_packets,keys_pressed,repeats_ignored,relative_dropped_pixels,release_all_count}`；`InputRouter`（`handle_key` 自动重复/重复按下只计数不重发、6 键上限、`sync_modifiers`、`pointer_move` 绝对坐标去重且保留按钮、`pointer_button`、`wheel` 分片、`motion_relative`/`flush_relative`、`switch_mode` 先释放旧模式、`release_all` 键盘全释放 14B + 当前模式鼠标释放）。
+  - `mouse.rs` 扩展：`MouseButton{Left,Right,Middle}`（`bit`/`label`）、`MouseState::{set_mouse_button,is_button_down}`、`RelativeMotion`（小数余量、±127 分片、默认每帧 8 包限速、丢弃像素统计）、`Viewport` + `map_absolute_to_range`（letterbox/pillarbox 黑边钳制 0..=4096）。
+  - `keymap.rs` 增加 `KeyboardState::set_modifier_bits`。
+  - `tests/router_golden.rs` + `tests/fixtures/input_golden.json`（4 测试）：物理键与合成修饰键、CH9329 workaround flags、绝对鼠标、相对鼠标逐字节 golden。
+- **`openterface-kvm`（`tests/input_forwarding.rs`，2 测试）**：`InputRouter` 事件→`MockSerialBackend` 写出字节与所有 `InputPacket::as_bytes()` 拼接逐字节一致并用 `parse_ch9329_packet` 严格校验；`PointerCapture` 切换模式与 grab 策略断言。
+- **`openterface-app`（`preview_input.rs`，新增 11 单测；总计 43 单测 + 8 CLI）**：egui 0.32 事件路由到 `InputRouter` 并写入 `SerialSession`。`physical_key_from_egui`（Shift 标点回退物理位置，拒绝 F25–F35/Copy/Cut/Paste 等无 US HID 映射键）、`modifier_snapshot`（macOS `mac_cmd || command`→GUI）、`WheelAccumulator`（Line 四舍五入、Page×10、Point 按 40 点/行累积保留余量）、`VideoGeometry`（面板内映射，黑边钳制，面板外忽略）、`HostInput`（`connect/reconnect/close_serial` 经 `match_devices` 选择串口并 `SerialSession::open`，失败仅记录 `serial_error` 不阻塞视频/音频；重连先发全释放；`F9` 捕获/释放、`Esc` 释放、`F10/F11` 不转发；拖出视频面板仍释放按钮；失焦一次性全释放；`switch_mode` 先释放旧模式；相对模式按帧 flush；`cursor_commands` 映射 `CursorGrab`/`CursorVisible`；`snapshot()`/`log_fields()` 输出状态与统计）。`preview.rs` 底栏新增 `input:` 行（connected/capture/mouse 模式/grab/fallback 原因/统计/错误 + Capture/Release、Mouse 模式、Reconnect input 按钮；捕获中禁用全屏与音量控件），`--log` 每秒与退出追加 `input_*` 字段，`on_exit` 释放并关闭串口；`main.rs` HELP 补充预览快捷键。端到端 mock 串口单测验证 app→router→serial 包字节与 `parse_ch9329_packet` 严格解析。
+- **真机**：KVM-GO `--hardware` **34 passed / 0 failed (PASS)**（elapsed 5623 ms），含 `serial.session_input_write`（写入 14 字节全零键盘释放报告后 `GET_INFO` 确认链路存活）。
+- **验证结果**：`cargo test --workspace` **297 passed / 0 failed**（app 51、audio 32、core 27、input 49、kvm 60、platform 35、video 43；较 Phase 4 新增 42：input +29、kvm +2、app +11）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过，`cargo build --workspace` 通过。
+- 未覆盖：target 实际打字/鼠标移动/点击/拖动/滚轮/捕获释放的 `.app` 交互验证（当前非交互终端摄像头 TCC 拒绝，`--preview` 在开窗前退出码 3，无法进入窗口）；真实指针锁定下相对 Y 方向与滚轮方向/速度手感；egui 无法区分主键盘与小键盘键位（映射主键位置，留待 winit 物理键层扩展）；Windows/Linux 输入后端与真机。
+
 ## 4. Spike 结论清单（P0 相关项）
 
 | 编号 | 待验证项 | 当前状态 | 结论 / 风险 / 替代方案 |
@@ -251,6 +266,10 @@ Core mock 与 `kvm::serial::SerialSession`：
 | `./target/debug/openterface --audio --duration-ms 500`（Phase 4） | KVM-GO + EarPods 真机：8 设备枚举，`matched:345f:2132` 选中 `USB2 Digital Audio`，默认输出 EarPods；`48000Hz 2ch i16`→`44100Hz 2ch i16` 重采样，`streaming`，读 24480 帧/写 22491 帧，0 underrun/overflow，退出码 0 |
 | `./target/debug/openterface --audio --mute --volume 50 --duration-ms 200 --json`（Phase 4） | `ok=true`、`muted=true`、`volume=0.5`、`frames_written=8820`、`resampled_chunks=20`，退出码 0 |
 | `scripts/macos-bundle.sh debug`（Phase 4） | 重建 `target/Openterface.app`（`Info.plist` 含 `NSCameraUsageDescription` + `NSMicrophoneUsageDescription`，`codesign --verify --deep --strict` 通过） |
+| `cargo test --workspace`（Phase 5） | **297 passed / 0 failed**（app 51（43+8 CLI）、audio 32、core 27、input 49（38+7+4）、kvm 60（30+12+2+4+5+7）、platform 35、video 43；较 Phase 4 新增 42：input +29、kvm +2、app +11） |
+| `cargo fmt --all -- --check`（Phase 5） | 通过 |
+| `cargo clippy --workspace --all-targets -- -D warnings`（Phase 5） | 通过，无警告 |
+| `./target/debug/openterface --hardware`（Phase 5） | KVM-GO 真机：**34 passed, 0 failed (PASS)**，elapsed 5623 ms，含 `serial.session_input_write`（14 字节键盘释放报告写入 + `GET_INFO` 链路存活），见 §3.9 |
 
 未完成 / 待后续阶段：
 

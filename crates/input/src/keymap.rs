@@ -40,6 +40,12 @@ impl KeyboardState {
         }
     }
 
+    /// Replace the whole modifier bitmask (used when syncing a logical
+    /// modifier snapshot from the window layer).
+    pub fn set_modifier_bits(&mut self, bits: u8) {
+        self.modifier_bits = bits;
+    }
+
     /// Press a HID usage code. Duplicate presses are ignored (auto-repeat),
     /// and at most [`MAX_PRESSED_KEYS`] keys are tracked.
     pub fn press_usage(&mut self, usage: u8) {

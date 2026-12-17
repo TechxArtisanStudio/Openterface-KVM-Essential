@@ -9,6 +9,38 @@ use openterface_core::CoreResult;
 pub const ABS_MAX: u16 = 4096;
 /// Maximum delta magnitude per relative HID report (i8 positive range).
 pub const REL_STEP: i32 = 127;
+/// Default upper bound of relative packets emitted by one flush (rate limit).
+///
+/// At 60-125 Hz flushes this bounds bandwidth to the KVM target while still
+/// coalescing bursts: 8 packets × ±127 = ±1016 counts per axis per flush.
+pub const DEFAULT_MAX_REL_PACKETS: usize = 8;
+
+/// Host mouse buttons mapped to [`mouse_buttons`] bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl MouseButton {
+    /// CH9329 button bitmap bit.
+    pub fn bit(self) -> u8 {
+        match self {
+            MouseButton::Left => mouse_buttons::LEFT,
+            MouseButton::Right => mouse_buttons::RIGHT,
+            MouseButton::Middle => mouse_buttons::MIDDLE,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MouseButton::Left => "left",
+            MouseButton::Right => "right",
+            MouseButton::Middle => "middle",
+        }
+    }
+}
 
 /// Pointer position in window space plus the displayed video dimensions.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,6 +157,16 @@ impl MouseState {
         }
     }
 
+    /// Press or release a [`MouseButton`].
+    pub fn set_mouse_button(&mut self, button: MouseButton, down: bool) {
+        self.set_button(button.bit(), down);
+    }
+
+    /// True when the button's bit is set.
+    pub fn is_button_down(&self, button: MouseButton) -> bool {
+        self.buttons & button.bit() != 0
+    }
+
     pub fn release_all(&mut self) {
         self.buttons = mouse_buttons::NONE;
     }
@@ -161,6 +203,144 @@ impl MouseState {
         }
         Ok(packets)
     }
+}
+
+/// Accumulates raw relative mouse motion between flushes.
+///
+/// Pointer-locked hosts (especially trackpads) report many small fractional
+/// deltas per frame. This accumulator keeps the fractional remainder, coalesces
+/// motion into as few relative packets as possible, splits each axis into i8
+/// chunks (±127) and applies a per-flush packet budget so a burst cannot flood
+/// the serial link.
+#[derive(Debug, Clone, Default)]
+pub struct RelativeMotion {
+    pending_x: i32,
+    pending_y: i32,
+    frac_x: f32,
+    frac_y: f32,
+    pending_wheel: i32,
+    dropped_pixels: u64,
+    dropped_wheel: u64,
+}
+
+impl RelativeMotion {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop pending motion/wheel without sending it.
+    pub fn clear(&mut self) {
+        self.pending_x = 0;
+        self.pending_y = 0;
+        self.frac_x = 0.0;
+        self.frac_y = 0.0;
+        self.pending_wheel = 0;
+    }
+
+    /// True when there is no pending motion or wheel.
+    pub fn is_empty(&self) -> bool {
+        self.pending_x == 0 && self.pending_y == 0 && self.pending_wheel == 0
+    }
+
+    /// Pending integer motion (excluding fractional remainder).
+    pub fn pending(&self) -> (i32, i32) {
+        (self.pending_x, self.pending_y)
+    }
+
+    pub fn pending_wheel(&self) -> i32 {
+        self.pending_wheel
+    }
+
+    /// Total pixel counts discarded because of the per-flush packet budget.
+    pub fn dropped_pixels(&self) -> u64 {
+        self.dropped_pixels
+    }
+
+    /// Total wheel lines discarded because of the per-flush packet budget.
+    pub fn dropped_wheel(&self) -> u64 {
+        self.dropped_wheel
+    }
+
+    /// Accumulate a raw relative motion delta (host units).
+    pub fn accumulate(&mut self, dx: f32, dy: f32) {
+        let (whole_x, frac_x) = split_fraction(self.frac_x, dx);
+        let (whole_y, frac_y) = split_fraction(self.frac_y, dy);
+        self.frac_x = frac_x;
+        self.frac_y = frac_y;
+        self.pending_x = self.pending_x.saturating_add(whole_x);
+        self.pending_y = self.pending_y.saturating_add(whole_y);
+    }
+
+    /// Accumulate wheel lines (positive = wheel up in HID terms).
+    pub fn accumulate_wheel(&mut self, lines: i32) {
+        self.pending_wheel = self.pending_wheel.saturating_add(lines);
+    }
+
+    /// Turn pending motion/wheel into relative packets.
+    ///
+    /// Returns an empty list when nothing is pending. Each axis is clamped to
+    /// `max_packets * 127`; the excess is counted in [`Self::dropped_pixels`]
+    /// and [`Self::dropped_wheel`] instead of building up latency.
+    pub fn flush(
+        &mut self,
+        mouse: &MouseState,
+        max_packets: usize,
+    ) -> CoreResult<Vec<[u8; PKT_MOUSE_REL_SIZE]>> {
+        let max_packets = max_packets.max(1);
+        let cap = REL_STEP.saturating_mul(i32::try_from(max_packets).unwrap_or(i32::MAX));
+        let mut dx = std::mem::take(&mut self.pending_x);
+        let mut dy = std::mem::take(&mut self.pending_y);
+        let mut wheel = std::mem::take(&mut self.pending_wheel);
+
+        let clamp_axis = |value: &mut i32, dropped: &mut u64| {
+            if *value > cap {
+                *dropped += (*value - cap) as u64;
+                *value = cap;
+            } else if *value < -cap {
+                *dropped += (-cap - *value) as u64;
+                *value = -cap;
+            }
+        };
+        clamp_axis(&mut dx, &mut self.dropped_pixels);
+        clamp_axis(&mut dy, &mut self.dropped_pixels);
+        clamp_axis(&mut wheel, &mut self.dropped_wheel);
+
+        let xs = split_axis(dx);
+        let ys = split_axis(dy);
+        let ws = split_axis(wheel);
+        let count = xs.len().max(ys.len()).max(ws.len());
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut packets = Vec::with_capacity(count);
+        for index in 0..count {
+            packets.push(build_mouse_rel(
+                mouse.buttons(),
+                xs.get(index).copied().unwrap_or(0),
+                ys.get(index).copied().unwrap_or(0),
+                ws.get(index).copied().unwrap_or(0),
+            )?);
+        }
+        Ok(packets)
+    }
+}
+
+/// Add `delta` to the fractional remainder and split into whole + new fraction.
+fn split_fraction(remainder: f32, delta: f32) -> (i32, f32) {
+    if !delta.is_finite() {
+        return (0, remainder);
+    }
+    let total = remainder + delta;
+    let whole = total.trunc();
+    let new_remainder = total - whole;
+    let whole_i32 = if whole > i32::MAX as f32 {
+        i32::MAX
+    } else if whole < i32::MIN as f32 {
+        i32::MIN
+    } else {
+        whole as i32
+    };
+    (whole_i32, new_remainder)
 }
 
 #[cfg(test)]
@@ -275,5 +455,104 @@ mod tests {
         assert_eq!(packet[6], 0x04);
         mouse.release_all();
         assert_eq!(mouse.buttons(), 0);
+    }
+
+    #[test]
+    fn relative_motion_splits_overflow_and_beyond_255() {
+        let mouse = MouseState::new();
+        // +128 overflows i8: one saturated step plus the remaining 1.
+        let mut motion = RelativeMotion::new();
+        motion.accumulate(128.0, 0.0);
+        let packets = motion.flush(&mouse, DEFAULT_MAX_REL_PACKETS).unwrap();
+        let dx: Vec<i32> = packets.iter().map(|p| i32::from(p[7] as i8)).collect();
+        assert_eq!(dx, vec![127, 1]);
+
+        // -300 = -127, -127, -46.
+        let mut motion = RelativeMotion::new();
+        motion.accumulate(-300.0, 0.0);
+        let packets = motion.flush(&mouse, DEFAULT_MAX_REL_PACKETS).unwrap();
+        let dx: Vec<i32> = packets.iter().map(|p| i32::from(p[7] as i8)).collect();
+        assert_eq!(dx, vec![-127, -127, -46]);
+
+        // 260 (> 255) takes three packets on x and carries y in parallel.
+        let mut motion = RelativeMotion::new();
+        motion.accumulate(260.0, 200.0);
+        let packets = motion.flush(&mouse, DEFAULT_MAX_REL_PACKETS).unwrap();
+        assert_eq!(packets.len(), 3);
+        let dx: Vec<i32> = packets.iter().map(|p| i32::from(p[7] as i8)).collect();
+        let dy: Vec<i32> = packets.iter().map(|p| i32::from(p[8] as i8)).collect();
+        assert_eq!(dx, vec![127, 127, 6]);
+        assert_eq!(dy, vec![127, 73, 0]);
+        assert!(packets.iter().all(|p| p[10] == checksum(&p[..10])));
+        assert!(motion.is_empty());
+    }
+
+    #[test]
+    fn relative_motion_keeps_fractional_remainders() {
+        let mouse = MouseState::new();
+        let mut motion = RelativeMotion::new();
+        motion.accumulate(0.4, -0.5);
+        motion.accumulate(0.4, -0.5);
+        motion.accumulate(0.4, -0.5);
+        // x: 1.2 -> 1 pending, 0.2 kept; y: -1.5 -> -1 pending, -0.5 kept.
+        assert_eq!(motion.pending(), (1, -1));
+        let packets = motion.flush(&mouse, DEFAULT_MAX_REL_PACKETS).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0][7] as i8, 1);
+        assert_eq!(packets[0][8] as i8, -1);
+        assert!(motion.is_empty());
+
+        // The kept fractions combine with the next delta to cross zero.
+        motion.accumulate(0.8, -0.5);
+        assert_eq!(motion.pending(), (1, -1));
+        // Invalid floats are ignored.
+        motion.clear();
+        motion.accumulate(f32::NAN, f32::INFINITY);
+        assert!(motion.is_empty());
+    }
+
+    #[test]
+    fn relative_motion_rate_limits_and_counts_dropped_pixels() {
+        let mouse = MouseState::new();
+        let mut motion = RelativeMotion::new();
+        motion.accumulate(2000.0, -100.0);
+        let packets = motion.flush(&mouse, 4).unwrap();
+        assert_eq!(packets.len(), 4);
+        let dx: i32 = packets.iter().map(|p| i32::from(p[7] as i8)).sum();
+        let dy: i32 = packets.iter().map(|p| i32::from(p[8] as i8)).sum();
+        assert_eq!(dx, 4 * 127);
+        assert_eq!(dy, -100);
+        assert_eq!(motion.dropped_pixels(), 2000 - 4 * 127);
+        assert_eq!(motion.dropped_wheel(), 0);
+    }
+
+    #[test]
+    fn relative_motion_splits_wheel_and_handles_scroll_only() {
+        let mouse = MouseState::new();
+        let mut motion = RelativeMotion::new();
+        motion.accumulate_wheel(300);
+        let packets = motion.flush(&mouse, DEFAULT_MAX_REL_PACKETS).unwrap();
+        assert_eq!(packets.len(), 3);
+        let wheel: Vec<i32> = packets.iter().map(|p| i32::from(p[9] as i8)).collect();
+        assert_eq!(wheel, vec![127, 127, 46]);
+        assert!(packets.iter().all(|p| p[7] == 0 && p[8] == 0));
+
+        // Nothing pending -> no packets.
+        assert!(motion
+            .flush(&mouse, DEFAULT_MAX_REL_PACKETS)
+            .unwrap()
+            .is_empty());
+
+        // Button state is carried on every packet.
+        let mut mouse = MouseState::new();
+        mouse.set_mouse_button(MouseButton::Left, true);
+        motion.accumulate(10.0, 0.0);
+        motion.accumulate_wheel(-1);
+        let packets = motion.flush(&mouse, DEFAULT_MAX_REL_PACKETS).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0][6], mouse_buttons::LEFT);
+        assert_eq!(packets[0][7] as i8, 10);
+        assert_eq!(packets[0][9] as i8, -1);
+        assert!(mouse.is_button_down(MouseButton::Left));
     }
 }

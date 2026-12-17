@@ -17,6 +17,7 @@ openterface-platform.workspace = true
 openterface-video.workspace = true
 openterface-audio.workspace = true
 openterface-kvm.workspace = true
+openterface-input.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

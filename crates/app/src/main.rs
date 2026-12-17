@@ -20,6 +20,8 @@ mod macos_audio;
 mod macos_video;
 #[cfg(target_os = "macos")]
 mod preview;
+#[cfg(target_os = "macos")]
+mod preview_input;
 mod probe;
 mod video;
 
@@ -60,7 +62,9 @@ OPTIONS:
                        input to the system default output and report loopback
                        statistics (macOS Phase 4 CoreAudio backend)
     --preview          Open the egui preview window streaming the captured video
-                       (macOS Phase 3 AVFoundation backend) with audio controls
+                       (macOS AVFoundation backend) with audio controls and
+                       keyboard/mouse forwarding (F9 captures/releases the
+                       mouse, Esc releases capture, F10/F11 fullscreen)
     --device           Video device unique id / camera path for --video/--preview,
                        or audio input unique id for --audio (default: the matched
                        Openterface device; audio never falls back to the default
@@ -74,10 +78,10 @@ OPTIONS:
     --mute             Start --audio muted (output stays silent)
     --save-frame       Write one captured frame as a binary PPM (P6) image
     --save-frame-index Zero-based captured frame saved by --save-frame (default: 0)
-    --log              Append video/audio diagnostics to this file: native shim
-                       exceptions/session events and pushed-frame counters, the
-                       --video/--audio report, and one status line per second
-                       from --preview (video + audio)
+    --log              Append video/audio/input diagnostics to this file: native
+                       shim exceptions/session events and pushed-frame counters,
+                       the --video/--audio report, and one status line per second
+                       from --preview (video + audio + input packets/counters)
     --serial-path      Override the serial callout device used by --hardware
                        (default: first /dev/cu.usbmodem*)
     --json             JSON output (with --probe, --hardware, --video or --audio)

@@ -1513,6 +1513,7 @@ dependencies = [
  "eframe",
  "openterface-audio",
  "openterface-core",
+ "openterface-input",
  "openterface-kvm",
  "openterface-platform",
  "openterface-video",
