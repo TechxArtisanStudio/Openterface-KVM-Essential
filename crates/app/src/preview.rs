@@ -541,6 +541,12 @@ impl PreviewApp {
             if let Some(error) = self.session.video_error() {
                 lines.push(format!("Video: {error}"));
             }
+            if self.session.backend().usb_mode() == Some(UsbMode::Host) {
+                lines.push(
+                    "USB role is Host: target keyboard and mouse are disabled. Click USB: Target to forward input."
+                        .to_string(),
+                );
+            }
         }
         match &self.stats.status {
             PipelineStatus::Failed(message) => lines.push(format!("Video: {message}")),
@@ -1236,7 +1242,16 @@ impl eframe::App for PreviewApp {
             self.audio_muted = false;
         }
 
-        // 6. Input events are forwarded only while the session is Ready.
+        self.consume_latest_frame(ctx);
+        self.refresh_stats();
+        self.log_tick();
+        self.draw_status_bar(ctx);
+        self.draw_video(ctx);
+
+        // 6. Input events are forwarded only while the session is Ready. This
+        //    runs after `draw_video` so absolute pointer mapping uses the
+        //    current frame's video geometry (no one-frame lag and no dropped
+        //    first-frame pointer events).
         let (events, modifiers, focused, pointer) = ctx.input(|input| {
             (
                 input.events.clone(),
@@ -1245,8 +1260,8 @@ impl eframe::App for PreviewApp {
                 input.pointer.latest_pos(),
             )
         });
-        let input_ready =
-            state == SessionState::Ready && self.session.backend().input().connected();
+        let input_ready = self.session.state() == SessionState::Ready
+            && self.session.backend().input().connected();
         if input_ready {
             self.session.backend_mut().input_mut().handle_frame(
                 &events,
@@ -1257,13 +1272,7 @@ impl eframe::App for PreviewApp {
                 pointer,
             );
         }
-
-        self.consume_latest_frame(ctx);
-        self.refresh_stats();
-        self.log_tick();
-        self.draw_status_bar(ctx);
         self.session.backend_mut().input_mut().sync_viewport(ctx);
-        self.draw_video(ctx);
 
         ctx.request_repaint_after(REPAINT_INTERVAL);
     }

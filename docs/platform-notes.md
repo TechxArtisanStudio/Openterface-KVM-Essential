@@ -239,6 +239,17 @@ Core mock 与 `kvm::serial::SerialSession`：
 - **验证结果**：`cargo test --workspace` **325 passed / 0 failed**（app 55（47+8 CLI）、audio 32（28+4）、core 27、input 49（38+7+4）、kvm 84（54 单测+12+2+4+5+7 集成）、platform 35、video 43；较 Phase 5 新增 28：kvm +24、app +4），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --workspace` 全绿。KVM-GO 真机 `--probe`：`usb backend: iokit`、`11 total, 2 matched`，逻辑设备 `device_id=345f:2132@00200000`、`generation=kvm-go-gen3`、`profile=kvm-go-gen3`、`video_chip=MS2130S`、`serial_chip=CH32V208`、`serial_path=/dev/cu.usbmodem02615C0D11011`、`camera_path=0x200000345f2132`、`chip_registers=true`/`serial_usb_switch=true`/`usb_role_switch=true`；`--hardware` **34 passed / 0 failed (PASS)**（elapsed 1546 ms，`hid.usb_mode: target`、`serial.usb_mode: host`）。本机 `target/debug/openterface --preview --log /tmp/phase6-preview.log` 因非交互终端摄像头 TCC 状态 `not-determined` 在开窗前返回 `preview unavailable (exit 3)`（与 Phase 3/4/5 相同），因此窗口 UI、运行中拔插 USB/HDMI 与 host/target 实际切换未能在本会话真机实测。
 - **限制与未覆盖**：多设备选择仅按 `MatchedDevice` 列表 + AVFoundation 设备列表（未实现完整 Windows 端口链/多户唯一配对）；`presence_for_device` 的音频集合取全部 Openterface 音频输入（单设备精确，多设备待按设备过滤）；`ErrorClass::Unsupported` 目前仍按重连预算重试而非立即放弃；Windows/Linux 的后端、热插拔与打包待验证；`.app` 中 30 分钟稳定性、真实拔插恢复与串口单句柄运行日志需用户实测。
 
+### 3.11 键鼠捕获/映射问题排查与修复（2026-12-17）
+
+用户反馈 `--preview` 中移动鼠标与键盘输入未正确映射到 target。排查结论与修复：
+
+- **设备 USB 角色为 Host**：真机 `--hardware` 实测 `serial.usb_switch_query` 回复 `57 ab 00 97 01 00 9a`（`mode=host`、`target_connected=false`），而 Phase 2/5 记录为 `target`；KVM-GO 在 Host 角色下不作为 target 的 HID 键鼠设备，导致键盘和鼠标同时无反应。已通过 CH32V208 串口 `0x17` `TARGET` 请求切回 target（回复 `57 ab 00 97 01 01 9b`，`mode=target`），`--hardware` **34 passed / 0 failed**（`hid.usb_mode: target`、`serial.usb_mode: target`）。
+- **旧 `.app`**：`target/Openterface.app` 仍是 Phase 4 构建（15:13，不含 `Capture mouse (F9)` 字符串），已用 `scripts/macos-bundle.sh debug` 重建为当前二进制（含 Capture/Relative/USB 工具栏）。
+- **代码修复**（`crates/app`）：
+  - `preview.rs`：`handle_frame` 移到 `draw_video` 之后，绝对鼠标映射使用当帧 `video_geometry`（消除首帧 `None` 丢弃与 resize 一帧滞后）；`sync_viewport` 移到输入处理后；Ready 且 `usb_mode == Host` 时错误横幅提示 `USB role is Host: target keyboard and mouse are disabled. Click USB: Target to forward input.`。
+  - `preview_input.rs`：处理 egui-winit 将 Cmd/Ctrl+C/X/V 转成的 `Event::Copy/Cut/Paste`（按物理键 C/X/V 发送按下，释放仍由 `Event::Key` 清除）；`--log` 与启动 `summary` 新增 `input_focused`、`input_events` 便于诊断焦点与事件到达；新增单测 `clipboard_shortcut_events_forward_physical_keys`。
+- **验证**：`cargo test --workspace` **326 passed / 0 failed**（app 56（48 单测+8 CLI）、audio 32、core 27、input 49、kvm 84、platform 35、video 43），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿；`.app` 重建成功。本机仍因非交互终端 TCC 无法打开 `--preview` 窗口，真机键鼠到 target 的实际效果需用户在已授权 `.app` 中确认（确认工具栏 `USB: Target`，日志关注 `input_focused=true`、`input_events` 增长、`input_packets_sent` 增长、`usb_mode=target`）。
+
 ## 4. Spike 结论清单（P0 相关项）
 
 | 编号 | 待验证项 | 当前状态 | 结论 / 风险 / 替代方案 |

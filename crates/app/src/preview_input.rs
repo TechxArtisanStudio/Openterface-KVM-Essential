@@ -318,6 +318,8 @@ pub struct HostInput {
     applied_grab: Option<egui::viewport::CursorGrab>,
     cursor_visible: bool,
     was_focused: bool,
+    focused: bool,
+    events_seen: u64,
     sent_packets: u64,
 }
 
@@ -336,6 +338,8 @@ impl HostInput {
             applied_grab: None,
             cursor_visible: true,
             was_focused: false,
+            focused: false,
+            events_seen: 0,
             sent_packets: 0,
         }
     }
@@ -520,6 +524,7 @@ impl HostInput {
         geometry: Option<VideoGeometry>,
         pointer_fallback: Option<egui::Pos2>,
     ) -> Vec<InputPacket> {
+        self.focused = focused;
         if !focused {
             if self.was_focused {
                 self.was_focused = false;
@@ -528,6 +533,7 @@ impl HostInput {
             return Vec::new();
         }
         self.was_focused = true;
+        self.events_seen += events.len() as u64;
         if self.pointer.is_none() {
             self.pointer = pointer_fallback;
         }
@@ -663,6 +669,19 @@ impl HostInput {
                 egui::Event::PointerGone => {
                     self.pointer = None;
                 }
+                // egui-winit converts Cmd/Ctrl+C/X/V into Copy/Cut/Paste
+                // events instead of `Event::Key`; forward the physical key so
+                // the target still receives the shortcut. The matching release
+                // still arrives as `Event::Key` and clears the key.
+                egui::Event::Copy => {
+                    produced.extend(self.route_key(PhysicalKey::KeyC, true, false));
+                }
+                egui::Event::Cut => {
+                    produced.extend(self.route_key(PhysicalKey::KeyX, true, false));
+                }
+                egui::Event::Paste(_) => {
+                    produced.extend(self.route_key(PhysicalKey::KeyV, true, false));
+                }
                 egui::Event::WindowFocused(false) if self.was_focused => {
                     self.was_focused = false;
                     produced.extend(self.focus_lost());
@@ -707,13 +726,14 @@ impl HostInput {
     pub fn summary(&self) -> String {
         let state = self.capture.state();
         format!(
-            "connected={} capture={} want_relative={} mouse_mode={} grab={} fallback={} sent_packets={} serial_error={} send_error={}",
+            "connected={} capture={} want_relative={} mouse_mode={} grab={} fallback={} focused={} sent_packets={} serial_error={} send_error={}",
             self.connected(),
             state.active,
             state.want_relative,
             state.mouse_mode.label(),
             state.grab.label(),
             state.fallback_active,
+            self.focused,
             self.sent_packets,
             self.serial_error.as_deref().unwrap_or("-"),
             self.send_error.as_deref().unwrap_or("-"),
@@ -725,11 +745,13 @@ impl HostInput {
         let stats = self.router.stats();
         let state = self.capture.state();
         format!(
-            "input_connected={} input_capture={} input_mode={} input_grab={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_error={}",
+            "input_connected={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_error={}",
             self.connected(),
             state.active,
             state.mouse_mode.label(),
             state.grab.label(),
+            self.focused,
+            self.events_seen,
             self.sent_packets,
             stats.keyboard_packets,
             stats.mouse_absolute_packets,
@@ -1589,7 +1611,60 @@ mod tests {
         let log = host.log_fields();
         assert!(log.contains("input_connected=false"));
         assert!(log.contains("input_mode=absolute"));
+        assert!(log.contains("input_focused=true"));
         assert!(log.contains("input_keyboard_packets=1"));
         assert!(host.summary().contains("connected=false"));
+        assert!(host.summary().contains("focused=true"));
+    }
+
+    #[test]
+    fn clipboard_shortcut_events_forward_physical_keys() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let command = egui::Modifiers {
+            command: true,
+            mac_cmd: true,
+            ..Default::default()
+        };
+
+        // Cmd/Ctrl+C arrives as Event::Copy without an Event::Key press.
+        let packets = host.handle_frame(&[egui::Event::Copy], command, true, false, None, None);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(keyboard_bytes(&packets[0])[5], modifiers::LGUI);
+        assert_eq!(keyboard_bytes(&packets[1])[5], modifiers::LGUI);
+        assert_eq!(keyboard_bytes(&packets[1])[7], 0x06); // HID usage for C
+                                                          // The release still arrives as a normal key release and clears the key.
+        let packets = host.handle_frame(
+            &[key_event(egui::Key::C, Some(egui::Key::C), false)],
+            command,
+            true,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&keyboard_bytes(&packets[0])[7..13], &[0u8; 6]);
+
+        for (event, release, usage) in [
+            (egui::Event::Cut, egui::Key::X, 0x1B),
+            (egui::Event::Paste("clip".to_string()), egui::Key::V, 0x19),
+        ] {
+            let packets =
+                host.handle_frame(&[event], egui::Modifiers::NONE, true, false, None, None);
+            // The first frame also clears the GUI modifier; the last packet is
+            // always the shortcut key press.
+            let press = packets.last().expect("shortcut key press packet");
+            assert_eq!(keyboard_bytes(press)[5], 0);
+            assert_eq!(keyboard_bytes(press)[7], usage);
+            let packets = host.handle_frame(
+                &[key_event(release, Some(release), false)],
+                egui::Modifiers::NONE,
+                true,
+                false,
+                None,
+                None,
+            );
+            assert_eq!(packets.len(), 1);
+            assert_eq!(&keyboard_bytes(&packets[0])[7..13], &[0u8; 6]);
+        }
     }
 }
