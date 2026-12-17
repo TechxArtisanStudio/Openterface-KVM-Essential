@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
+use openterface_audio::{LoopbackStats, LoopbackStatus};
 use openterface_video::{
     letterbox, CapturePipeline, Frame, FrameFormat, PipelineOptions, PipelineStatus, VideoFormat,
 };
 
+use crate::audio::{prepare_preview_audio, PreviewAudio};
 use crate::video::{map_video_error, PreviewSource};
 
 const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
@@ -22,6 +24,8 @@ const NO_SIGNAL_AFTER_TIMEOUTS: u32 = 10;
 const REPAINT_INTERVAL: Duration = Duration::from_millis(8);
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
 const LOG_INTERVAL: Duration = Duration::from_secs(1);
+/// First connect starts muted, then fades in after this delay (plan §3.6).
+const AUDIO_FADE_IN_DELAY: Duration = Duration::from_millis(400);
 /// Approximate number of bytes sampled when fingerprinting a frame.
 const HASH_SAMPLE_TARGET: usize = 4096;
 
@@ -149,6 +153,12 @@ struct PreviewApp {
     identical_streak: u64,
     last_sequence: u64,
     last_frame_at: Option<Instant>,
+    audio: Option<PreviewAudio>,
+    audio_error: Option<String>,
+    audio_stats: Option<LoopbackStats>,
+    audio_volume_percent: u8,
+    audio_muted: bool,
+    audio_auto_unmute_at: Option<Instant>,
 }
 
 impl PreviewApp {
@@ -173,6 +183,15 @@ impl PreviewApp {
                 }
             };
         let now = Instant::now();
+        let (audio, audio_error) = match prepare_preview_audio() {
+            Ok(audio) => {
+                audio.loopback.set_volume(0.8);
+                audio.loopback.set_muted(true);
+                (Some(audio), None)
+            }
+            Err(error) => (None, Some(error)),
+        };
+        let audio_auto_unmute_at = audio.as_ref().map(|_| now + AUDIO_FADE_IN_DELAY);
         log.line(&format!(
             "start version={} device={} selection={} format={} log=enabled",
             env!("CARGO_PKG_VERSION"),
@@ -182,6 +201,20 @@ impl PreviewApp {
         ));
         if let Some(error) = &startup_error {
             log.line(&format!("pipeline start failed: {error}"));
+        }
+        match &audio {
+            Some(audio) => log.line(&format!(
+                "audio start input={} ({}) output={} input_format={} output_format={}",
+                audio.input_uid,
+                audio.loopback.options().chunk_frames,
+                audio.output_uid,
+                audio.input_format,
+                audio.output_format
+            )),
+            None => log.line(&format!(
+                "audio unavailable (staying silent): {}",
+                audio_error.as_deref().unwrap_or("-")
+            )),
         }
         Self {
             pipeline,
@@ -206,6 +239,12 @@ impl PreviewApp {
             identical_streak: 0,
             last_sequence: 0,
             last_frame_at: None,
+            audio,
+            audio_error,
+            audio_stats: None,
+            audio_volume_percent: 80,
+            audio_muted: true,
+            audio_auto_unmute_at,
         }
     }
 
@@ -272,6 +311,9 @@ impl PreviewApp {
             return;
         }
         self.last_stats_at = Instant::now();
+        if let Some(audio) = self.audio.as_ref() {
+            self.audio_stats = Some(audio.loopback.stats());
+        }
         let frame_age_ms = self
             .last_frame_at
             .map(|at| at.elapsed().as_secs_f32() * 1000.0);
@@ -318,8 +360,24 @@ impl PreviewApp {
         } else {
             0.0
         };
+        let audio_summary = match &self.audio_stats {
+            Some(stats) => format!(
+                "audio_status={} audio_frames_written={} audio_peak={} audio_underruns={} audio_reconnects={} audio_volume={:.2} audio_muted={}",
+                stats.status.label(),
+                stats.frames_written,
+                stats.output_peak,
+                stats.underruns,
+                stats.reconnects,
+                stats.volume,
+                stats.muted
+            ),
+            None => format!(
+                "audio_status=unavailable audio_error={}",
+                self.audio_error.as_deref().unwrap_or("-")
+            ),
+        };
         let line = format!(
-            "t={:.1}s status={} delivered={} shown={} dropped={} timeouts={} disconnects={} reconnects={} errors={} fps={} avg_wait_ms={} seq={} hash={:016x} identical_streak={} identical_total={} ({:.1}%) frame_age_ms={} ui_updates={} last_error={}",
+            "t={:.1}s status={} delivered={} shown={} dropped={} timeouts={} disconnects={} reconnects={} errors={} fps={} avg_wait_ms={} seq={} hash={:016x} identical_streak={} identical_total={} ({:.1}%) frame_age_ms={} ui_updates={} last_error={} {}",
             self.started.elapsed().as_secs_f32(),
             stats.status.label(),
             stats.frames_delivered,
@@ -348,6 +406,7 @@ impl PreviewApp {
                 .unwrap_or_else(|| "-".to_string()),
             self.ui_updates,
             stats.last_error.as_deref().unwrap_or("-"),
+            audio_summary,
         );
         self.log.line(&line);
     }
@@ -425,6 +484,9 @@ impl PreviewApp {
             });
         });
 
+        let mut volume = self.audio_volume_percent;
+        let mut muted = self.audio_muted;
+        let mut user_toggled_mute = false;
         egui::TopBottomPanel::bottom("openterface-preview-footer").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!(
@@ -462,7 +524,76 @@ impl PreviewApp {
                     ui.label("F10/F11: fullscreen  Esc: exit fullscreen");
                 });
             });
+            ui.horizontal(|ui| {
+                let audio_available = self.audio.is_some();
+                ui.label("audio:");
+                match (&self.audio_stats, audio_available) {
+                    (Some(stats), true) => {
+                        let color = match &stats.status {
+                            LoopbackStatus::Streaming => egui::Color32::from_rgb(90, 200, 120),
+                            LoopbackStatus::Reconnecting => egui::Color32::from_rgb(230, 190, 80),
+                            LoopbackStatus::Failed(_) => egui::Color32::from_rgb(235, 100, 100),
+                            _ => egui::Color32::from_gray(170),
+                        };
+                        ui.colored_label(color, stats.status.label());
+                    }
+                    (None, true) => {
+                        ui.label("starting");
+                    }
+                    _ => {
+                        ui.colored_label(egui::Color32::from_rgb(230, 190, 80), "unavailable");
+                    }
+                }
+                ui.add_enabled(
+                    audio_available,
+                    egui::Slider::new(&mut volume, 0..=100)
+                        .suffix("%")
+                        .text("volume"),
+                );
+                let mute_label = if muted { "Unmute" } else { "Mute" };
+                if ui
+                    .add_enabled(audio_available, egui::Button::new(mute_label))
+                    .clicked()
+                {
+                    muted = !muted;
+                    user_toggled_mute = true;
+                }
+                if let Some(stats) = &self.audio_stats {
+                    ui.separator();
+                    ui.label(format!(
+                        "written {} frames  peak {}  underruns {}  reconnects {}",
+                        stats.frames_written, stats.output_peak, stats.underruns, stats.reconnects
+                    ));
+                    if let Some(error) = &stats.last_error {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 190, 80),
+                            format!("audio error: {error}"),
+                        );
+                    }
+                } else if let Some(error) = &self.audio_error {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 190, 80),
+                        format!("audio silent: {error}"),
+                    );
+                }
+            });
         });
+
+        if volume != self.audio_volume_percent {
+            self.audio_volume_percent = volume;
+            if let Some(audio) = self.audio.as_ref() {
+                audio.loopback.set_volume(f32::from(volume) / 100.0);
+            }
+        }
+        if muted != self.audio_muted {
+            self.audio_muted = muted;
+            if user_toggled_mute {
+                self.audio_auto_unmute_at = None;
+            }
+            if let Some(audio) = self.audio.as_ref() {
+                audio.loopback.set_muted(muted);
+            }
+        }
     }
 
     fn draw_video(&self, ctx: &egui::Context) {
@@ -535,6 +666,18 @@ impl eframe::App for PreviewApp {
             self.toggle_fullscreen(ctx);
         }
 
+        if let Some(at) = self.audio_auto_unmute_at {
+            if Instant::now() >= at {
+                self.audio_auto_unmute_at = None;
+                if self.audio_muted {
+                    self.audio_muted = false;
+                    if let Some(audio) = self.audio.as_ref() {
+                        audio.loopback.set_muted(false);
+                    }
+                }
+            }
+        }
+
         self.consume_latest_frame(ctx);
         self.refresh_stats();
         self.log_tick();
@@ -548,13 +691,18 @@ impl eframe::App for PreviewApp {
         if let Some(pipeline) = self.pipeline.as_mut() {
             pipeline.stop();
         }
+        if let Some(audio) = self.audio.as_mut() {
+            audio.loopback.stop();
+        }
         self.log.line(&format!(
-            "exit t={:.1}s shown={} ui_updates={} identical_total={} last_sequence={}",
+            "exit t={:.1}s shown={} ui_updates={} identical_total={} last_sequence={} audio_volume={} audio_muted={}",
             self.started.elapsed().as_secs_f32(),
             self.frames_shown,
             self.ui_updates,
             self.identical_frames_total,
-            self.last_sequence
+            self.last_sequence,
+            self.audio_volume_percent,
+            self.audio_muted
         ));
     }
 }

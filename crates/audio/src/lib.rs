@@ -1,26 +1,47 @@
-//! Audio format negotiation, bounded loopback ring buffer, gain/fade stage and
-//! the [`AudioSource`] / [`AudioSink`] abstraction.
+//! Audio format negotiation, bounded loopback ring buffer, gain/fade stage,
+//! pure device matching and the [`AudioSource`] / [`AudioSink`] abstraction.
 //!
-//! Phase 0 contains the host-independent pipeline pieces (plan §3.6):
+//! Phase 0/4 pipeline (plan §3.6):
 //!
 //! ```text
 //! UAC capture -> AudioRingBuffer (40-80 ms) -> GainStage (volume/mute/fade)
-//!             -> format conversion/resampling -> speaker sink
+//!             -> channel conversion/resampling -> speaker sink
 //! ```
 //!
-//! Native backends (WASAPI / ALSA / CoreAudio) plug into [`AudioSource`] and
-//! [`AudioSink`] in Phase 4. Phase 0 ships scriptable fakes so the pipeline can
-//! be tested without audio hardware.
+//! - Pure/host-independent: [`format`], [`ring`], [`gain`], [`matching`],
+//!   [`loopback`] (including the [`AudioLoopback`] background thread).
+//! - macOS: [`macos`] wraps the CoreAudio HAL / AudioUnit shim
+//!   (`CoreAudioSource` / `CoreAudioSink` + TCC microphone permission).
+//! - Fakes: [`FakeAudioSource`] / [`FakeAudioSink`] drive the loopback tests.
 
 pub mod format;
 pub mod gain;
+pub mod loopback;
+pub mod matching;
 pub mod ring;
 pub mod source;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
 
 pub use format::{
     convert_channels, default_preferences, negotiate_format, resample_linear, AudioFormat,
     SampleFormat, TARGET_LATENCY_MS,
 };
 pub use gain::GainStage;
+pub use loopback::{
+    AudioLoopback, LoopbackOptions, LoopbackProcessor, LoopbackStats, LoopbackStatus,
+};
+pub use matching::{
+    default_latency_ms, device_mentions_openterface, is_openterface_usb_id, match_audio_input,
+    negotiate_device_format, parse_model_uid_vid_pid, select_audio_output, AudioDeviceDescriptor,
+    AudioInputSelection, AudioMatchError, OPENTERFACE_USB_IDS,
+};
 pub use ring::{AudioRingBuffer, RingStats};
 pub use source::{AudioError, AudioSink, AudioSource, FakeAudioSink, FakeAudioSource};
+
+#[cfg(target_os = "macos")]
+pub use macos::{
+    authorization_status, default_output_uid, list_coreaudio_devices, request_permission,
+    set_log_path as set_audio_log_path, AudioAuthorization, CoreAudioSink, CoreAudioSource,
+};

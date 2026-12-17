@@ -34,6 +34,14 @@ pub trait AudioSource: Send {
     fn read(&mut self, out: &mut [i16], timeout: Duration) -> Result<usize, AudioError>;
 
     fn is_open(&self) -> bool;
+
+    /// Reopen the capture device after a disconnect (hot-plug recovery).
+    ///
+    /// Backends release any old handles before retrying; the default reports
+    /// `UnsupportedFormat` for sources that cannot be reopened.
+    fn reconnect(&mut self) -> Result<(), AudioError> {
+        Err(AudioError::UnsupportedFormat)
+    }
 }
 
 /// Playback side: the host default speaker endpoint.
@@ -43,6 +51,11 @@ pub trait AudioSink: Send {
     fn write(&mut self, samples: &[i16]) -> Result<(), AudioError>;
 
     fn is_open(&self) -> bool;
+
+    /// Reopen the playback device after a disconnect (default output switch).
+    fn reconnect(&mut self) -> Result<(), AudioError> {
+        Err(AudioError::UnsupportedFormat)
+    }
 }
 
 /// Deterministic sine-wave source used by pipeline, fade and reconnect tests.
@@ -140,6 +153,11 @@ impl AudioSource for FakeAudioSource {
     fn is_open(&self) -> bool {
         self.open
     }
+
+    fn reconnect(&mut self) -> Result<(), AudioError> {
+        self.open = true;
+        Ok(())
+    }
 }
 
 /// In-memory sink recording everything written to it.
@@ -195,6 +213,11 @@ impl AudioSink for FakeAudioSink {
 
     fn is_open(&self) -> bool {
         self.open
+    }
+
+    fn reconnect(&mut self) -> Result<(), AudioError> {
+        self.open = true;
+        Ok(())
     }
 }
 

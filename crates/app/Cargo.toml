@@ -15,6 +15,7 @@ path = "src/main.rs"
 openterface-core.workspace = true
 openterface-platform.workspace = true
 openterface-video.workspace = true
+openterface-audio.workspace = true
 openterface-kvm.workspace = true
 serde.workspace = true
 serde_json.workspace = true

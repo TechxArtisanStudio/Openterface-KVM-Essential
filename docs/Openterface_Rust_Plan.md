@@ -335,22 +335,24 @@ Openterface UAC 输入（target 音频）
 **目标**：三平台完成 target 音频捕获→主机默认扬声器回环播放，带音量/静音与热插拔恢复。
 
 **代码改动**
-- [ ] `audio`：`AudioSource`/`AudioSink` trait、`AudioFormat`（采样率/声道/样本格式）、有界环形缓冲（目标缓冲 40–80ms）、增益/静音/淡入淡出、格式协商、必要的重采样（`rubato`）与声道映射
+- [x] `audio`：`AudioSource`/`AudioSink` trait、`AudioFormat`（采样率/声道/样本格式）、有界环形缓冲（目标缓冲 40–80ms）、增益/静音/淡入淡出、格式协商、必要的重采样（`rubato`）与声道映射
 - [ ] Windows：WASAPI shared mode（`windows` crate：`IMMDeviceEnumerator`、`IMMDevice`、`IAudioClient`、`IAudioCaptureClient`/`IAudioRenderClient`）；匹配 Openterface 输入端点 + 系统默认渲染端点
 - [ ] Linux：ALSA PCM（`alsa` crate）捕获与播放线程；用 `/proc/asound/card*/usb` 与 sysfs 匹配 Openterface USB 音频；在 PulseAudio/PipeWire 环境下验证（必要时补 libpulse/PipeWire 路径）；audio 组权限说明
-- [ ] macOS：CoreAudio HAL/AudioUnit（`objc2-core-audio`/AudioUnit），枚举并匹配 USB 音频设备（名称 + IOKit VID/PID）、使用系统默认输出设备；麦克风 TCC 权限请求与拒绝降级；`Info.plist` 增加 `NSMicrophoneUsageDescription`
-- [ ] `kvm`：音频会话生命周期（连接/断开/设备切换）、状态上报（audio_ok / 静音 / 权限不足）；与视频/串口故障解耦
-- [ ] `app`：音量滑块 + 静音开关 + 音频状态提示
+- [x] macOS：CoreAudio HAL/AudioUnit（`objc2-core-audio`/AudioUnit），枚举并匹配 USB 音频设备（名称 + IOKit VID/PID）、使用系统默认输出设备；麦克风 TCC 权限请求与拒绝降级；`Info.plist` 增加 `NSMicrophoneUsageDescription`
+- [x] `kvm`：音频会话生命周期（连接/断开/设备切换）、状态上报（audio_ok / 静音 / 权限不足）；与视频/串口故障解耦
+- [x] `app`：音量滑块 + 静音开关 + 音频状态提示
 
 **测试**
-- [ ] 单元：格式协商决策表（preferred → 48kHz/2ch/Int16 → 44.1kHz 回退 → 重采样）；环形缓冲欠载补静音/溢出丢帧；增益与淡入淡出包络；三平台音频设备匹配规则 fixture
-- [ ] 集成：`FakeAudioSource`/`FakeAudioSink` 正弦测试音回环输出期望 hash golden；48kHz 立体声→44.1kHz/单声道转换 golden；设备移除→淡出→停流→重连状态机；静音开关零输出
-- [ ] 真机（三平台 × 三设备）：target 播放声音→主机默认扬声器输出；连接/切换/断开无爆音；静音与音量生效；音频设备拔插恢复；macOS 首次授权与拒绝授权两条路径
+- [x] 单元：格式协商决策表（preferred → 48kHz/2ch/Int16 → 44.1kHz 回退 → 重采样）；环形缓冲欠载补静音/溢出丢帧；增益与淡入淡出包络；三平台音频设备匹配规则 fixture
+- [x] 集成：`FakeAudioSource`/`FakeAudioSink` 正弦测试音回环输出期望 hash golden；48kHz 立体声→44.1kHz/单声道转换 golden；设备移除→淡出→停流→重连状态机；静音开关零输出
+- [ ] 真机（三平台 × 三设备）：target 播放声音→主机默认扬声器输出；连接/切换/断开无爆音；静音与音量生效；音频设备拔插恢复；macOS 首次授权与拒绝授权两条路径（macOS 已完成 KVM-GO 枚举/匹配/打开/`streaming` smoke 与静音/音量参数；可闻输出、授权两条路径、热插拔与 Windows/Linux 真机待验证）
 
 **验收标准**
 - 三平台真机 target 音频正常回环到默认扬声器，无可闻爆音、无明显断流
 - 找不到 Openterface 音频设备时保持静音，且不影响视频与键鼠；退出无崩溃、无音频线程挂起
 - 音频链路延迟目标 ≤ 100ms（记录实测值）
+
+> Phase 4（macOS 路径 + 跨平台纯逻辑）进度（2026-12-17）：`openterface-audio` 新增 `matching`（`AudioDeviceDescriptor`、`parse_model_uid_vid_pid`、`OPENTERFACE_USB_IDS`、`match_audio_input` 仅匹配 Openterface USB 音频输入且绝不回退系统默认麦克风、`select_audio_output` 取系统默认输出、`negotiate_device_format` 设备标称采样率/声道→I16 回退表、`default_latency_ms`，7 单测）、`loopback`（`LoopbackProcessor` 有界环→`GainStage` 音量/静音/淡入淡出→`convert_channels`→`resample_linear`；`AudioLoopback` 后台线程单一所有者持有/停流/释放 source+sink，断线清环+`GainStage::reset`+重连+重新淡入，统计 `frames_read/written/underruns/overflows/resampled_chunks/disconnects/reconnects/source_errors/sink_errors/output_peak`；7 单测含正弦回环与 48k 立体声→44.1k 单声道 FNV-1a golden）、`native/audio_capture.{h,m}` + `build.rs`（`cc` 以 `-fobjc-arc -fblocks` 编译 Objective-C ARC shim，CoreAudio HAL 枚举设备 UID/名称/model_uid/manufacturer/transport/输入输出通道/采样率/默认输入输出，AUHAL 输入/输出 AudioUnit + 单生产者单消费者原子 FIFO（实时回调只拷贝），AVFoundation 麦克风 TCC 状态/请求（带超时），`O_APPEND` 日志行 `%.3f audio:`）、`macos`（`list_coreaudio_devices`/`default_output_uid`/`authorization_status`/`request_permission`/`CoreAudioSource`/`CoreAudioSink` 安全封装，`reconnect` 先释放再重开，`Drop` 释放；非 I16 拒绝）、`source.rs` trait 增加 `reconnect` 默认方法（Fake 实现为重新打开）、`gain.rs` 增加 `GainStage::reset`。`openterface-kvm` 新增 `kvm::audio::AudioSession` 状态机（`Idle/Connecting/Streaming/Reconnecting/Failed/Stopped`、`AudioSessionEvent`（DevicesAvailable/DevicesLost/StreamStarted/StreamError/PermissionDenied/FadeInDue/SetMuted/SetVolume/Stop）、`AudioSessionStatus{audio_ok,muted,volume_percent,permission_denied,input_uid,output_uid,reconnect_attempts,last_error}`，首次连接默认静音后淡入、用户静音优先、断线淡出/重连/重试上限、权限拒绝仅音频静音、`Stop` 终态、`sync_from_stats` 镜像 loopback 状态；8 单测）。`openterface-app` 新增 `--audio [--json] [--device <input-uid>] [--duration-ms <n>] [--volume <0-100>] [--mute] [--log <path>]`（`audio.rs` 报告模型/文本/JSON/退出码 0/1/2/3/4/5/6/`map_audio_error`，`macos_audio.rs` 枚举→匹配→默认输出→格式协商→TCC→打开→`AudioLoopback` 定时运行→统计，`--log` 同时开启 shim 日志并追加报告；非 macOS 返回 6）；`--preview` 内嵌 best-effort 音频回环（失败仅在底栏提示 `audio silent`，不影响视频），首次连接静音 400ms 后淡入，底栏音频状态 + 音量滑块 0–100% + Mute/Unmute + `written/peak/underruns/reconnects`，`--log` 每秒追加 `audio_status/audio_frames_written/audio_peak/audio_underruns/audio_reconnects/audio_volume/audio_muted`，退出时 `stop()` 停流；`--probe/--hardware/--video/--preview/--audio` 互斥及参数校验。`scripts/macos-bundle.sh` 的 `Info.plist` 增加 `NSMicrophoneUsageDescription` 并重建 debug `target/Openterface.app`（codesign 通过）。本机 CoreAudio 实测 8 个设备：KVM-GO 音频输入 `USB2 Digital Audio`（`uid=AppleUSBAudioEngine:MACROSILICON:USB3 Video:20210623:3`、`model_uid=USB3 Digital Audio:345F:2132`、48kHz/2ch），默认输出 EarPods（44.1kHz/2ch）；`./target/debug/openterface --audio --duration-ms 500` 真机结果 `selected_input=... (matched:345f:2132)`、`selected_output=EarPods (default-output)`、`input_format=48000Hz 2ch i16`、`output_format=44100Hz 2ch i16`、`loopback: streaming`、读 24480 帧/写 22491 帧（51 chunk 重采样）、0 underrun/0 overflow、退出码 0；`--mute --volume 50` 报告 `muted=true, volume=0.5`；`--log` 记录 `source started/sink started/sink stopped/source stopped`。期间修复一处 CoreAudio 查找缺陷：`kAudioHardwarePropertyTranslateUIDToDevice` 在本机 macOS 对 USB 设备返回错误（561211770）导致 `device not found`，改为枚举 `kAudioHardwarePropertyDevices` 并比较 `kAudioDevicePropertyDeviceUID`。`cargo test --workspace` **255 passed / 0 failed**（app 40、audio 32、core 27、input 20、kvm 58、platform 35、video 43；较 Phase 3 新增 31：audio +14、kvm +8、app +9），fmt/clippy 全绿。未覆盖：Windows WASAPI / Linux ALSA 后端与真机；三平台 × 三设备真机音频验收（target 实际播放声音→默认扬声器可闻、首次授权/拒绝两条路径、热插拔与输出切换无爆音、延迟/CPU 实测）。
 
 ---
 
@@ -465,9 +467,9 @@ Openterface UAC 输入（target 音频）
 | S15 | Windows 串口独占/打开参数、DTR 行为与旧实现对齐 | 串口 | P1 | 待验证 |
 | S16 | Windows WASAPI 端点与 Openterface USB 音频设备匹配（endpoint/实例 ID 是否可得 VID/PID，否则按名称）、shared-mode 格式 | Windows 音频 | P0/P4 | P0：仅纯逻辑/Fake 回环测试；WASAPI 待 Phase 4 |
 | S17 | Linux 音频后端选型与 PulseAudio/PipeWire 环境下设备匹配（ALSA 名/card 号/`/proc/asound` VID/PID）、`audio` 组权限 | Linux 音频 | P0/P4 | P0：仅纯逻辑/Fake 回环测试；ALSA 待 Phase 4 |
-| S18 | macOS CoreAudio USB 音频设备枚举/匹配 + 麦克风 TCC 权限（`NSMicrophoneUsageDescription`、拒绝授权降级） | macOS 音频 | P0/P4 | P0：仅纯逻辑/Fake 回环测试；CoreAudio/TCC 待 Phase 4 |
-| S19 | 三平台 UAC 输入/输出实际格式与差异（采样率/声道/位深），是否必须重采样/声道转换 | 音频格式 | P4 | 待验证 |
-| S20 | 音频热插拔、输出设备切换、退出时的无爆音/无崩溃实现（实时线程安全、单一所有者关闭） | 音频稳定性 | P4 | 待验证 |
+| S18 | macOS CoreAudio USB 音频设备枚举/匹配 + 麦克风 TCC 权限（`NSMicrophoneUsageDescription`、拒绝授权降级） | macOS 音频 | P0/P4 | Phase 4 已实现并实测：CoreAudio HAL 枚举 + `model_uid` 尾 `VID:PID`（KVM-GO `345F:2132`）/名称匹配，AUHAL 输入 + 默认输出播放，`Info.plist` 含 `NSMicrophoneUsageDescription`，TCC 状态/请求/拒绝降级；KVM-GO 真机 `--audio` 回环 `streaming`（48kHz 2ch→EarPods 44.1kHz 2ch 重采样）；首次授权/拒绝两条路径待 `.app` 真机验证 |
+| S19 | 三平台 UAC 输入/输出实际格式与差异（采样率/声道/位深），是否必须重采样/声道转换 | 音频格式 | P4 | 部分实测（macOS/KVM-GO）：UAC 输入 48kHz/2ch、默认输出 EarPods 44.1kHz/2ch，需重采样（51 chunk/500ms）；其余设备与 Windows/Linux 待验证 |
+| S20 | 音频热插拔、输出设备切换、退出时的无爆音/无崩溃实现（实时线程安全、单一所有者关闭） | 音频稳定性 | P4 | 部分验证：后台线程单一所有者停流并释放句柄（`AudioLoopback::stop`/Drop）、断线清环+重置淡入+重连状态机与 Fake 回环测试通过；真机拔插/输出切换无爆音与延迟实测待验证 |
 
 ---
 
@@ -492,7 +494,7 @@ Openterface UAC 输入（target 音频）
 - [ ] Phase 1 — 串口链路与输入包（macOS 已完成并真机 34 passed/0 failed；Windows/Linux 串口后端与真机待验证）
 - [x] Phase 2 — 设备发现、匹配、芯片 HID、USB 模式（macOS 路径 + 跨平台纯逻辑已完成，真机 KVM-GO 34 passed/0 failed；Windows/Linux 后端与 Mini-KVM/V3 真机待验证）
 - [x] Phase 3 — 三平台原生视频采集与显示（macOS AVFoundation + 跨平台纯逻辑 + egui 预览已完成；Windows MF / Linux V4L2 与真机待验证）
-- [ ] Phase 4 — 三平台原生音频链路
+- [x] Phase 4 — 三平台原生音频链路（macOS CoreAudio + 跨平台纯逻辑已完成；Windows WASAPI / Linux ALSA 与真机待验证）
 - [ ] Phase 5 — 键鼠输入捕获与映射
 - [ ] Phase 6 — 会话编排、热插拔、基础 UI
 - [ ] Phase 7 — 三平台打包与 CI

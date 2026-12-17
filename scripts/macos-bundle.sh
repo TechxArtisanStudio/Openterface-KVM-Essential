@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Build the `openterface` binary as a minimal macOS .app bundle with an
-# Info.plist that declares NSCameraUsageDescription.
+# Info.plist that declares NSCameraUsageDescription and
+# NSMicrophoneUsageDescription.
 #
-# TCC (camera permission) tracks the app bundle identity, so running the
-# bundled executable lets macOS show the "allow camera access" prompt and
-# lets you grant access in System Settings > Privacy & Security > Camera.
+# TCC (camera/microphone permission) tracks the app bundle identity, so
+# running the bundled executable lets macOS show the "allow camera access"
+# and "allow microphone access" prompts and lets you grant access in System
+# Settings > Privacy & Security > Camera / Microphone.
 #
 # Usage:
 #   scripts/macos-bundle.sh [debug|release]
@@ -15,6 +17,7 @@
 #
 # Run the bundled diagnostics:
 #   target/Openterface.app/Contents/MacOS/openterface --video
+#   target/Openterface.app/Contents/MacOS/openterface --audio
 # Or launch the preview via LaunchServices:
 #   open target/Openterface.app --args --preview
 
@@ -87,6 +90,8 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <string>NSApplication</string>
     <key>NSCameraUsageDescription</key>
     <string>Openterface captures video from the connected KVM device camera to show the target computer screen.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Openterface captures audio from the connected KVM device USB audio input and plays it on your speakers.</string>
 </dict>
 </plist>
 PLIST
@@ -99,4 +104,5 @@ fi
 echo "Built $APP"
 echo "  binary: $MACOS_DIR/openterface"
 echo "  run:    \"$MACOS_DIR/openterface\" --video"
+echo "  audio:  \"$MACOS_DIR/openterface\" --audio"
 echo "  preview: open \"$APP\" --args --preview"

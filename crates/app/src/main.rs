@@ -5,12 +5,17 @@
 //! - `--hardware [--json] [--serial-path <dev>]`: real HID/serial backend test (macOS)
 //! - `--video [--json] [--device <uid>] [--frames <n>] [--timeout-ms <n>]
 //!   [--save-frame <path>] [--save-frame-index <n>]`: AVFoundation capture diagnostics (macOS)
+//! - `--audio [--json] [--device <uid>] [--duration-ms <n>] [--volume <0-100>]
+//!   [--mute] [--log <path>]`: CoreAudio loopback diagnostics (macOS)
 //! - `--version`, `--help`
 //!
 //! The egui preview window (`--preview`) is added on top of the same video backend.
 
+mod audio;
 #[cfg(target_os = "macos")]
 mod hardware;
+#[cfg(target_os = "macos")]
+mod macos_audio;
 #[cfg(target_os = "macos")]
 mod macos_video;
 #[cfg(target_os = "macos")]
@@ -37,6 +42,8 @@ USAGE:
     openterface --video [--json] [--device <unique-id>] [--frames <n>]
                         [--timeout-ms <n>] [--save-frame <path>]
                         [--save-frame-index <n>] [--log <path>]
+    openterface --audio [--json] [--device <input-uid>] [--duration-ms <n>]
+                        [--volume <0-100>] [--mute] [--log <path>]
     openterface --preview [--device <unique-id>] [--log <path>]
     openterface --version
     openterface --help
@@ -49,22 +56,31 @@ OPTIONS:
     --video            Capture video frames through AVFoundation (macOS Phase 3
                        backend), negotiate the best format and report FPS and
                        frame-wait statistics
+    --audio            Loop target audio from the matched Openterface USB audio
+                       input to the system default output and report loopback
+                       statistics (macOS Phase 4 CoreAudio backend)
     --preview          Open the egui preview window streaming the captured video
-                       (macOS Phase 3 AVFoundation backend)
-    --device           Video device unique id / camera path for --video/--preview
-                       (default: the matched Openterface camera, else first camera)
+                       (macOS Phase 3 AVFoundation backend) with audio controls
+    --device           Video device unique id / camera path for --video/--preview,
+                       or audio input unique id for --audio (default: the matched
+                       Openterface device; audio never falls back to the default
+                       microphone)
     --frames           Number of frames to measure with --video (default: 30)
     --timeout-ms       Overall capture deadline for --video in milliseconds
                        (default: 5000)
+    --duration-ms      How long --audio runs the loopback before reporting
+                       (default: 1500)
+    --volume           Output volume percentage for --audio (0-100, default: 80)
+    --mute             Start --audio muted (output stays silent)
     --save-frame       Write one captured frame as a binary PPM (P6) image
     --save-frame-index Zero-based captured frame saved by --save-frame (default: 0)
-    --log              Append video diagnostics to this file: AVFoundation
-                       exceptions/session events and pushed-frame counters from
-                       the native shim, the --video report, and one status line
-                       per second from --preview (delivered/shown/fps/hash)
+    --log              Append video/audio diagnostics to this file: native shim
+                       exceptions/session events and pushed-frame counters, the
+                       --video/--audio report, and one status line per second
+                       from --preview (video + audio)
     --serial-path      Override the serial callout device used by --hardware
                        (default: first /dev/cu.usbmodem*)
-    --json             JSON output (with --probe, --hardware or --video)
+    --json             JSON output (with --probe, --hardware, --video or --audio)
     --all              Include unrelated USB devices in --probe output
     -V, --version      Print app and Core versions
     -h, --help         Print this help";
@@ -112,6 +128,7 @@ fn main() -> ExitCode {
     #[allow(unused_mut)]
     let mut hardware_mode = false;
     let mut video_mode = false;
+    let mut audio_mode = false;
     let mut preview_mode = false;
     let mut json = false;
     let mut all = false;
@@ -121,6 +138,9 @@ fn main() -> ExitCode {
     let mut timeout_ms: u64 = 5_000;
     let mut save_frame: Option<String> = None;
     let mut save_frame_index: u32 = 0;
+    let mut duration_ms: u64 = 1_500;
+    let mut volume: u32 = 80;
+    let mut mute = false;
     let mut log_path: Option<String> = None;
 
     let mut iter = args.iter();
@@ -129,7 +149,9 @@ fn main() -> ExitCode {
             "--probe" => probe_mode = true,
             "--hardware" => hardware_mode = true,
             "--video" => video_mode = true,
+            "--audio" => audio_mode = true,
             "--preview" => preview_mode = true,
+            "--mute" => mute = true,
             "--json" => json = true,
             "--all" => all = true,
             "--serial-path" => match iter.next() {
@@ -173,6 +195,22 @@ fn main() -> ExitCode {
                 Ok(value) => save_frame_index = value,
                 Err(()) => return ExitCode::from(EXIT_USAGE),
             },
+            "--duration-ms" => match parse_u64_arg("--duration-ms", iter.next()) {
+                Ok(value) if value > 0 => duration_ms = value,
+                Ok(_) => {
+                    eprintln!("--duration-ms must be at least 1");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                Err(()) => return ExitCode::from(EXIT_USAGE),
+            },
+            "--volume" => match parse_u32_arg("--volume", iter.next()) {
+                Ok(value) if value <= 100 => volume = value,
+                Ok(_) => {
+                    eprintln!("--volume must be between 0 and 100");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                Err(()) => return ExitCode::from(EXIT_USAGE),
+            },
             "--log" => match iter.next() {
                 Some(value) => log_path = Some(value.clone()),
                 None => {
@@ -195,23 +233,34 @@ fn main() -> ExitCode {
         }
     }
 
-    let modes = [probe_mode, hardware_mode, video_mode, preview_mode];
+    let modes = [
+        probe_mode,
+        hardware_mode,
+        video_mode,
+        preview_mode,
+        audio_mode,
+    ];
     if modes.iter().filter(|selected| **selected).count() > 1 {
-        eprintln!("--probe, --hardware, --video and --preview are mutually exclusive");
+        eprintln!("--probe, --hardware, --video, --preview and --audio are mutually exclusive");
         return ExitCode::from(EXIT_USAGE);
     }
 
-    if !probe_mode && !hardware_mode && !video_mode && !preview_mode {
-        eprintln!("no command given; try --probe, --hardware, --video, --preview or --help");
+    if !probe_mode && !hardware_mode && !video_mode && !preview_mode && !audio_mode {
+        eprintln!(
+            "no command given; try --probe, --hardware, --video, --audio, --preview or --help"
+        );
         return ExitCode::from(EXIT_USAGE);
     }
 
+    let audio_option_used = duration_ms != 1_500 || volume != 80 || mute;
     let video_option_used = device.is_some()
         || frames != 30
         || timeout_ms != 5_000
         || save_frame.is_some()
         || save_frame_index != 0
-        || log_path.is_some();
+        || log_path.is_some()
+        || audio_option_used;
+    let audio_only_used = audio_option_used;
 
     if probe_mode {
         if serial_path.is_some() {
@@ -220,7 +269,7 @@ fn main() -> ExitCode {
         }
         if video_option_used {
             eprintln!(
-                "--device/--frames/--timeout-ms/--save-frame/--log only apply to --video or --preview"
+                "--device/--frames/--timeout-ms/--save-frame/--duration-ms/--volume/--mute/--log only apply to --video, --preview or --audio"
             );
             return ExitCode::from(EXIT_USAGE);
         }
@@ -240,7 +289,7 @@ fn main() -> ExitCode {
     if hardware_mode {
         if video_option_used {
             eprintln!(
-                "--device/--frames/--timeout-ms/--save-frame/--log only apply to --video or --preview"
+                "--device/--frames/--timeout-ms/--save-frame/--duration-ms/--volume/--mute/--log only apply to --video, --preview or --audio"
             );
             return ExitCode::from(EXIT_USAGE);
         }
@@ -250,6 +299,10 @@ fn main() -> ExitCode {
     if video_mode {
         if serial_path.is_some() {
             eprintln!("--serial-path only applies to --hardware");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        if audio_only_used {
+            eprintln!("--duration-ms/--volume/--mute only apply to --audio");
             return ExitCode::from(EXIT_USAGE);
         }
         if let Some(path) = log_path.as_deref() {
@@ -281,6 +334,43 @@ fn main() -> ExitCode {
         return ExitCode::from(outcome.exit_code);
     }
 
+    if audio_mode {
+        if serial_path.is_some() {
+            eprintln!("--serial-path only applies to --hardware");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        if frames != 30 || timeout_ms != 5_000 || save_frame.is_some() || save_frame_index != 0 {
+            eprintln!("--frames/--timeout-ms/--save-frame only apply to --video");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        if let Some(path) = log_path.as_deref() {
+            audio::set_diagnostic_log_path(Some(Path::new(path)));
+        }
+        let options = audio::AudioOptions {
+            device,
+            duration_ms,
+            volume: volume as u8,
+            muted: mute,
+        };
+        let outcome = audio::run(&options);
+        let rendered = if json {
+            audio::render_json(&outcome.report)
+        } else {
+            audio::render_text(&outcome.report)
+        };
+        if let Some(path) = log_path.as_deref() {
+            if let Err(error) = audio::append_log(Path::new(path), &rendered) {
+                eprintln!("warning: {error}");
+            }
+        }
+        if json {
+            println!("{rendered}");
+        } else {
+            print!("{rendered}");
+        }
+        return ExitCode::from(outcome.exit_code);
+    }
+
     // --preview
     if serial_path.is_some() {
         eprintln!("--serial-path only applies to --hardware");
@@ -292,6 +382,10 @@ fn main() -> ExitCode {
     }
     if frames != 30 || timeout_ms != 5_000 || save_frame.is_some() || save_frame_index != 0 {
         eprintln!("--frames/--timeout-ms/--save-frame only apply to --video");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    if audio_only_used {
+        eprintln!("--duration-ms/--volume/--mute only apply to --audio");
         return ExitCode::from(EXIT_USAGE);
     }
     if let Some(path) = log_path.as_deref() {

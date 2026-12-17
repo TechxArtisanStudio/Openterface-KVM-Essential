@@ -8,6 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+openterface-audio.workspace = true
 openterface-core.workspace = true
 openterface-input.workspace = true
 thiserror.workspace = true

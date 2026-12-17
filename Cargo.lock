@@ -1511,6 +1511,7 @@ name = "openterface-app"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "openterface-audio",
  "openterface-core",
  "openterface-kvm",
  "openterface-platform",
@@ -1523,6 +1524,8 @@ dependencies = [
 name = "openterface-audio"
 version = "0.1.0"
 dependencies = [
+ "cc",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -1556,6 +1559,7 @@ dependencies = [
 name = "openterface-kvm"
 version = "0.1.0"
 dependencies = [
+ "openterface-audio",
  "openterface-core",
  "openterface-input",
  "serde_json",

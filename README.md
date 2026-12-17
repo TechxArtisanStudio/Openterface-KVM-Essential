@@ -14,7 +14,7 @@
 ## 文档
 
 - [计划方案](docs/Openterface_Rust_Plan.md)
-- [平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3）](docs/platform-notes.md)
+- [平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3 / Phase 4）](docs/platform-notes.md)
 
 ## 快速开始（三平台阶段诊断，当前 macOS 后端最完整）
 
@@ -35,7 +35,11 @@ cargo run -p openterface-app -- --hardware --serial-path /dev/cu.usbmodem02615C0
 # Phase 3 macOS 视频诊断与预览（AVFoundation；摄像头需要 TCC 授权）
 cargo run -p openterface-app -- --video --json --frames 30 --timeout-ms 5000 --save-frame /tmp/frame.ppm
 cargo run -p openterface-app -- --preview
-# 需要授权提示/系统设置授权时，构建 ad-hoc 签名 .app（Info.plist 含 NSCameraUsageDescription）
+# Phase 4 macOS 音频回环诊断（CoreAudio；输入自动匹配 Openterface USB 音频，输出走系统默认扬声器）
+cargo run -p openterface-app -- --audio --duration-ms 1500
+cargo run -p openterface-app -- --audio --json --volume 50 --mute
+cargo run -p openterface-app -- --audio --device <audio-input-uid> --log /tmp/op_audio.log
+# 需要授权提示/系统设置授权时，构建 ad-hoc 签名 .app（Info.plist 含 NSCameraUsageDescription + NSMicrophoneUsageDescription）
 scripts/macos-bundle.sh debug
 open target/Openterface.app --args --preview
 # 排查卡帧/无信号：把 AVFoundation 事件、每秒采集/上屏统计与帧指纹写入日志
@@ -43,6 +47,8 @@ open target/Openterface.app --args --preview --log /tmp/op_preview.log
 ```
 
 ## 状态
+
+**Phase 4（macOS 路径 + 跨平台纯逻辑）** 已完成：`openterface-audio` 新增 CoreAudio 后端（`cc` 编译 Objective-C ARC shim，CoreAudio HAL 设备枚举/`model_uid` VID:PID 匹配、AUHAL 输入/默认输出播放、单生产者单消费者原子 FIFO、麦克风 TCC 状态/请求、日志）、`matching`（只匹配 Openterface USB 音频输入、绝不回退默认麦克风、默认输出选择、格式协商）、`loopback`（有界环→音量/静音/淡入淡出→声道转换/线性重采样、`AudioLoopback` 后台线程单一所有者停流/释放、断线重连、统计，正弦与 48k→44.1k golden hash）、`openterface-kvm::audio::AudioSession` 状态机（首次连接静音后淡入、断线重连、权限拒绝仅音频静音、`audio_ok/muted/permission_denied` 状态上报）；`openterface-app` 新增 `--audio [--json] [--device] [--duration-ms] [--volume] [--mute] [--log]` 诊断（退出码 0/1/2/3/4/5/6）与 `--preview` 音频控制（音量滑块 0–100%、Mute/Unmute、状态/统计、400ms 后首次淡入、best-effort 失败仅静音不影响视频）；`scripts/macos-bundle.sh` 的 `Info.plist` 增加 `NSMicrophoneUsageDescription`。`cargo test --workspace` **255 passed / 0 failed**（app 40、audio 32、core 27、input 20、kvm 58、platform 35、video 43），fmt/clippy 全绿；KVM-GO + EarPods 真机 `--audio` 选中 `USB2 Digital Audio (matched:345f:2132)` → 默认输出 EarPods（48kHz 2ch→44.1kHz 2ch 重采样），`streaming` 无 underrun/overflow、退出码 0，`--mute --volume 50` 生效；target 可闻输出、`.app` 首次授权/拒绝两条路径、热插拔无爆音与 Windows WASAPI / Linux ALSA 后端待用户在对应环境验证。
 
 **Phase 3（macOS 路径 + 跨平台纯逻辑）** 已完成：`openterface-video` 新增 AVFoundation 后端（`cc` 编译 Objective-C ARC shim，`AVCaptureSession`/`AVCaptureVideoDataOutput` BGRA、GCD 串行队列 + 只保留最新帧、TCC 状态与请求、断线/占用/权限错误映射）、格式协商（AVF 原始格式范围展开与 `select_format` 决策表）、统一像素转换（YUYV/NV12/BGRA/strided BGRA→RGBA/BGRA/RGB24，BT.601 定点）、MJPEG 解码（`zune-jpeg` + 24x16 fixture golden）、`letterbox` 等比黑边布局、`CapturePipeline`（后台采集线程、断线重连、无信号超时状态、FPS/帧等待/丢帧统计）与 `FakeVideoSource` 测试；`openterface-app` 新增 `--video` 诊断（设备/格式/权限/采集统计、PPM 导出、退出码 0/1/2/3/4/5/6）与 `--preview` egui 窗口（`eframe 0.32.3` `glow` 纹理、等比黑边、F10 全屏、状态栏与无信号/断线错误横幅），`scripts/macos-bundle.sh` 生成带 `NSCameraUsageDescription` 的签名 `.app`。`cargo test --workspace` **224 passed / 0 failed**（app 31、audio 18、core 27、input 20、kvm 50、platform 35、video 43），fmt/clippy 全绿；KVM-GO 真机 `--video` 正确枚举并协商 `1920x1080@30.000 YUY2`，但当前非交互终端未获 TCC 摄像头授权（报告 `permission_denied`、退出码 3），真机 1080p30 显示/延迟/无信号恢复与 Windows MF / Linux V4L2 后端待用户在对应环境验证。另新增 `--log <path>` 诊断日志（shim 异常/会话事件/推帧计数 + `--video` 报告 + `--preview` 每秒 `delivered/shown/fps/帧指纹/ui_updates`），用于区分「采集停住」与「源画面本身静止」。
 

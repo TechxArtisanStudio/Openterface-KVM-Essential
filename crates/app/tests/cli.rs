@@ -89,6 +89,23 @@ fn video_usage_errors_exit_with_code_two() {
         &["--preview", "--log"],
         &["--probe", "--log", "/tmp/openerface-probe.log"],
         &["--hardware", "--log", "/tmp/openerface-hw.log"],
+        &["--audio", "--video"],
+        &["--probe", "--audio"],
+        &["--audio", "--frames", "10"],
+        &["--audio", "--timeout-ms", "100"],
+        &["--audio", "--save-frame", "/tmp/frame.ppm"],
+        &["--audio", "--duration-ms", "0"],
+        &["--audio", "--duration-ms", "abc"],
+        &["--audio", "--duration-ms"],
+        &["--audio", "--volume", "101"],
+        &["--audio", "--volume", "abc"],
+        &["--audio", "--volume"],
+        &["--audio", "--serial-path", "/dev/null"],
+        &["--video", "--volume", "50"],
+        &["--video", "--mute"],
+        &["--preview", "--volume", "50"],
+        &["--preview", "--mute"],
+        &["--hardware", "--duration-ms", "100"],
     ];
     for args in cases {
         let output = binary().args(*args).output().expect("run usage error");
@@ -110,6 +127,10 @@ fn help_mentions_video_and_preview_modes() {
     assert!(stdout.contains("--preview"));
     assert!(stdout.contains("--save-frame"));
     assert!(stdout.contains("--log"));
+    assert!(stdout.contains("--audio"));
+    assert!(stdout.contains("--duration-ms"));
+    assert!(stdout.contains("--volume"));
+    assert!(stdout.contains("--mute"));
 }
 
 #[cfg(target_os = "macos")]
@@ -141,5 +162,43 @@ fn video_json_report_is_machine_readable_and_exit_code_matches() {
     if !value["avf_devices"].as_array().unwrap().is_empty() {
         assert!(value["selected_device"].is_string());
         assert_eq!(value["negotiated_format"], "1920x1080@30.000 YUY2");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn audio_json_report_is_machine_readable_and_exit_code_matches() {
+    // Short run keeps the smoke test fast when permission is denied or no
+    // Openterface audio input is attached.
+    let output = binary()
+        .args(["--audio", "--json", "--duration-ms", "300"])
+        .output()
+        .expect("run --audio --json");
+    let code = output.status.code().expect("exit code");
+    assert_ne!(code, 2, "unexpected usage error");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("audio JSON output");
+    assert_eq!(value["app_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["backend"], "CoreAudio");
+    assert!(value["ok"].is_boolean());
+    assert_eq!(value["exit_code"], code);
+    assert!(value["devices"].is_array());
+    assert!(value["permission_requested"].is_boolean());
+    if !value["ok"].as_bool().unwrap() {
+        assert!(value["error_kind"].is_string());
+        assert!(value["error"].is_string());
+    }
+    // When a default output exists and an input was selected, the formats are
+    // decided before the permission step.
+    if value["selected_output"].is_string() {
+        assert!(value["output_format"].is_string());
+    }
+    if value["selected_input"].is_string() {
+        assert!(value["selection_reason"].is_string());
+        assert!(value["input_format"].is_string());
+    }
+    if value["counters"].is_object() {
+        assert!(value["counters"]["frames_written"].is_number());
+        assert!(value["counters"]["ring_capacity_samples"].is_number());
     }
 }

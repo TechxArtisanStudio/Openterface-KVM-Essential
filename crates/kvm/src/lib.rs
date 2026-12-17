@@ -24,12 +24,16 @@
 //! into [`session::SessionMachine`] in later phases; the transition table
 //! itself is host-independent and unit tested.
 
+pub mod audio;
 pub mod chip;
 pub mod serial;
 pub mod session;
 pub mod usb_mode;
 pub mod video_status;
 
+pub use audio::{
+    AudioSession, AudioSessionConfig, AudioSessionEvent, AudioSessionState, AudioSessionStatus,
+};
 pub use chip::{
     ChipError, ChipOptions, ChipSession, FirmwareVersion, StartupState,
     DEFAULT_MAX_CONSECUTIVE_FAILURES, LEGACY_USB_SWITCH_THRESHOLD,

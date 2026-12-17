@@ -59,6 +59,12 @@ impl GainStage {
         self.current_gain
     }
 
+    /// Drop the gain back to silence so the next processed frames fade in
+    /// again (device switch / reconnect).
+    pub fn reset(&mut self) {
+        self.current_gain = 0.0;
+    }
+
     /// Target gain the ramp is heading to.
     pub fn target_gain(&self) -> f32 {
         if self.muted {
