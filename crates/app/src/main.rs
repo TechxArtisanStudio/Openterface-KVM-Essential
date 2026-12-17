@@ -18,6 +18,7 @@ mod preview;
 mod probe;
 mod video;
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use openterface_core::{core_native_version, core_version, core_version_string};
@@ -35,8 +36,8 @@ USAGE:
     openterface --hardware [--json] [--serial-path <device>]
     openterface --video [--json] [--device <unique-id>] [--frames <n>]
                         [--timeout-ms <n>] [--save-frame <path>]
-                        [--save-frame-index <n>]
-    openterface --preview [--device <unique-id>]
+                        [--save-frame-index <n>] [--log <path>]
+    openterface --preview [--device <unique-id>] [--log <path>]
     openterface --version
     openterface --help
 
@@ -57,6 +58,10 @@ OPTIONS:
                        (default: 5000)
     --save-frame       Write one captured frame as a binary PPM (P6) image
     --save-frame-index Zero-based captured frame saved by --save-frame (default: 0)
+    --log              Append video diagnostics to this file: AVFoundation
+                       exceptions/session events and pushed-frame counters from
+                       the native shim, the --video report, and one status line
+                       per second from --preview (delivered/shown/fps/hash)
     --serial-path      Override the serial callout device used by --hardware
                        (default: first /dev/cu.usbmodem*)
     --json             JSON output (with --probe, --hardware or --video)
@@ -116,6 +121,7 @@ fn main() -> ExitCode {
     let mut timeout_ms: u64 = 5_000;
     let mut save_frame: Option<String> = None;
     let mut save_frame_index: u32 = 0;
+    let mut log_path: Option<String> = None;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -167,6 +173,13 @@ fn main() -> ExitCode {
                 Ok(value) => save_frame_index = value,
                 Err(()) => return ExitCode::from(EXIT_USAGE),
             },
+            "--log" => match iter.next() {
+                Some(value) => log_path = Some(value.clone()),
+                None => {
+                    eprintln!("--log requires a file path");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            },
             "-h" | "--help" => {
                 println!("{HELP}");
                 return ExitCode::SUCCESS;
@@ -197,7 +210,8 @@ fn main() -> ExitCode {
         || frames != 30
         || timeout_ms != 5_000
         || save_frame.is_some()
-        || save_frame_index != 0;
+        || save_frame_index != 0
+        || log_path.is_some();
 
     if probe_mode {
         if serial_path.is_some() {
@@ -206,7 +220,7 @@ fn main() -> ExitCode {
         }
         if video_option_used {
             eprintln!(
-                "--device/--frames/--timeout-ms/--save-frame only apply to --video or --preview"
+                "--device/--frames/--timeout-ms/--save-frame/--log only apply to --video or --preview"
             );
             return ExitCode::from(EXIT_USAGE);
         }
@@ -226,7 +240,7 @@ fn main() -> ExitCode {
     if hardware_mode {
         if video_option_used {
             eprintln!(
-                "--device/--frames/--timeout-ms/--save-frame only apply to --video or --preview"
+                "--device/--frames/--timeout-ms/--save-frame/--log only apply to --video or --preview"
             );
             return ExitCode::from(EXIT_USAGE);
         }
@@ -238,6 +252,9 @@ fn main() -> ExitCode {
             eprintln!("--serial-path only applies to --hardware");
             return ExitCode::from(EXIT_USAGE);
         }
+        if let Some(path) = log_path.as_deref() {
+            video::set_diagnostic_log_path(Some(Path::new(path)));
+        }
         let options = video::VideoOptions {
             device,
             frames,
@@ -246,10 +263,20 @@ fn main() -> ExitCode {
             save_frame_index,
         };
         let outcome = video::run(&options);
-        if json {
-            println!("{}", video::render_json(&outcome.report));
+        let rendered = if json {
+            video::render_json(&outcome.report)
         } else {
-            print!("{}", video::render_text(&outcome.report));
+            video::render_text(&outcome.report)
+        };
+        if let Some(path) = log_path.as_deref() {
+            if let Err(error) = video::append_log(Path::new(path), &rendered) {
+                eprintln!("warning: {error}");
+            }
+        }
+        if json {
+            println!("{rendered}");
+        } else {
+            print!("{rendered}");
         }
         return ExitCode::from(outcome.exit_code);
     }
@@ -267,10 +294,22 @@ fn main() -> ExitCode {
         eprintln!("--frames/--timeout-ms/--save-frame only apply to --video");
         return ExitCode::from(EXIT_USAGE);
     }
+    if let Some(path) = log_path.as_deref() {
+        video::set_diagnostic_log_path(Some(Path::new(path)));
+    }
     match video::prepare_preview(device.as_deref()) {
-        Ok(prepared) => run_preview(prepared),
+        Ok(prepared) => run_preview(prepared, log_path.as_deref()),
         Err(error) => {
             eprintln!("preview unavailable: {}", error.message);
+            if let Some(path) = log_path.as_deref() {
+                let _ = video::append_log(
+                    Path::new(path),
+                    &format!(
+                        "preview unavailable (exit {}): {}",
+                        error.exit_code, error.message
+                    ),
+                );
+            }
             ExitCode::from(error.exit_code)
         }
     }
@@ -299,10 +338,10 @@ fn run_hardware(_hardware_mode: bool, _serial_path: Option<String>, _json: bool)
     ExitCode::from(EXIT_USAGE)
 }
 
-fn run_preview(prepared: video::PreviewSource) -> ExitCode {
+fn run_preview(prepared: video::PreviewSource, log_path: Option<&str>) -> ExitCode {
     #[cfg(target_os = "macos")]
     {
-        match preview::run(prepared) {
+        match preview::run(prepared, log_path.map(Path::new)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("preview failed: {error}");
@@ -312,7 +351,7 @@ fn run_preview(prepared: video::PreviewSource) -> ExitCode {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = prepared;
+        let _ = (prepared, log_path);
         eprintln!("--preview is only implemented on macOS in this phase");
         ExitCode::from(EXIT_VIDEO_UNSUPPORTED)
     }

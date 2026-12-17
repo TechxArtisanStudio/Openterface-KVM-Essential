@@ -4,7 +4,10 @@
 //! consumed each repaint. Frames are uploaded as an RGBA texture and drawn with
 //! aspect-preserving letterboxing; `F10`/`F11` toggles fullscreen.
 
-use std::time::{Duration, Instant};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use openterface_video::{
@@ -18,8 +21,54 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(150);
 const NO_SIGNAL_AFTER_TIMEOUTS: u32 = 10;
 const REPAINT_INTERVAL: Duration = Duration::from_millis(8);
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
+const LOG_INTERVAL: Duration = Duration::from_secs(1);
+/// Approximate number of bytes sampled when fingerprinting a frame.
+const HASH_SAMPLE_TARGET: usize = 4096;
 
-pub fn run(prepared: PreviewSource) -> Result<(), String> {
+/// Append-only diagnostic log for `--preview --log <path>`.
+///
+/// One line per second records whether the capture pipeline is still
+/// delivering frames (`delivered`, `fps`, `status`), whether the UI consumes
+/// and uploads them (`shown`, `ui_updates`) and whether the image actually
+/// changes (`hash`, `identical_streak`). This separates a stalled capture
+/// from a static HDMI source without needing a terminal attached to the
+/// bundled app.
+struct DiagLog {
+    file: Option<File>,
+}
+
+impl DiagLog {
+    fn open(path: Option<&Path>) -> Self {
+        let file = path.and_then(|path| {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    eprintln!("preview log {} unavailable: {error}", path.display());
+                    None
+                }
+            }
+        });
+        Self { file }
+    }
+
+    fn line(&mut self, message: &str) {
+        if let Some(file) = self.file.as_mut() {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs_f64())
+                .unwrap_or(0.0);
+            let _ = writeln!(file, "{stamp:.3} preview: {message}");
+            let _ = file.flush();
+        }
+    }
+}
+
+pub fn run(prepared: PreviewSource, log_path: Option<&Path>) -> Result<(), String> {
+    let log_path: Option<PathBuf> = log_path.map(Path::to_path_buf);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Openterface Preview")
@@ -30,7 +79,7 @@ pub fn run(prepared: PreviewSource) -> Result<(), String> {
     eframe::run_native(
         "Openterface Preview",
         options,
-        Box::new(move |cc| Ok(Box::new(PreviewApp::new(cc, prepared)))),
+        Box::new(move |cc| Ok(Box::new(PreviewApp::new(cc, prepared, log_path.as_deref())))),
     )
     .map_err(|error| error.to_string())
 }
@@ -48,6 +97,12 @@ struct PreviewStats {
     reconnects: u64,
     errors: u64,
     last_error: Option<String>,
+    /// Sequence number of the newest frame uploaded to the texture.
+    last_sequence: u64,
+    /// Age of the newest consumed frame (milliseconds since it was taken).
+    frame_age_ms: Option<f32>,
+    /// Consecutive frames whose fingerprint matched the previous frame.
+    identical_streak: u64,
 }
 
 impl Default for PreviewStats {
@@ -64,6 +119,9 @@ impl Default for PreviewStats {
             reconnects: 0,
             errors: 0,
             last_error: None,
+            last_sequence: 0,
+            frame_age_ms: None,
+            identical_streak: 0,
         }
     }
 }
@@ -82,11 +140,25 @@ struct PreviewApp {
     last_stats_at: Instant,
     fullscreen: bool,
     frames_shown: u64,
+    log: DiagLog,
+    started: Instant,
+    last_log_at: Instant,
+    ui_updates: u64,
+    last_frame_hash: Option<u64>,
+    identical_frames_total: u64,
+    identical_streak: u64,
+    last_sequence: u64,
+    last_frame_at: Option<Instant>,
 }
 
 impl PreviewApp {
-    fn new(cc: &eframe::CreationContext<'_>, prepared: PreviewSource) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        prepared: PreviewSource,
+        log_path: Option<&Path>,
+    ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut log = DiagLog::open(log_path);
         let pipeline_options = PipelineOptions {
             frame_timeout: FRAME_TIMEOUT,
             reconnect_delay: RECONNECT_DELAY,
@@ -100,6 +172,17 @@ impl PreviewApp {
                     (None, Some(message))
                 }
             };
+        let now = Instant::now();
+        log.line(&format!(
+            "start version={} device={} selection={} format={} log=enabled",
+            env!("CARGO_PKG_VERSION"),
+            prepared.device_unique_id,
+            prepared.selection_reason,
+            prepared.format
+        ));
+        if let Some(error) = &startup_error {
+            log.line(&format!("pipeline start failed: {error}"));
+        }
         Self {
             pipeline,
             startup_error,
@@ -111,9 +194,18 @@ impl PreviewApp {
             selection_reason: prepared.selection_reason,
             negotiated_format: prepared.format,
             stats: PreviewStats::default(),
-            last_stats_at: Instant::now(),
+            last_stats_at: now,
             fullscreen: false,
             frames_shown: 0,
+            log,
+            started: now,
+            last_log_at: now,
+            ui_updates: 0,
+            last_frame_hash: None,
+            identical_frames_total: 0,
+            identical_streak: 0,
+            last_sequence: 0,
+            last_frame_at: None,
         }
     }
 
@@ -153,6 +245,7 @@ impl PreviewApp {
             }
         };
         let image = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba);
+        let hash = frame_hash(rgba);
         let options = egui::TextureOptions::LINEAR;
         match &mut self.texture {
             Some(texture) => texture.set(image, options),
@@ -160,6 +253,15 @@ impl PreviewApp {
                 self.texture = Some(ctx.load_texture("openterface-video-frame", image, options));
             }
         }
+        if self.last_frame_hash == Some(hash) {
+            self.identical_frames_total += 1;
+            self.identical_streak += 1;
+        } else {
+            self.identical_streak = 0;
+        }
+        self.last_frame_hash = Some(hash);
+        self.last_sequence = frame.sequence;
+        self.last_frame_at = Some(Instant::now());
         self.frame_size = Some([width, height]);
         self.frame_format = Some(frame.format);
         self.frames_shown += 1;
@@ -170,7 +272,15 @@ impl PreviewApp {
             return;
         }
         self.last_stats_at = Instant::now();
+        let frame_age_ms = self
+            .last_frame_at
+            .map(|at| at.elapsed().as_secs_f32() * 1000.0);
+        let last_sequence = self.last_sequence;
+        let identical_streak = self.identical_streak;
         let Some(pipeline) = self.pipeline.as_ref() else {
+            self.stats.frame_age_ms = frame_age_ms;
+            self.stats.last_sequence = last_sequence;
+            self.stats.identical_streak = identical_streak;
             return;
         };
         let stats = pipeline.stats();
@@ -190,7 +300,56 @@ impl PreviewApp {
             reconnects: stats.reconnects,
             errors: stats.errors,
             last_error: pipeline.last_error(),
+            last_sequence,
+            frame_age_ms,
+            identical_streak,
         };
+    }
+
+    /// Write the once-per-second diagnostic line for `--log`.
+    fn log_tick(&mut self) {
+        if self.last_log_at.elapsed() < LOG_INTERVAL {
+            return;
+        }
+        self.last_log_at = Instant::now();
+        let stats = &self.stats;
+        let identical_percent = if self.frames_shown > 0 {
+            self.identical_frames_total as f32 * 100.0 / self.frames_shown as f32
+        } else {
+            0.0
+        };
+        let line = format!(
+            "t={:.1}s status={} delivered={} shown={} dropped={} timeouts={} disconnects={} reconnects={} errors={} fps={} avg_wait_ms={} seq={} hash={:016x} identical_streak={} identical_total={} ({:.1}%) frame_age_ms={} ui_updates={} last_error={}",
+            self.started.elapsed().as_secs_f32(),
+            stats.status.label(),
+            stats.frames_delivered,
+            self.frames_shown,
+            stats.frames_dropped,
+            stats.timeouts,
+            stats.disconnects,
+            stats.reconnects,
+            stats.errors,
+            stats
+                .measured_fps
+                .map(|fps| format!("{fps:.2}"))
+                .unwrap_or_else(|| "-".to_string()),
+            stats
+                .average_wait_ms
+                .map(|wait| format!("{wait:.2}"))
+                .unwrap_or_else(|| "-".to_string()),
+            self.last_sequence,
+            self.last_frame_hash.unwrap_or(0),
+            self.identical_streak,
+            self.identical_frames_total,
+            identical_percent,
+            stats
+                .frame_age_ms
+                .map(|age| format!("{age:.1}"))
+                .unwrap_or_else(|| "-".to_string()),
+            self.ui_updates,
+            stats.last_error.as_deref().unwrap_or("-"),
+        );
+        self.log.line(&line);
     }
 
     fn status_color(status: &PipelineStatus) -> egui::Color32 {
@@ -232,6 +391,14 @@ impl PreviewApp {
                 ui.separator();
                 let color = Self::status_color(&self.stats.status);
                 ui.colored_label(color, format!("status: {}", self.stats.status.label()));
+                if let Some(age) = self.stats.frame_age_ms {
+                    if age > 1000.0 {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 190, 80),
+                            format!("no frame for {:.1}s", age / 1000.0),
+                        );
+                    }
+                }
                 ui.separator();
                 match self.stats.measured_fps {
                     Some(fps) => ui.label(format!("fps: {fps:.1}")),
@@ -275,7 +442,10 @@ impl PreviewApp {
                 ui.separator();
                 match (self.frame_size, self.frame_format) {
                     (Some([width, height]), Some(format)) => {
-                        ui.label(format!("frame: {width}x{height} {format:?}"));
+                        ui.label(format!(
+                            "frame: {width}x{height} {format:?}  seq {}  identical {}",
+                            self.stats.last_sequence, self.stats.identical_streak
+                        ));
                     }
                     _ => {
                         ui.label("frame: waiting");
@@ -284,6 +454,9 @@ impl PreviewApp {
                 ui.separator();
                 if let Some(last) = self.stats.last_wait_ms {
                     ui.label(format!("last frame wait: {last:.1} ms"));
+                }
+                if let Some(age) = self.stats.frame_age_ms {
+                    ui.label(format!("age: {age:.0} ms"));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label("F10/F11: fullscreen  Esc: exit fullscreen");
@@ -352,6 +525,7 @@ impl PreviewApp {
 
 impl eframe::App for PreviewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui_updates += 1;
         let toggle_requested = ctx
             .input(|input| input.key_pressed(egui::Key::F10) || input.key_pressed(egui::Key::F11));
         if toggle_requested {
@@ -363,6 +537,7 @@ impl eframe::App for PreviewApp {
 
         self.consume_latest_frame(ctx);
         self.refresh_stats();
+        self.log_tick();
         self.draw_status_bar(ctx);
         self.draw_video(ctx);
 
@@ -373,7 +548,32 @@ impl eframe::App for PreviewApp {
         if let Some(pipeline) = self.pipeline.as_mut() {
             pipeline.stop();
         }
+        self.log.line(&format!(
+            "exit t={:.1}s shown={} ui_updates={} identical_total={} last_sequence={}",
+            self.started.elapsed().as_secs_f32(),
+            self.frames_shown,
+            self.ui_updates,
+            self.identical_frames_total,
+            self.last_sequence
+        ));
     }
+}
+
+/// Cheap FNV-1a fingerprint over roughly [`HASH_SAMPLE_TARGET`] evenly spaced
+/// bytes of a frame, used to tell a static source from a stalled pipeline.
+fn frame_hash(data: &[u8]) -> u64 {
+    if data.is_empty() {
+        return 0;
+    }
+    let stride = (data.len() / HASH_SAMPLE_TARGET).max(1);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut index = 0usize;
+    while index < data.len() {
+        hash ^= u64::from(data[index]);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        index += stride;
+    }
+    hash ^ data.len() as u64
 }
 
 fn expand_bgra(frame: &Frame, scratch: &mut Vec<u8>) {
@@ -405,5 +605,20 @@ mod tests {
 
         expand_rgb24(&[1, 2, 3, 4, 5, 6], &mut scratch);
         assert_eq!(scratch, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn frame_hash_is_stable_and_detects_changed_frames() {
+        let mut frame = vec![0u8; 1920 * 1080 * 4];
+        let baseline = frame_hash(&frame);
+        assert_eq!(baseline, frame_hash(&frame));
+        assert_eq!(frame_hash(&[]), 0);
+
+        // A changed sampled byte changes the hash.
+        frame[0] = 1;
+        assert_ne!(frame_hash(&frame), baseline);
+
+        // Different sizes never collide.
+        assert_ne!(frame_hash(&frame[..8]), frame_hash(&frame[..4]));
     }
 }

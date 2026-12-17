@@ -86,6 +86,9 @@ fn video_usage_errors_exit_with_code_two() {
         &["--video", "--serial-path", "/dev/null"],
         &["--preview", "--json"],
         &["--preview", "--frames", "10"],
+        &["--preview", "--log"],
+        &["--probe", "--log", "/tmp/openerface-probe.log"],
+        &["--hardware", "--log", "/tmp/openerface-hw.log"],
     ];
     for args in cases {
         let output = binary().args(*args).output().expect("run usage error");
@@ -106,6 +109,7 @@ fn help_mentions_video_and_preview_modes() {
     assert!(stdout.contains("--video"));
     assert!(stdout.contains("--preview"));
     assert!(stdout.contains("--save-frame"));
+    assert!(stdout.contains("--log"));
 }
 
 #[cfg(target_os = "macos")]

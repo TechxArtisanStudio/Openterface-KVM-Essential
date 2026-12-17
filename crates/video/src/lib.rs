@@ -46,5 +46,6 @@ pub use source::{FakeVideoSource, VideoSource};
 #[cfg(target_os = "macos")]
 pub use avf::{
     authorization_status, list_avf_devices, list_formats as list_avf_formats, raw_formats,
-    request_permission, AvfAuthorization, AvfDeviceInfo, AvfVideoSource,
+    request_permission, set_log_path as set_avf_log_path, AvfAuthorization, AvfDeviceInfo,
+    AvfVideoSource,
 };

@@ -48,6 +48,11 @@ typedef struct {
 /* 0 not determined, 1 restricted, 2 denied, 3 authorized, -1 unknown. */
 int op_avf_authorization_status(void);
 
+/* Append-only diagnostic log file for the AVFoundation shim (exceptions,
+ * error codes, session lifecycle and frame-push counters). Pass NULL or an
+ * empty string to disable. Must be called before the first capture starts. */
+void op_avf_set_log_path(const char *path);
+
 /* Blocks up to timeout_ms for the TCC prompt/decision.
  * Returns 1 granted, 0 denied/restricted, -1 timed out. */
 int op_avf_request_access(int timeout_ms);

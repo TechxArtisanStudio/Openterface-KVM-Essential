@@ -13,14 +13,54 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "avf_capture.h"
 
 static char kOpAvfDeliveryQueueKey;
+static char kOpAvfLogPath[1024];
+
+void op_avf_set_log_path(const char *path) {
+    if (path && path[0] != '\0') {
+        strlcpy(kOpAvfLogPath, path, sizeof(kOpAvfLogPath));
+    } else {
+        kOpAvfLogPath[0] = '\0';
+    }
+}
+
+// Appends one timestamped line with a single O_APPEND write so concurrent
+// callers cannot interleave partial lines. Silently does nothing when no log
+// path is configured.
+static void op_avf_log_line(NSString *message) {
+    if (kOpAvfLogPath[0] == '\0' || !message) {
+        return;
+    }
+    NSString *line = [NSString
+        stringWithFormat:@"%.3f avf: %@\n", [NSDate date].timeIntervalSince1970, message];
+    const char *utf8 = line.UTF8String;
+    if (!utf8) {
+        return;
+    }
+    int fd = open(kOpAvfLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        return;
+    }
+    size_t remaining = strlen(utf8);
+    while (remaining > 0) {
+        ssize_t written = write(fd, utf8, remaining);
+        if (written <= 0) {
+            break;
+        }
+        utf8 += written;
+        remaining -= (size_t)written;
+    }
+    close(fd);
+}
 
 static void op_avf_set_error(char *buffer, size_t length, NSString *message) {
     if (!buffer || length == 0) {
@@ -39,6 +79,7 @@ static void op_avf_set_error_code(int *out_code, char *buffer, size_t length, in
         *out_code = code;
     }
     op_avf_set_error(buffer, length, message);
+    op_avf_log_line([NSString stringWithFormat:@"error code=%d: %@", code, message ?: @"?"]);
 }
 
 static void op_avf_log_exception(NSString *where, NSException *exception) {
@@ -46,6 +87,8 @@ static void op_avf_log_exception(NSString *where, NSException *exception) {
     const char *reason = exception.reason.UTF8String ?: "unknown reason";
     fprintf(stderr, "openterface-avf: caught %s in %s: %s\n", name,
             where.UTF8String ?: "?", reason);
+    op_avf_log_line([NSString stringWithFormat:@"exception in %@: %s: %s",
+                                               where ?: @"?", name, reason]);
 }
 
 static void op_avf_set_exception_error(int *out_code, char *buffer, size_t length, NSString *where,
@@ -250,6 +293,7 @@ int op_avf_list_formats(const char *unique_id, OpAvfRawFormat *out, int max_coun
     uint32_t _latestHeight;
     uint32_t _latestStride;
     uint64_t _sequence;
+    NSUInteger _pushedFrames;
     int _errorCode;
     char _errorMessage[256];
     NSString *_deviceUniqueId;
@@ -311,6 +355,7 @@ int op_avf_list_formats(const char *unique_id, OpAvfRawFormat *out, int max_coun
 }
 
 - (void)failWithCode:(int)code message:(NSString *)message {
+    BOOL logged = NO;
     [_condition lock];
     if (_running) {
         _errorCode = code;
@@ -323,8 +368,13 @@ int op_avf_list_formats(const char *unique_id, OpAvfRawFormat *out, int max_coun
         }
         _hasFrame = NO;
         [_condition broadcast];
+        logged = YES;
     }
     [_condition unlock];
+    if (logged) {
+        op_avf_log_line([NSString stringWithFormat:@"capture failed code=%d: %@", code,
+                                                   message ?: @"capture error"]);
+    }
 }
 
 - (void)handleRuntimeError:(NSNotification *)notification {
@@ -357,6 +407,9 @@ int op_avf_list_formats(const char *unique_id, OpAvfRawFormat *out, int max_coun
              errorLen:(size_t)errLen {
     @autoreleasepool {
         [self stopInternal];
+        op_avf_log_line([NSString
+            stringWithFormat:@"start device=%@ requested=%ux%u fourcc=0x%08x fps=%.3f",
+                             _deviceUniqueId, width, height, fourcc, fps]);
         @try {
             int auth = op_avf_authorization_status();
             if (auth != 3) {
@@ -518,6 +571,8 @@ int op_avf_list_formats(const char *unique_id, OpAvfRawFormat *out, int max_coun
             [_condition lock];
             _running = YES;
             _hasFrame = NO;
+            _sequence = 0;
+            _pushedFrames = 0;
             _errorCode = 0;
             _errorMessage[0] = '\0';
             if (_latestData) {
@@ -544,6 +599,18 @@ int op_avf_list_formats(const char *unique_id, OpAvfRawFormat *out, int max_coun
                                       @"capture session failed to start");
                 return -1;
             }
+            CMVideoDimensions active_dims =
+                CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription);
+            FourCharCode active_subtype =
+                CMFormatDescriptionGetMediaSubType(device.activeFormat.formatDescription);
+            op_avf_log_line([NSString
+                stringWithFormat:@"session running format=%ux%u fourcc=0x%08x minFps=%.3f "
+                                 @"maxFps=%.3f running=%d",
+                                 (uint32_t)active_dims.width, (uint32_t)active_dims.height,
+                                 (uint32_t)active_subtype,
+                                 1.0 / CMTimeGetSeconds(device.activeVideoMinFrameDuration),
+                                 1.0 / CMTimeGetSeconds(device.activeVideoMaxFrameDuration),
+                                 session.isRunning ? 1 : 0]);
             return 0;
         } @catch (NSException *exception) {
             op_avf_log_exception(@"start", exception);
@@ -556,6 +623,7 @@ int op_avf_list_formats(const char *unique_id, OpAvfRawFormat *out, int max_coun
 
 - (void)stopInternal {
     @autoreleasepool {
+        BOOL was_active = _session != nil || _running;
         @try {
             [[NSNotificationCenter defaultCenter] removeObserver:self];
         } @catch (NSException *exception) {
@@ -581,6 +649,7 @@ int op_avf_list_formats(const char *unique_id, OpAvfRawFormat *out, int max_coun
         [_condition lock];
         _running = NO;
         _hasFrame = NO;
+        _pushedFrames = 0;
         _errorCode = 0;
         _errorMessage[0] = '\0';
         if (_latestData) {
@@ -621,6 +690,9 @@ int op_avf_list_formats(const char *unique_id, OpAvfRawFormat *out, int max_coun
             dispatch_get_specific(&kOpAvfDeliveryQueueKey) != &kOpAvfDeliveryQueueKey) {
             dispatch_sync(queue, ^{
             });
+        }
+        if (was_active) {
+            op_avf_log_line(@"stopped");
         }
     }
 }
@@ -692,9 +764,19 @@ int op_avf_list_formats(const char *unique_id, OpAvfRawFormat *out, int max_coun
     _latestHeight = height;
     _latestStride = stride;
     _sequence += 1;
+    _pushedFrames += 1;
+    uint64_t sequence = _sequence;
+    NSUInteger pushed = _pushedFrames;
+    BOOL log_frame = (pushed == 1) || (pushed % 30 == 0);
     _hasFrame = YES;
     [_condition signal];
     [_condition unlock];
+    if (log_frame) {
+        op_avf_log_line([NSString stringWithFormat:@"frame pushed count=%lu seq=%llu %ux%u "
+                                                   @"stride=%u bytes=%zu",
+                                                   (unsigned long)pushed, sequence, width, height,
+                                                   stride, length]);
+    }
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output

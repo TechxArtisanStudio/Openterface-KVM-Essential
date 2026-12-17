@@ -113,6 +113,7 @@ extern "C" {
         err_len: usize,
     ) -> c_int;
     fn op_avf_frame_free(frame: *mut OpAvfFrame);
+    fn op_avf_set_log_path(path: *const c_char);
 }
 
 /// macOS TCC camera authorization state.
@@ -164,6 +165,18 @@ pub struct AvfDeviceInfo {
 /// Current TCC authorization state without prompting.
 pub fn authorization_status() -> AvfAuthorization {
     AvfAuthorization::from_raw(unsafe { op_avf_authorization_status() })
+}
+
+/// Route AVFoundation shim diagnostics (exceptions, error codes, session
+/// lifecycle and pushed-frame counters) to an append-only log file.
+///
+/// Pass `None` to disable file logging. Call before starting any capture so
+/// early session errors are captured too.
+pub fn set_log_path(path: Option<&std::path::Path>) {
+    let c_path = path.and_then(|path| CString::new(path.to_string_lossy().as_bytes()).ok());
+    unsafe {
+        op_avf_set_log_path(c_path.as_ref().map_or(ptr::null(), |path| path.as_ptr()));
+    }
 }
 
 /// Request camera access, blocking up to `timeout` for the TCC decision.

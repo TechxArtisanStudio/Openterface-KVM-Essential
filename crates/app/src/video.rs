@@ -159,6 +159,35 @@ pub struct VideoOutcome {
     pub exit_code: u8,
 }
 
+/// Route platform video backend diagnostics to an append-only log file.
+///
+/// Currently only the macOS AVFoundation shim writes to it (exceptions,
+/// error codes, session lifecycle and pushed-frame counters); the `--preview`
+/// window and `--video` report append their own lines as well.
+pub fn set_diagnostic_log_path(path: Option<&Path>) {
+    #[cfg(target_os = "macos")]
+    {
+        openterface_video::set_avf_log_path(path);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+    }
+}
+
+/// Append `text` to a diagnostic log file, creating it when missing.
+pub fn append_log(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))
+}
+
 /// Run `--video` diagnostics for the current host.
 pub fn run(options: &VideoOptions) -> VideoOutcome {
     let mut report = VideoReport::new();
