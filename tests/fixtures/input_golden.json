@@ -1,0 +1,730 @@
+{
+  "description": "Golden CH9329 input packets ported from Openterface_Core input_test.c and the Rust/Core packet builders.",
+  "keyboard": [
+    {
+      "name": "a",
+      "modifiers": 0,
+      "keys": [
+        4
+      ],
+      "flags": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        0,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        16
+      ]
+    },
+    {
+      "name": "shifted_a_standard",
+      "modifiers": 2,
+      "keys": [
+        4
+      ],
+      "flags": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        2,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        18
+      ]
+    },
+    {
+      "name": "ctrl_c",
+      "modifiers": 1,
+      "keys": [
+        6
+      ],
+      "flags": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        1,
+        0,
+        6,
+        0,
+        0,
+        0,
+        0,
+        0,
+        19
+      ]
+    },
+    {
+      "name": "ctrl_shift_ab",
+      "modifiers": 3,
+      "keys": [
+        4,
+        5
+      ],
+      "flags": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        3,
+        0,
+        4,
+        5,
+        0,
+        0,
+        0,
+        0,
+        24
+      ]
+    },
+    {
+      "name": "six_keys",
+      "modifiers": 0,
+      "keys": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9
+      ],
+      "flags": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        0,
+        0,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        51
+      ]
+    },
+    {
+      "name": "seven_keys_clamped",
+      "modifiers": 0,
+      "keys": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ],
+      "flags": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        0,
+        0,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        51
+      ]
+    },
+    {
+      "name": "workaround_lctrl_lalt_a",
+      "modifiers": 5,
+      "keys": [
+        4
+      ],
+      "flags": 1,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        1,
+        0,
+        224,
+        226,
+        4,
+        0,
+        0,
+        0,
+        211
+      ]
+    },
+    {
+      "name": "workaround_rctrl_rshift_a",
+      "modifiers": 48,
+      "keys": [
+        4
+      ],
+      "flags": 1,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        48,
+        0,
+        228,
+        229,
+        4,
+        0,
+        0,
+        0,
+        9
+      ]
+    },
+    {
+      "name": "workaround_lalt_lgui_a",
+      "modifiers": 12,
+      "keys": [
+        4
+      ],
+      "flags": 1,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        0,
+        0,
+        226,
+        227,
+        4,
+        0,
+        0,
+        0,
+        213
+      ]
+    },
+    {
+      "name": "workaround_lctrl_rshift_lalt_a",
+      "modifiers": 37,
+      "keys": [
+        4
+      ],
+      "flags": 1,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        33,
+        0,
+        224,
+        226,
+        229,
+        4,
+        0,
+        0,
+        216
+      ]
+    },
+    {
+      "name": "workaround_all_modifiers_a",
+      "modifiers": 255,
+      "keys": [
+        4
+      ],
+      "flags": 1,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        51,
+        0,
+        224,
+        225,
+        226,
+        227,
+        228,
+        229,
+        142
+      ]
+    },
+    {
+      "name": "workaround_no_modifiers_a",
+      "modifiers": 0,
+      "keys": [
+        4
+      ],
+      "flags": 1,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        0,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        16
+      ]
+    },
+    {
+      "name": "workaround_shifted_a",
+      "modifiers": 2,
+      "keys": [
+        4
+      ],
+      "flags": 1,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        2,
+        0,
+        225,
+        4,
+        0,
+        0,
+        0,
+        0,
+        243
+      ]
+    }
+  ],
+  "press_release": [
+    {
+      "name": "enter",
+      "modifiers": 0,
+      "hid_code": 40,
+      "flags": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        0,
+        0,
+        40,
+        0,
+        0,
+        0,
+        0,
+        0,
+        52,
+        87,
+        171,
+        0,
+        2,
+        8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        12
+      ]
+    },
+    {
+      "name": "workaround_ctrl_shift_a",
+      "modifiers": 3,
+      "hid_code": 4,
+      "flags": 1,
+      "packet": [
+        87,
+        171,
+        0,
+        2,
+        8,
+        3,
+        0,
+        224,
+        225,
+        4,
+        0,
+        0,
+        0,
+        212,
+        87,
+        171,
+        0,
+        2,
+        8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        12
+      ]
+    }
+  ],
+  "mouse_rel": [
+    {
+      "name": "left_click",
+      "buttons": 1,
+      "dx": 0,
+      "dy": 0,
+      "wheel": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        5,
+        5,
+        1,
+        1,
+        0,
+        0,
+        0,
+        14
+      ]
+    },
+    {
+      "name": "move_50_-30",
+      "buttons": 0,
+      "dx": 50,
+      "dy": -30,
+      "wheel": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        5,
+        5,
+        1,
+        0,
+        50,
+        226,
+        0,
+        33
+      ]
+    },
+    {
+      "name": "scroll_up_3",
+      "buttons": 0,
+      "dx": 0,
+      "dy": 0,
+      "wheel": 3,
+      "packet": [
+        87,
+        171,
+        0,
+        5,
+        5,
+        1,
+        0,
+        0,
+        0,
+        3,
+        16
+      ]
+    },
+    {
+      "name": "scroll_down_-5",
+      "buttons": 0,
+      "dx": 0,
+      "dy": 0,
+      "wheel": -5,
+      "packet": [
+        87,
+        171,
+        0,
+        5,
+        5,
+        1,
+        0,
+        0,
+        0,
+        251,
+        8
+      ]
+    },
+    {
+      "name": "all_buttons",
+      "buttons": 7,
+      "dx": 0,
+      "dy": 0,
+      "wheel": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        5,
+        5,
+        1,
+        7,
+        0,
+        0,
+        0,
+        20
+      ]
+    },
+    {
+      "name": "negative_move",
+      "buttons": 0,
+      "dx": -1,
+      "dy": -128,
+      "wheel": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        5,
+        5,
+        1,
+        0,
+        255,
+        128,
+        0,
+        140
+      ]
+    }
+  ],
+  "mouse_abs": [
+    {
+      "name": "hex_coords_wheel_-1",
+      "buttons": 0,
+      "x": 291,
+      "y": 1110,
+      "wheel": -1,
+      "packet": [
+        87,
+        171,
+        0,
+        4,
+        7,
+        2,
+        0,
+        35,
+        1,
+        86,
+        4,
+        255,
+        140
+      ]
+    },
+    {
+      "name": "center_left_click",
+      "buttons": 1,
+      "x": 2048,
+      "y": 2048,
+      "wheel": 0,
+      "packet": [
+        87,
+        171,
+        0,
+        4,
+        7,
+        2,
+        1,
+        0,
+        8,
+        0,
+        8,
+        0,
+        32
+      ]
+    },
+    {
+      "name": "corner_right_wheel_10",
+      "buttons": 2,
+      "x": 4096,
+      "y": 4096,
+      "wheel": 10,
+      "packet": [
+        87,
+        171,
+        0,
+        4,
+        7,
+        2,
+        2,
+        0,
+        16,
+        0,
+        16,
+        10,
+        59
+      ]
+    }
+  ],
+  "media": [
+    {
+      "name": "consumer_bitmap_010000",
+      "report_id": 2,
+      "bitmap": [
+        1,
+        0,
+        0
+      ],
+      "packet": [
+        87,
+        171,
+        0,
+        3,
+        4,
+        2,
+        1,
+        0,
+        0,
+        12
+      ]
+    },
+    {
+      "name": "consumer_bitmap_000100",
+      "report_id": 2,
+      "bitmap": [
+        0,
+        1,
+        0
+      ],
+      "packet": [
+        87,
+        171,
+        0,
+        3,
+        4,
+        2,
+        0,
+        1,
+        0,
+        12
+      ]
+    },
+    {
+      "name": "acpi_bitmap_010000",
+      "report_id": 1,
+      "bitmap": [
+        1,
+        0,
+        0
+      ],
+      "packet": [
+        87,
+        171,
+        0,
+        3,
+        4,
+        1,
+        1,
+        0,
+        0,
+        11
+      ]
+    }
+  ],
+  "apple_fn": [
+    {
+      "name": "brightness_down",
+      "bitmap": 1,
+      "packet": [
+        87,
+        171,
+        0,
+        3,
+        2,
+        3,
+        1,
+        11
+      ]
+    },
+    {
+      "name": "brightness_up",
+      "bitmap": 2,
+      "packet": [
+        87,
+        171,
+        0,
+        3,
+        2,
+        3,
+        2,
+        12
+      ]
+    },
+    {
+      "name": "mission_control",
+      "bitmap": 4,
+      "packet": [
+        87,
+        171,
+        0,
+        3,
+        2,
+        3,
+        4,
+        14
+      ]
+    },
+    {
+      "name": "launchpad",
+      "bitmap": 8,
+      "packet": [
+        87,
+        171,
+        0,
+        3,
+        2,
+        3,
+        8,
+        18
+      ]
+    },
+    {
+      "name": "all_four",
+      "bitmap": 15,
+      "packet": [
+        87,
+        171,
+        0,
+        3,
+        2,
+        3,
+        15,
+        25
+      ]
+    }
+  ]
+}

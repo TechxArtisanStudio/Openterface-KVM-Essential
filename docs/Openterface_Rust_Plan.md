@@ -8,7 +8,7 @@
 | 目标平台 | Windows、Linux、macOS（三平台并行） |
 | 支持设备 | Mini-KVM（Gen1）、KVM-GO（Gen3）、V3 |
 | 更新日期 | 2026-12-16 |
-| 状态 | 计划中（Phase 0 未开始） |
+| 状态 | 进行中（Phase 0 骨架完成；macOS Phase 1 串口链路与输入包完成并真机 34 passed/0 failed；Windows/Linux Phase 0/1 构建与真机待补） |
 
 ---
 
@@ -227,23 +227,26 @@ Openterface UAC 输入（target 音频）
 **目标**：证明 Rust 能编译链接 Core、实现 backend vtable，并在三平台完成枚举与最小硬件 I/O。
 
 **代码改动**
-- [ ] 添加 submodule `third_party/Openterface_Core` 并固定在 `599931189fe50b8d1fdfd6ecbe71e1ebc0345fde`
-- [ ] 创建 Cargo workspace、`rust-toolchain.toml`、7 个 crate 骨架
-- [ ] `core-sys`：`build.rs`（`cc` 按 Core 源清单编译 + `bindgen`）；导出 `op_*` FFI；测试链接 `op_core_version`
-- [ ] `core`：`HidBackend` / `SerialBackend` trait + `op_platform_hid_backend_t`/`op_platform_serial_backend_t` vtable 桥（`catch_unwind`）；`DeviceInfo` RAII 构造器；`MockHidBackend`/`MockSerialEndpoint`
-- [ ] `platform`：枚举接口 + 三平台枚举初版（HID VID/PID、串口端口、摄像头设备名/路径）
-- [ ] `app`：`--probe` 子命令打印 Core 版本、枚举结果与匹配到的代际
-- [ ] 文档：`docs/platform-notes.md` 记录 spike 实测结论（见 §7 待验证清单）
+- [x] 添加 submodule `third_party/Openterface_Core` 并固定在 `599931189fe50b8d1fdfd6ecbe71e1ebc0345fde`
+- [x] 创建 Cargo workspace、`rust-toolchain.toml`、7 个 crate 骨架
+- [x] `core-sys`：`build.rs`（`cc` 按 Core 源清单编译 + `bindgen`）；导出 `op_*` FFI；测试链接 `op_core_version`
+- [x] `core`：`HidBackend` / `SerialBackend` trait + `op_platform_hid_backend_t`/`op_platform_serial_backend_t` vtable 桥（`catch_unwind`）；`DeviceInfo` RAII 构造器；`MockHidBackend`/`MockSerialEndpoint`
+- [x] `platform`：枚举接口 + 三平台枚举初版（HID VID/PID、串口端口、摄像头设备名/路径）
+- [x] `app`：`--probe` 子命令打印 Core 版本、枚举结果与匹配到的代际
+- [x] 文档：`docs/platform-notes.md` 记录 spike 实测结论（见 §7 待验证清单）
 
 **测试**
-- [ ] 单元：FFI 结构体尺寸/常量断言（对照 `include/openterface/*.h` 关键宏）；Core link 测试
-- [ ] 集成：mock backend 注册后调用 `op_hid_device_session_*` / `op_native_transport_init_serial` 成功；未注册返回 `OP_STATUS_NOT_SUPPORTED`
+- [x] 单元：FFI 结构体尺寸/常量断言（对照 `include/openterface/*.h` 关键宏）；Core link 测试
+- [x] 集成：mock backend 注册后调用 `op_hid_device_session_*` / `op_native_transport_init_serial` 成功；未注册返回 `OP_STATUS_NOT_SUPPORTED`
 - [ ] 真机：Windows/Linux 用 `--probe` 识别 Mini-KVM/KVM-GO/V3 的 VID/PID 与节点；macOS 至少编译 + 枚举，有真机则完成 HID feature 读写与串口打开验证
+  - 进度（2026-12-16）：KVM-GO 真机 macOS 已完成 `--probe` 识别（`345F:2132` + `1A86:FE0C`）、MS2130S HID feature 读寄存器与串口 `0x17` 查询（`--hardware` 29 passed/0 failed：HDMI/固件 25.05.22.10/2560x1440@59.97/SPDIFOUT/USB 模式 target）；串口静默根因定位为官方固件 `USBD_Status_In()` 处理 `SET_LINE_CODING` 时取消 EP3 却不清 `USBD_Endp3_Busy`（响应通道永久卡死），以及 macOS tty `tcsetattr` 后首条命令易丢；macOS 后端在 `open` 内加入探测重试与 `0x31 CMD_SYSTEM_RESET` 软复位重枚举自动恢复（真机 8/8、复位后 3/3 通过）。详见 `docs/platform-notes.md` §3.4
 
 **验收标准**
 - 三平台 `cargo build --all-targets` 与 `cargo test` 通过
 - Windows/Linux 可枚举出正确的视频/串口/HID 节点；HID feature 读取芯片寄存器成功（如 MS2109 0xFA8C）
 - spike 结论清单逐项有“可行/风险/替代方案”的记录
+
+> Phase 0 进度（2026-12-16）：仓库骨架、Core FFI、mock backend 桥接与各 crate 纯逻辑/Fake 测试已完成；macOS 本机 `cargo build --all-targets`、`cargo test --workspace`（93 个测试）、`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 全绿。已实现 macOS 真实后端（IOKit HID + POSIX 串口）与 `--hardware` 真机诊断子命令，并在 KVM-GO（Gen3）上跑通 MS2130S HID 读写与串口诊断（修复 Core 固定 11/65 字节请求与 HID 描述符 9 字节 Feature report 不匹配导致设备挂死；串口后端以 `0x17` 探测重试 + `0x31` 软复位重枚举自动恢复固件 `USBD_Endp3_Busy` 卡死与 tty 首条丢包，真机 8/8、复位后 3/3、`--hardware` 29 passed/0 failed，详见 `docs/platform-notes.md` §3.4）。Windows/Linux 构建与 Mini-KVM/V3 真机 spike 尚未执行。
 
 ---
 
@@ -252,22 +255,25 @@ Openterface UAC 输入（target 音频）
 **目标**：通过 Core 输入包 + 串口控制 target 键鼠，三平台串口后端可用。
 
 **代码改动**
-- [ ] `platform` 串口实现：`serialport` 打开/关闭/阻塞+超时读线程/写入串行化；DTR 设置；打开后关 DTR；断线检测
-- [ ] `core`：实现 `SerialBackend` 注册与 Core transport（`op_native_transport_init_serial`）；封装 `op_transport_write/read`
-- [ ] `kvm` 串口会话：按 VID/PID 识别 CH9329 / CH32V208（`op_serial_chip_*`）；CH9329 波特率 9600/115200 探测与切换（命令式配置）；CH32V208 固定 115200；打开失败/占用/权限错误映射
-- [ ] 接收解析：`StreamParser` 环形缓冲 + 按 header len 裁剪 + `op_ch9329_parse_packet`，保留旧容错语义
-- [ ] `input`：键盘状态机（最多 6 键）、鼠标绝对/相对包构建调用 `op_input_build_*`；校验仅一次（完整包直发）
-- [ ] `tests/fixtures`：移植 `tst_input_adapter.cpp` / `tst_protocol_adapter.cpp` / `tst_script_packets.cpp` 的 golden 字节
+- [x] `platform` 串口实现（macOS 已完成，Windows/Linux 待实现）：POSIX termios 打开/关闭（`ENOENT/ENODEV/ENXIO→NotFound`、`EACCES/EPERM/EBUSY→Busy`、`ETIMEDOUT→Timeout`），后台读线程 `poll(50ms)` + `mpsc` 传递、首块超时 + 60 ms 帧空闲聚合、`write` 持锁串行化、动态波特率（device hint → 芯片默认 → 9600）、打开前后清 DTR（`TIOCMBIC/TIOCMBIS`）、断线/挂起检测（返回 `Status::Io`）；保留 CH32V208 open 探测重试与 `0x31` 软复位恢复
+- [x] `core`：`SerialBackend` 注册与 Core transport（`op_native_transport_init_serial`）封装 `op_transport_write/read`；`MockSerialBackend` 支持 GET_INFO / GET_PARA_CFG / SET_PARA_CFG / CMD_RESET / `0x17` / 键鼠媒体 ACK 自动应答、FIFO 流读取、波特率失配与断线模拟
+- [x] `kvm` 串口会话（`kvm::serial::SerialSession`）：按 VID/PID 识别 CH9329 / CH32V208；CH9329 波特率 9600/115200 探测与命令式切换（`SET_PARA_CFG` + 50 ms + `CMD_RESET` 重开验证）；CH32V208 固定 115200；打开失败/占用/权限错误映射；`GET_INFO` / `GET_PARA_CFG` / `0x17` USB 模式查询与切换；`send_packet` 原样发送并校验 checksum 单次性
+- [x] 接收解析：`StreamParser` 按 header len 裁剪 + `parse_ch9329_packet_lenient` + 保留旧容错语义（垃圾跳过、尾随 `0x57` 保留、坏校验仍出帧、最大 255 字节负载），内部为有界 `Vec`+`drain`（等价环形缓冲，最大帧长 261 字节）
+- [x] `input`：键盘状态机（最多 6 键、可传 CH9329 workaround flag 的 `press_char_with_flags`/`press_named_with_flags` 等）、鼠标绝对/相对包构建调用 `op_input_build_*`、`MediaState`/`AppleFnState` 媒体与 Apple 功能键封装；校验仅一次（完整包直发）
+- [x] `tests/fixtures`：新增 `input_golden.json` 与 `protocol_golden.json`，覆盖键鼠/媒体/Apple Fn/workaround/控制帧 golden 字节（本机旧 QT 仓库无 `tst_input_adapter.cpp`/`tst_protocol_adapter.cpp`/`tst_script_packets.cpp` 文件，改由 Core `input_test.c` 参考向量与 Rust/Core 构建器逐字节对齐生成并锁定）
 
 **测试**
-- [ ] 单元：键盘/鼠标/介质键 golden 字节；checksum 单次性；CH9329 workaround flag 差异；解析器（半包、粘包、垃圾前缀、坏校验、超长长度字段）
-- [ ] 集成：mock 串口回显校验写入字节序列；GET_INFO 响应解析；**串口 0x17 USB 切换包**报文与响应（mock）
+- [x] 单元：键盘/鼠标/介质键/Apple Fn golden 字节；checksum 单次性（严格解析 + fixture 静态校验）；CH9329 workaround flag 差异；解析器（半包、任意逐字节分片、粘包、垃圾前缀、坏校验、超长/最大 255 长度字段、声明长度不足不提前出帧）
+- [x] 集成：mock 串口自动回显校验写入字节序列；GET_INFO / GET_PARA_CFG 响应解析；SET_PARA_CFG+RESET 波特率切换；**串口 0x17 USB 切换包**报文与响应（mock）；`SerialSession` 芯片探测/命令流/断线错误映射
 - [ ] 真机：Windows/Linux 发送单键、组合键、绝对鼠标移动/点击；macOS 串口打开与写入
+  - 进度（2026-12-16）：macOS 已完成 `--hardware` 中接入 `SerialSession`（CH32V208 以固定 115200 打开、`GET_INFO` 版本 0x01、`0x17` 查询 target、写入 14 字节全零 key-release 键盘报告后再次 `GET_INFO` 确认链路存活），KVM-GO 真机连续 3 次 **34 passed, 0 failed (PASS)**（原 29 项 + 5 项 session 检查，elapsed 5.3–5.5 s）；CH9329（`1A86:7523`）无真机，仅 mock + QT 协议参考验证；Windows/Linux 串口后端与真机输入待实现/验证
 
 **验收标准**
-- 三平台编译+单测+集成通过
-- Windows/Linux 真机上 target 能收到键盘输入和鼠标移动/点击
-- 串口断线后能检测并报告 Disconnected（重连在 Phase 6 完整化）
+- [ ] 三平台编译+单测+集成通过（当前仅 macOS 完成编译/测试；Windows/Linux 待验证）
+- [ ] Windows/Linux 真机上 target 能收到键盘输入和鼠标移动/点击（待验证）
+- [x] 串口断线后能检测并报告 Disconnected（macOS 读线程 `POLLHUP/POLLERR` 置断开并返回 `Status::Io`，mock 单测 + 集成测试覆盖；重连在 Phase 6 完整化）
+
+> Phase 1（macOS）进度（2026-12-16）：`cargo test --workspace` 127 个测试全部通过（app 15、audio 18、core 27、input 20、kvm 21、platform 19、video 7）；`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿。KVM-GO 真机 `--hardware` 连续 3 次 34 passed/0 failed，详见 `docs/platform-notes.md` §3.5。
 
 ---
 
@@ -438,10 +444,10 @@ Openterface UAC 输入（target 音频）
 
 | 编号 | 待验证项 | 影响 | 验证阶段 | 结论 |
 |---|---|---|---|---|
-| S1 | Windows HID feature report：`hidapi` 是否满足，还是必须 `windows-sys` 复刻 `GENERIC_READ+OVERLAPPED` | Phase 2 实现选型 | P0 | 待验证 |
-| S2 | macOS CH340/CH9329 驱动与设备名（`/dev/cu.*`）、`serialport` crate VID/PID 是否可得 | macOS 串口链路 | P0/P1 | 待验证 |
-| S3 | macOS 摄像头↔USB VID/PID 映射方式（IOKit）与 TCC 权限流程（未签名/终端运行的边界） | macOS 枚举/采集 | P0/P3 | 待验证 |
-| S4 | Linux 复合设备多 hidraw 节点的接口选择规则（usage page/interface）；udev 权限规则 | Linux HID | P0/P2 | 待验证 |
+| S1 | Windows HID feature report：`hidapi` 是否满足，还是必须 `windows-sys` 复刻 `GENERIC_READ+OVERLAPPED` | Phase 2 实现选型 | P0 | P0：方案定为 `windows-sys`（见 platform-notes），待 Windows 实测 |
+| S2 | macOS CH340/CH9329 驱动与设备名（`/dev/cu.*`）、`serialport` crate VID/PID 是否可得 | macOS 串口链路 | P0/P1 | P0：KVM-GO CH32V208 真机验证为原生 CDC-ACM `/dev/cu.usbmodem1201`，POSIX termios 9600 打开/0x17 查询正常；后端以探测重试 + `0x31` 软复位重枚举自动恢复固件 `USBD_Endp3_Busy` 卡死，真机 8/8、复位后 3/3、`--hardware` 29 passed/0 failed（详见 platform-notes §3.4）；CH340/CH9329 待验证 |
+| S3 | macOS 摄像头↔USB VID/PID 映射方式（IOKit）与 TCC 权限流程（未签名/终端运行的边界） | macOS 枚举/采集 | P0/P3 | P0：USB 枚举已用 ioreg 回退验证；摄像头映射与 TCC 待验证 |
+| S4 | Linux 复合设备多 hidraw 节点的接口选择规则（usage page/interface）；udev 权限规则 | Linux HID | P0/P2 | P0：方案已记录，待 Linux 实测 |
 | S5 | Windows MF SourceReader 对 MJPG 1080p30 的协商与稳定性、断开行为 | Windows 视频 | P3 | 待验证 |
 | S6 | Linux V4L2 MJPG/YUYV 能力与重枚举后的节点等待策略 | Linux 视频 | P3 | 待验证 |
 | S7 | macOS AVFoundation 视频输出格式选择（BGRA vs MJPG）与延迟 | macOS 视频 | P3 | 待验证 |
@@ -450,12 +456,12 @@ Openterface UAC 输入（target 音频）
 | S10 | CH9329 USB 切换（命令 + DTR）与 Core `op_usb_mode_*` 的衔接（Core 仅 CH32V208/MS21xx provider） | USB 切换 | P2 | 待验证 |
 | S11 | CH9329 9600/115200 探测与切换命令序列在三设备上的实际波特率 | 串口连接 | P1 | 待验证 |
 | S12 | Wayland 下 winit 指针锁定/相对移动可用性，不可用时的回退 | 输入 | P5 | 待验证 |
-| S13 | KVM-GO 串口与复合设备跨 USB 端口链时的匹配（不依赖端口链的 VID/PID 匹配是否足够） | 多设备/复插 | P2/P6 | 待验证 |
-| S14 | `egui/wgpu` 在 Linux/X11+Wayland 与 macOS 的构建/运行依赖与性能 | UI | P0/P3 | 待验证 |
+| S13 | KVM-GO 串口与复合设备跨 USB 端口链时的匹配（不依赖端口链的 VID/PID 匹配是否足够） | 多设备/复插 | P2/P6 | P0 真机验证通过：视频设备在 USB2 Hub（`USB2 Video@01140000`）与直连端口（`USB3 Video@01200000`）间变化仍正确识别为 KVM-GO Gen3，串口/视频不在同一端口链不影响匹配 |
+| S14 | `egui/wgpu` 在 Linux/X11+Wayland 与 macOS 的构建/运行依赖与性能 | UI | P0/P3 | 未开始（Phase 3 引入依赖后实测） |
 | S15 | Windows 串口独占/打开参数、DTR 行为与旧实现对齐 | 串口 | P1 | 待验证 |
-| S16 | Windows WASAPI 端点与 Openterface USB 音频设备匹配（endpoint/实例 ID 是否可得 VID/PID，否则按名称）、shared-mode 格式 | Windows 音频 | P0/P4 | 待验证 |
-| S17 | Linux 音频后端选型与 PulseAudio/PipeWire 环境下设备匹配（ALSA 名/card 号/`/proc/asound` VID/PID）、`audio` 组权限 | Linux 音频 | P0/P4 | 待验证 |
-| S18 | macOS CoreAudio USB 音频设备枚举/匹配 + 麦克风 TCC 权限（`NSMicrophoneUsageDescription`、拒绝授权降级） | macOS 音频 | P0/P4 | 待验证 |
+| S16 | Windows WASAPI 端点与 Openterface USB 音频设备匹配（endpoint/实例 ID 是否可得 VID/PID，否则按名称）、shared-mode 格式 | Windows 音频 | P0/P4 | P0：仅纯逻辑/Fake 回环测试；WASAPI 待 Phase 4 |
+| S17 | Linux 音频后端选型与 PulseAudio/PipeWire 环境下设备匹配（ALSA 名/card 号/`/proc/asound` VID/PID）、`audio` 组权限 | Linux 音频 | P0/P4 | P0：仅纯逻辑/Fake 回环测试；ALSA 待 Phase 4 |
+| S18 | macOS CoreAudio USB 音频设备枚举/匹配 + 麦克风 TCC 权限（`NSMicrophoneUsageDescription`、拒绝授权降级） | macOS 音频 | P0/P4 | P0：仅纯逻辑/Fake 回环测试；CoreAudio/TCC 待 Phase 4 |
 | S19 | 三平台 UAC 输入/输出实际格式与差异（采样率/声道/位深），是否必须重采样/声道转换 | 音频格式 | P4 | 待验证 |
 | S20 | 音频热插拔、输出设备切换、退出时的无爆音/无崩溃实现（实时线程安全、单一所有者关闭） | 音频稳定性 | P4 | 待验证 |
 
@@ -478,8 +484,8 @@ Openterface UAC 输入（target 音频）
 
 ## 8. 进度总览
 
-- [ ] Phase 0 — 仓库骨架、Core FFI、三平台 spike
-- [ ] Phase 1 — 串口链路与输入包
+- [ ] Phase 0 — 仓库骨架、Core FFI、三平台 spike（骨架与测试完成；Windows/Linux 构建与真机 spike 待做）
+- [ ] Phase 1 — 串口链路与输入包（macOS 已完成并真机 34 passed/0 failed；Windows/Linux 串口后端与真机待验证）
 - [ ] Phase 2 — 设备发现、匹配、芯片 HID、USB 模式
 - [ ] Phase 3 — 三平台原生视频采集与显示
 - [ ] Phase 4 — 三平台原生音频链路

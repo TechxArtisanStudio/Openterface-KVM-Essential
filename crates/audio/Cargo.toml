@@ -1,0 +1,11 @@
+[package]
+name = "openterface-audio"
+description = "Audio format negotiation, loopback ring buffer, gain/fade and source/sink abstraction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "openterface-input"
+description = "Keyboard and mouse state mapped to Core HID packets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+openterface-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

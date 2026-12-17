@@ -1,0 +1,192 @@
+# 平台实测笔记（Phase 0 / Phase 1）
+
+> 记录 Phase 0/1 期间在三平台/本机实测得到的结论、环境差异与待真机验证项。
+> 计划中的待验证清单编号见 `docs/Openterface_Rust_Plan.md` §6。
+
+## 1. 本机基线（2026-12-16）
+
+| 项目 | 实测值 |
+|---|---|
+| 主机 | macOS 26.7.3（Build 25G342），arm64（Apple Silicon） |
+| Rust | rustc / cargo 1.100.1（`rust-toolchain.toml` 固定，组件 rustfmt + clippy） |
+| C 工具链 | Apple clang 21.0.0（Xcode）；`libclang.dylib` 存在于 Xcode 与 CommandLineTools |
+| Core 基线 | `third_party/Openterface_Core` @ `599931189fe50b8d1fdfd6ecbe71e1ebc0345fde` |
+| 真机硬件 | 2026-12-16 接入 **KVM-GO（Gen3）**：`345F:2132` MS2130S 视频复合设备 + `1A86:FE0C` CH32V208 串口/控制设备（详见 §3.4） |
+
+本机环境注意事项：
+
+- 当前网络直连官方 Rust 源很慢/超时，安装 1.100.1 使用 `rsproxy.cn` 镜像后成功；`~/.cargo/config.toml` 也配置为 rsproxy。
+- 非交互 shell 默认 PATH 不含 `~/.cargo/bin`，脚本/CI 中需显式加 `export PATH="$HOME/.cargo/bin:$PATH"`。
+- Windows / Linux 主机本次不可用，**仅 macOS 完成了实际编译、测试与运行**；三平台构建与真机验收待补齐。
+
+## 2. 构建与 FFI 实测结论
+
+- `core-sys` 用 `cc` 直接编译 Core 源清单（不依赖 CMake），以 C17 编译并链接为静态库，链接 `op_core_version()` / `op_core_native_version()` 成功，Core 版本均为 `0.1.0`。
+- `bindgen` 需要 libclang；默认会给枚举常量加类型前缀（`op_usb_mode_t_OP_USB_MODE_HOST`），必须 `.prepend_enum_name(false)` 才能得到 `OP_STATUS_OK` / `OP_USB_MODE_TARGET` / `OP_VIDEO_CHIP_MS2109` 这类扁平常量。
+- 关键结构体尺寸断言通过（`crates/core/tests/ffi_layout.rs`）：
+  - `op_device_info_t` = 2336 bytes
+  - `op_version_t` = 12 bytes
+  - `op_video_input_status_t` = 16 bytes
+  - `op_ch9329_parsed_packet_t` = 264 bytes（5 + 255 + 4）
+- backend vtable 桥接实测通过（`crates/core/tests/backend_bridge.rs`）：
+  - `HidBackend` / `SerialBackend` 通过进程级类型擦除注册，`op_core_register_platform_backends` 注册成功；
+  - Mock HID 驱动 `op_video_chip_controller_*`：检测、寄存器读写产生 `0xB5` / `0xB6` feature report；
+  - Mock Serial 驱动 `op_native_transport_init_serial` 与 `UsbModeEndpoint::set/get`：写出 CH9329 `57 AB 00 17` USB 切换包并解析响应；
+  - 未注册（`fail_open`）时返回 `Status::Io` / `OP_STATUS_*` 映射符合预期。
+- 包体规则已用 golden 测试锁死：`op_input_build_*` 返回的 11/13/14 字节数组即完整包（末尾已带一次 checksum），发送层不得再追加。鼠标相对包实测 `[57 AB 00 05 05 01 01 05 00 00 13]`（Core 自带 `input_test.c` 的 0x12 向量少算了 buttons 字节，别照抄旧注释的求和）。
+- `op_ch9329_parse_packet` 要求长度严格匹配，坏校验返回 `IO_ERROR`；`StreamParser` 按此实现前缀垃圾跳过、尾随 `0x57` 保留、按 header len 裁剪、坏校验仍出帧（`valid=false`, `Status::Io`）。
+- USB 模式：`UsbModeEndpoint::set` 在 `device.capabilities != 0` 时 Core 会校验 `OP_CAPABILITY_USB_ROLE_SWITCH`（bit 9，即 `1 << 9`）；测试里只设键盘位会被拒绝为 `NotSupported`，构造 DeviceInfo 时须按 profile 能力填全。
+- macOS 真实后端 `register_host_backends()` 返回 `iokit+posix`：HID 走 `IOHIDManager/IOHIDDevice` 直接 FFI（feature report），串口走 POSIX termios；`--hardware` 调用真实后端做只读诊断。HID feature report 长度必须匹配 `ReportDescriptor`（见 §3.4）。
+
+## 3. macOS 枚举实测（S2 / S3）
+
+### 3.1 USB 枚举
+
+| 方法 | 本机实测结果 |
+|---|---|
+| `system_profiler SPUSBDataType -json` | 返回 `{"SPUSBDataType":[]}`（空数组），但本机实际有 USB 设备（见下）；耗时约 4s |
+| `ioreg -r -c IOUSBHostDevice -l -w 0` | 正常列出 7 个设备，耗时远低于 1s |
+
+由于 `system_profiler` 在当前环境返回空，`platform` 的 macOS 枚举实现为：先调 `system_profiler` 并解析 JSON；若结果为空则回退解析 `ioreg` 文本（`backend = "ioreg"`，`usb_backend = "system_profiler+ioreg"`）。两者均有 fixture 单元测试覆盖。
+
+本机 `--probe --all` 实际枚举到的设备（均为无关设备，匹配数为 0）：
+
+```
+05ac:800b USB2 Hub / Apple
+05ac:110b EarPods / Apple, Inc.
+05ac:800c USB3 Gen2 Hub / Apple
+05e3:0608 USB2.0 Hub
+320f:5055 VXE V87
+10c4:0005 USB OPTICAL MOUSE / YSPRINGTECH
+343c:0000 USB Type-C Digital AV Adapter
+```
+
+结论：
+
+- 纯 VID/PID 设备矩阵匹配逻辑（`platform::identify`）已由单测锁死，三设备（Mini-KVM `534D:2109` + `1A86:7523`、KVM-GO Gen3 `345F:2132` + `1A86:FE0C`、V3 `345F:2109` + `1A86:FE0C`）与干扰设备过滤均通过。
+- **未验证**：真机插入后的 macOS 节点/串口名/摄像头映射；`system_profiler` 在正常桌面终端是否仍为空（可能与本机沙盒/远程会话有关，需在实体机上复测）。
+- 风险：若后续需要摄像头 ↔ USB VID/PID 映射（S3）或 HID 路径，`system_profiler`/`ioreg` 文本解析不够稳定；Phase 2/3 优先切到 IOKit（`objc2-io-kit`）或 AVFoundation `uniqueID` + IOKit 映射。
+
+### 3.2 串口（S2）
+
+- 本机无硬件时 `/dev/cu.*` 仅 `cu.Bluetooth-Incoming-Port` / `cu.debug-console`。
+- 接入 KVM-GO 后 CH32V208 出现 `/dev/cu.usbmodem02615C0D11011`（`/dev/tty.usbmodem02615C0D11011`；旧固件曾为 `usbmodem1201`/`usbmodem11201`），权限 `crw-rw-rw-`；无需 CH340 驱动（CDC-ACM 原生识别）。节点编号由 USB 序列号派生并随重枚举变化，不得缓存路径，运行时按 VID/PID + 枚举重新发现。
+- macOS 真实后端（`crates/platform/src/macos.rs`，Phase 1 重写）：POSIX termios 打开 `/dev/cu.*`（`O_RDWR|O_NOCTTY|O_NONBLOCK|O_CLOEXEC`、raw 8N1、`CLOCAL|CREAD`、清 `PARENB|CSTOPB|CRTSCTS`、`VMIN=0/VTIME=0`）；波特率由 `resolve_baudrate` 决定（`device.default_baudrate()` 若为受支持速率则优先，否则按 VID/PID 芯片默认，再回退 9600），KVM-GO 的 profile hint 为 9600，`SerialSession` 对 CH32V208 则显式传 115200（实测真机两档均可用）。打开前后都执行 `TIOCMBIC(TIOCM_DTR)` 清 DTR 防 CDC 复位并 `tcflush(TCIOFLUSH)`。读写为后台读线程 + 写锁架构（见 §3.5）：errno 映射 `ENOENT/ENODEV/ENXIO→NotFound`、`EACCES/EPERM/EBUSY→Busy`、`ETIMEDOUT→Timeout`、其余 `Io`；`read` 首块 1500 ms 超时，随后以 60 ms 帧空闲间隔聚合并返回 pending 数据；`write` 持 `write_lock` 并检测断线（`disconnected` → `Status::Io`）；读线程 `poll(fd, POLLIN, 50 ms)` 在 `POLLHUP/POLLERR/POLLNVAL` 且无数据或不可恢复读错误时置断开并发送一次 `Closed(Status::Io)`。
+- 打开 CH32V208 串口时后端内置健康探测与自动恢复：`tcsetattr` 后首条命令可能被固件丢弃，`open` 会以 600 ms 超时重试 `0x17` 查询 2 次；仍无应答则发送 CH9329 软复位 `0x31 CMD_SYSTEM_RESET`（`[57 AB 00 31 00 33]`），等待 USB 重枚举（节点消失后再出现，最多 10 s），重开并最多重试 5 次探测；失败返回超时。详见 §3.4。
+
+### 3.3 摄像头 / 音频（S3 / S18）
+
+- Phase 0 未实现 AVFoundation / CoreAudio 后端，仅完成 `video`、`audio` crate 的纯逻辑与 Fake 测试。
+- **待验证**：AVFoundation 设备发现与 VID/PID 映射、摄像头/麦克风 TCC 权限提示与拒绝降级、`Info.plist` 的 `NSCameraUsageDescription` / `NSMicrophoneUsageDescription`。
+
+### 3.4 KVM-GO 真机实测（2026-12-16，macOS arm64）
+
+硬件与枚举：
+
+| 项目 | 实测值 |
+|---|---|
+| 视频/复合设备 | `345F:2132`，厂商 `MACROSILICON`，名称随接入端口显示 `"USB2 Video"`（经 USB2 Hub，location `01140000`）或 `"USB3 Video"`（直连端口，location `01200000`；当前 `@00200000`，序列号 `20210623`） |
+| 视频 HID 接口 | primary usage page `0xFF00`、usage `0x0001`；`--hardware` 时 8 个 HID 设备中过滤出 1 个相关接口，locator `345f:2132@00200000` |
+| HID ReportDescriptor | `0600ff0901a1018501150026ff00750895080901b1028502150026ff007508953f0901b1028503150026ff00750896ff0f0901b102c0` → Feature report ID **1/2/3**，总长（含 report ID）**9/64/4096** 字节；**没有 report ID 0**；`MaxFeatureReportSize=4096` |
+| 控制/串口设备 | `1A86:FE0C`，厂商 `wch.cn`，`"Openterface Host"`，CH32V208，location `00120000`，USB Address 3；新固件（序列号 `02615C0D1101`）为 6 接口复合设备：IF0 CDC Control（ep 0x81）、IF1 CDC Data（ep 0x05 OUT maxp 16 / ep 0x83 IN maxp 64）、IF2/3 Host CDC-ECM（`en13`，MAC `02:61:5c:0d:11:01`；当前拿到链路本地 `169.254.x.x`，`ping 192.168.30.3` 不通，待单独排查）、IF4/5 Target CDC-ECM（ep 0x07 / ep 0x87）；旧固件为 4 接口 |
+| 串口节点 | `/dev/cu.usbmodem02615C0D11011`、`/dev/tty.usbmodem02615C0D11011`（旧固件 `/dev/cu.usbmodem1201`） |
+| 代际/芯片识别 | generation `kvm-go-gen3`，video chip `MS2130S`，serial chip `CH32V208`；profile `ms2130s-video`（proto `MS21XX_REGISTER`，caps `0x1b80`）与 `kvm-go-gen3`（proto 串口，caps `0x1fff`，9600） |
+| 寄存器映射 | hdmi `0xFA8D`，firmware `0x1FDC..0x1FDF`，width `0x1CFC/0x1CFD`，height `0x1CFE/0x1CFF`，fps `0x1D02/0x1D03`，pclk `0x1D00/0x1D01`，gpio0 `0xDF00`，spdifout `0xDF01` |
+
+**HID 关键发现：Core 固定尝试序列与 macOS IOKit 描述符不匹配**
+
+- Core `video_chip_controller.c` 对 MS2130S 的读取/写入尝试固定为：`(report_id=0x01, len=11)` → `(0x00, 11)` → `(0x00, 65)`（源自 Linux/Windows 传输层）。
+- 在 macOS IOKit 上 `IOHIDDeviceSetReport/GetReport` 需要报告长度与设备的 ReportDescriptor 一致。KVM-GO 的描述符只有 ID 1/2/3（总长 9/64/4096），不存在 report ID 0。
+- 实测故障：首次运行 `--hardware` 时，第 1 条 11 字节 ID 1 请求侥幸 `send=ok get=ok n=11 value=0xff`；紧接着 Core 回退到 report ID 0 的请求后，设备开始持续返回 `kIOReturnNotResponding (0xE00002ED)`；此后所有 HID 读（包括重开 session）全部 io error。`libusb_reset_device` 与 USB Hub 端口断电再上电均未能让 MS2130S 恢复（端口停在 `conn=1 en=0`），必须**物理拔插重新上电**。结论：不能向该设备发送描述符之外的畸形 feature report / 未知 report ID。
+- 官方 macOS 应用（`TechxArtisanStudio/Openterface_MacOS`）的做法可佐证：其 HID 测试使用 9 字节 report `[0x01, 0xB5, hi, lo, 0, 0, 0, 0, 0]`，report ID 1；MS2130S 解析同样取索引 4 的字节（`[reportID=0x01, cmd, addrHi, addrLo, data, ...]`）。
+- 修复（`crates/platform/src/macos.rs`）：创建 HID 会话时读取 `ReportDescriptor` 并解析每个 report ID 的 Feature 报告总长；发送前把 Core 的请求裁剪/补零到描述符长度（KVM-GO ID 1：11 → 9 字节），对描述符中不存在的 report ID 直接返回 `Status::InvalidArgument`，**不调用 IOKit**；`get_feature_report` 同样按描述符长度限制。修复后真机 `raw read 0xFA8D`：`report_id=0x01 len=11` 归一化为 9 字节后 `send=ok get=ok n=9 value=0xff`，ID 0 的两条回退请求在平台层被拒绝（`invalid argument`），不再触达设备。
+- 风险：该归一化基于运行时解析的 ReportDescriptor，对其它代际/固件同样生效；若未来设备把 protocol 数据放在超过描述符长度的位置，需要重新评估。Core 侧后续最好增加基于 HID 描述符/平台能力的长度协商，而不是固定 11/65 字节。
+
+**HID 真机读数（修复后，KVM-GO）**
+
+| 项目 | 实测值 |
+|---|---|
+| HDMI 状态 `0xFA8D` | `0xFF`，`connected=true` |
+| 固件 `0x1FDC..0x1FDF` | `[0x19, 0x05, 0x16, 0x0A]` → `25.05.22.10`，code `25052210` |
+| 输入时序 | 2560x1440 @ 59.970 fps，pixel clock 241690 kHz（raw fps=5997，pclk=24169，高字节/低字节分别读取后合成；1080p 输入时曾测得 1920x1080@59.980 / 148490 kHz） |
+| SPDIFOUT `0xDF01` | `0xFF` |
+| VideoStatusPoller | `connected=true 1920x1080 @ 59.980 fps, pixel clock 148490 kHz` |
+| HID 路径 USB 模式 | `target` |
+
+**串口真机结果与固件缺陷根因**
+
+- 首次接入（HID 尚未被畸形报告打挂前）运行 `--hardware`：串口全部通过 —— `serial.open` 成功；`0x17 QUERY` 发送 `tx=[57 AB 00 17 05 00 00 00 00 03 21]`，收到 `rx=[57 AB 00 97 01 01 9B]`，`status=0x01` → `mode=target`；Core `UsbModeEndpoint`（CH32V208 provider）同样返回 `target`。
+- 之后串口进入静默：`open`/`write` 成功，但 `0x17`、`0x01 GET_HID_INFO`、`0x08 GET_PARA_CFG` 均超时无返回。已排除：9600/115200 与 DTR/RTS 四组合（cu/tty）、`libusb_reset_device(1a86:fe0c)`、libusb 直连 bulk OUT 0x05 / IN 0x83（OUT ACK、IN 超时）、直接 `SET_LINE_CODING`(9600/115200/57600/230400)+`SET_CONTROL_LINE_STATE`、tty 与 libusb 写 261/300/4096 字节零填充、RTS 拉低 4s/5s 硬件复位、整组 Hub 断电。期间 ECM `en13` 存活、`ping 192.168.30.3` 通，说明 MCU/USB 栈未死，仅 CDC-ACM 协议应答通道停摆。
+- **根因定位（对照官方固件 `TechxArtisanStudio/Openterface_KM`）**：
+  1. `peripheral_main.c` 启动时 `CH9329_Cmd_GetInfo_Reply(00)` 会把一条 14 字节 `GET_INFO` 启动帧排入响应队列；`km_km_ring.c` 的 `USB_SendFromQueues()` 在 `USBD_Endp3_Busy` 置位时停止发送。
+  2. `km_usb_prop.c` 的 `USBD_Status_In()` 处理 `CDC_SET_LINE_CODING`（主机 `tcsetattr` 触发）时执行 `_ClearDTOG_TX(ENDP3); SetEPTxStatus(ENDP3, EP_TX_NAK)`，取消已挂起的 EP3 IN 传输，但**不产生完成中断、也不清 `USBD_Endp3_Busy`**（该标志只在 `EP3_IN_Callback()` 清零）。于是响应队列永久卡住，任何 CH9329 应答都发不出去。只有 `USBD_Reset()` 会清 `USBD_Endp3_Busy`。
+  3. `0x31 CMD_SYSTEM_RESET` 在固件 `CH9329_DispatchCommand` 中真实存在：先回状态再 `NVIC_SystemReset()`（BLE 模式延迟 500 ms）。发送 `[57 AB 00 31 00 33]` 后 USB 重枚举（`ioreg sessionID` 变化，`/dev/cu.usbmodem1201` 消失约 3–5 s 后重建），`USBD_Reset()` 清忙标志，重启后 `Main_Circulation` 重新发出启动 `GET_INFO` 帧，`0x17` 恢复应答。实测 libusb 冷探针：复位后初始排空 28 字节即两条启动帧（`57 AB 00 81 08 01 00 00 06 00 00 00 00 92` 与 `... 01 01 ... 93`），随后 `0x17` 得 `57 AB 00 97 01 01 9B`。
+  4. 次生现象：即使 EP3 未卡死，macOS tty 在 `tcsetattr` 后**首条 `0x17` 常被丢弃**（`UART2_USB_Init`/`SET_LINE_CODING` 重置队列时序），需重试；刚软复位后首次 `0x17` 可能返回 `status=0x00`（host），紧接着再查即为 `0x01`（target）。此外偶发应答重复两帧，解析器按首帧处理。
+- 上游先例 `curtisgalloway/panio#238` / PR #275（同款 `1a86:fe0c` 静默、261 字节零填充）与本机现象一致，但本机证明零填充并非恢复关键（加重试后去掉填充仍稳定通过），且 raw libusb claim 会干扰 macOS `AppleUSBACMData` 状态（先 raw 后 tty 查询 3 次仅 1 次成功），故最终采用纯 tty 方案。
+- 供电拓扑：`1A40:0101`（`"USB2.0 HUB"`）`wHubCharacteristics=0x00E0`（ganged 联动供电，不支持按口断电）；整组 `CLEAR_FEATURE(PORT_POWER)` 断电 2 s 再上电曾导致 CH32V208 掉线且不重枚举，需避免。
+- macOS 后端实现（`crates/platform/src/macos.rs`）：`MacSerialBackend::open` 打开后先 `probe_ch32v208_with_retries(fd, 2)`（600 ms 超时、间隔 150 ms，按帧解析 `57 AB` 头/长度/校验和，跳过启动帧与噪声）；失败则写 `0x31` 软复位、关闭 fd、`wait_for_serial_node`（最多等节点消失 2 s，再等重建最多 10 s）、重开并重试 5 次；成功才保留 fd。已删除旧 `SERIAL_PARSER_RESYNC_BYTES`/261 字节零填充及 `rusb` 依赖。
+- **固件修复与验证（2026-12-16，KVM-GO / `Openterface_KM` mode 7）**：在本地固件中修复三处缺陷并烧录真机验证：
+  1. 新增 `USBD_EP3_AbortTx(tx_status)`，在重写 EP3 TX 状态（NAK/DIS）放弃传输时同步清 `USBD_Endp3_Busy=0` 与 `Uart.USB_Up_IngFlag=0`，应用于 `USBD_SetConfiguration`、`USBD_Status_In` 的 `SET_LINE_CODING` 分支、纯 ECM 桥接 `SET_INTERFACE`。
+  2. `USBD_Data_Setup()` 的 line coding 条件修正为 `HasHostCdcAcm() || (!HasHostCdcEcm() && !HasHostCdcNcm())`（`f0ca441` 之后条件在 ACM+ECM 模式下误拒 `GET/SET_LINE_CODING`，导致 EP0 STALL；修复后 libusb `SET_LINE_CODING IF0=7`、`GET_LINE_CODING` 返回 7 字节）。
+  3. `USBD_Reset()` 的 EP5 初始化条件 `#ifndef USB_WORK_MODE_BRIDGE_NCM` 恒假（模式宏始终有定义），导致 mode 7 下 EP5 RX 永久 DISABLED、bulk OUT 返回 `PIPE`；改为 `#if !USB_WORK_MODE_BRIDGE_NCM` 后 EP5 正常（`GET_STATUS(0x05)` 返回 2 字节，bulk OUT 11 字节收到 14 字节应答）。
+- 新固件真机验证：串口节点 `/dev/cu.usbmodem02615C0D11011`，连续 3 次 `./target/debug/openterface --hardware --serial-path /dev/cu.usbmodem02615C0D11011` 全部 **29 passed, 0 failed (PASS)**（elapsed 4.3–5.3 s），`serial.open` 直接成功、`serial.usb_switch_query: rx=[57 ab 00 97 01 01 9b] status=0x01 mode=target`，不再需要 `0x31` 软复位恢复；macOS 后端仍保留探测重试/软复位以兼容旧固件。新固件 USB 描述符为 6 接口（IF0/1 ACM、IF2/3 Host ECM、IF4/5 Target ECM），ECM `en13` 当前为链路本地 `169.254.x.x`、`ping 192.168.30.3` 不通，属单独问题待查。
+- `--hardware` 真机命令（macOS）：`cargo run -p openterface-app -- --hardware [--serial-path <device>] [--json]`；只做只读查询（`0x17 QUERY`），不会切换 USB 模式。
+- 注意：Chrome 等浏览器/串口工具若占用 `Openterface Host` 的串口会导致打开失败。
+
+### 3.5 Phase 1 串口链路与输入包（2026-12-16，macOS）
+
+macOS 串口后端（`crates/platform/src/macos.rs`）重构：
+
+- **读线程 + 聚合**：`MacSerialContext` 持 `fd`、后台 `SerialReader`（`poll(fd, POLLIN, 50 ms)` + 非阻塞 `read`，经 `mpsc::channel<ReadEvent>` 发送 `Data`/`Closed`）、`pending`、`read_timeout`（1500 ms）、`write_lock: Mutex<()>`、`disconnected` 原子标志。`read` 先 `recv_timeout(read_timeout)` 取首块，再以 `SERIAL_FRAME_IDLE=60 ms` 聚合并取 `pending`；空读返回 `Timeout`。读线程遇 `POLLHUP/POLLERR/POLLNVAL` 且无数据或不可恢复读错误时置断开并只发送一次 `Closed(Status::Io)`。
+- **写串行化与断线检测**：`write` 先检查 `disconnected()`（断开直接 `Status::Io`），持 `write_lock` 循环写并检查断线；`close`/`destroy_context` 用原子 stop + join 停线程后关 fd。上下文不再需要 `unsafe impl Send`。
+- **DTR 与错误映射**：`set_dtr(fd, asserted)` 用 `TIOCMBIC/TIOCMBIS`；打开前后清 DTR；打开错误按 errno 映射为 `NotFound`/`Busy`/`Timeout`/`Io`；波特率表支持 1200..230400，`resolve_baudrate` 优先 device hint（若受支持）→ 芯片默认（CH32V208 115200 / CH9329 9600）→ 9600。
+- **真机 115200 验证**：`SerialSession` 对 CH32V208 固定 115200 打开，KVM-GO（固件 25.05.22.10）下成功 `GET_INFO`（version 0x01、target_connected=false、indicators=0x00）、`0x17` 查询 target、发送 14 字节全零 key-release 键盘报告后再次 `GET_INFO` 仍正常；同时原 `--hardware` 以 profile hint 9600 的原始 transport 检查也保持通过。
+
+Core mock 与 `kvm::serial::SerialSession`：
+
+- `MockSerialBackend` 新增 `MockSerialContext { baudrate }`、`open_status`、`disconnected`、`writes`、`device_baudrate`/`configured_baudrate`、`target_connected`、`indicators`、`info_version`；按帧自动回复 `GET_INFO(0x01→0x81)`、`GET_PARA_CFG(0x08→0x88)`、`SET_PARA_CFG(0x09→0x89)`、`CMD_RESET(0x0F→0x8F)`、`0x17→0x97` 与键鼠/媒体命令 ACK（`cmd|0x80 [0]`）；`SET_PARA_CFG` 暂存新波特率，`CMD_RESET` 生效；波特率失配时忽略写入；`read` 为 FIFO 流读取，断开/未开/空分别返回 `Io`/`Uninitialized`/`Timeout`。
+- `SerialSession`：VID/PID 识别 CH32V208（`1A86:FE0C`）与 CH9329（`1A86:7523`）；CH9329 按 `ch9329_probe_candidates`（hint 为 9600/115200 则优先 hint，否则先 9600，再试另一档）逐个 `init_serial`+`open`+`GET_PARA_CFG`+`GET_INFO` 探测，端口级错误（`NotFound`/`AccessDenied`）立即返回，`Timeout`/`Protocol` 重试下一档；CH32V208 强制 115200；`set_baudrate` 仅 CH9329 支持 9600/115200（`SET_PARA_CFG(mode=0x02)` → 50 ms → `CMD_RESET` → 关闭并按目标波特率重开 → `GET_PARA_CFG` 校验），CH32V208 仅接受当前 115200；`usb_mode`/`set_usb_mode` 走 `0x17` 并解析 7 字节应答；`send_packet` 严格校验头/长度/校验和后原样发送；`SerialError` 映射 `NotFound/AccessDenied/Timeout/Io/Unsupported/Protocol/NotOpen`。CH9329 无真机，仅 mock + QT 协议参考验证。
+- 输入包与 fixtures：`crates/input/src/media.rs` 新增 `MediaState`/`AppleFnState` 与 `build_media`/`build_apple_fn` 封装，`KeyboardState` 增加 `press_char_with_flags`/`release_char_with_flags`/`press_named_with_flags`/`release_named_with_flags`；仓库根 `tests/fixtures/input_golden.json`（13 键盘含 workaround、2 press-release、6 相对鼠标、3 绝对鼠标、3 媒体、5 Apple Fn）与 `protocol_golden.json`（8 请求帧含 SET_PARA_CFG 9600/115200、12 应答帧含坏校验键盘帧）。旧 QT 仓库缺少计划中提及的 `tst_input_adapter.cpp`/`tst_protocol_adapter.cpp`/`tst_script_packets.cpp`，fixture 由 Core `input_test.c` 参考向量与 Rust/Core 构建器逐字节对齐生成，所有帧测试都验证 checksum 仅追加一次并通过 Core 严格解析（坏校验帧除外）。
+- 解析器边界测试：短于 5 字节头保留、逐字节分片、粘包中夹坏校验帧仍继续出帧、垃圾前缀/尾随 `0x57`、最大长度字段 `0xFF`（261 字节总长）完整缓冲后出帧、声明长度大于已收数据时不提前出帧。
+
+`--hardware` 集成与验证结果：
+
+- `crates/app/src/hardware.rs` 在原有串口检查（`serial.open`、`serial.usb_switch_query`、`serial.usb_mode`、`serial.close`）之后新增 `run_serial_session_checks`，依次记录 `serial.session_open`、`serial.session_info`、`serial.session_usb_mode`、`serial.session_input_write`、`serial.session_close`，报告新增 `serial_session` JSON 字段与文本行。`serial.session_input_write` 发送 `build_keyboard(0, &[], 0)` 全零键盘报告（释放所有键、不会输入任何字符）后再次 `GET_INFO` 确认链路存活。
+- KVM-GO 真机（`/dev/cu.usbmodem02615C0D11011`）连续 3 次：`34 passed, 0 failed (PASS)`，elapsed 5302–5528 ms；`serial session: chip=CH32V208 baudrate=115200 version=0x01 target_connected=false indicators=0x00 usb_mode=target input_write=true`。
+- 测试总计：`cargo test --workspace` **127 passed / 0 failed**（app 15、audio 18、core 27、input 20、kvm 21、platform 19、video 7）；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+
+## 4. Spike 结论清单（P0 相关项）
+
+| 编号 | 待验证项 | 当前状态 | 结论 / 风险 / 替代方案 |
+|---|---|---|---|
+| S1 | Windows HID feature report 实现选型 | 待验证（无 Windows 主机） | 计划按旧实现用 `windows-sys`：`CreateFileW(GENERIC_READ, FILE_FLAG_OVERLAPPED)` + `HidD_SetFeature/GetFeature`，失败回退 report id 0/1；风险是 `hidapi` 不满足只读+OVERLAPPED，替代即直接 `windows-sys` |
+| S2 | macOS CH340/CH9329 驱动与 `/dev/cu.*` 命名、`serialport` VID/PID | **KVM-GO 真机验证（macOS Phase 1）** | KVM-GO CH32V208 为原生 CDC-ACM，节点 `/dev/cu.usbmodem02615C0D11011`，POSIX termios 9600（原 `--hardware`）与 115200（`SerialSession`）打开/读写 `0x17`、`GET_INFO` 均正常；固件三处缺陷已修复并真机连续 3 次 `--hardware` 34 passed/0 failed；后端保留探测重试 + `0x31` 软复位重枚举以兼容旧固件（见 §3.4/§3.5）；MINI-KVM 的 CH340/CH9329 尚未验证（仅 mock + QT 协议参考） |
+| S3 | macOS 摄像头 ↔ USB VID/PID 映射、TCC 权限 | **P0 部分**：USB 枚举可用（ioreg 回退），摄像头映射未验证 | 风险：`system_profiler` 可能为空/慢；替代：IOKit 直接匹配或 AVFoundation `uniqueID`；Phase 3 真机验证 |
+| S4 | Linux 复合设备多 hidraw 节点选择与 udev 权限 | 待验证（无 Linux 主机） | 计划读 `/sys/class/hidraw/*/device/uevent` + USB interface 描述选 vendor-defined 接口；权限由 udev 规则解决 |
+| S14 | `egui/wgpu` 三平台构建与运行 | 未开始（Phase 3 才引依赖） | 风险：Linux 需要 X11/Wayland 开发库；替代：保持 `eframe` 默认特性，CI 预装依赖；Phase 3 实测 |
+| S16 | Windows WASAPI 端点匹配 Openterface 设备 | 待验证（Phase 4） | 计划 endpoint/实例 ID 或名称含 `Openterface`；本阶段 audio crate 仅完成格式协商/环形缓冲/增益淡入淡出/Fake 回环测试 |
+| S17 | Linux ALSA 设备匹配与 `audio` 组权限 | 待验证（Phase 4） | 计划 `/proc/asound/card*/usb` VID/PID + PCM 名称；Pulse/PipeWire 环境待实测 |
+| S18 | macOS CoreAudio 枚举/匹配 + 麦克风 TCC | 待验证（Phase 4） | 计划 CoreAudio HAL + 名称/IOKit 映射；拒绝授权仅音频静音，不影响视频/控制 |
+
+## 5. Phase 0 / Phase 1 验证记录（macOS）
+
+在 macOS 上执行的命令与结果：
+
+| 命令 | 结果 |
+|---|---|
+| `cargo build --workspace --all-targets` | 通过（debug） |
+| `cargo test --workspace` | **93 个测试全部通过**，0 失败（app 11+4、audio 14+4、core 3+7+8、input 12、kvm 8、platform 15、video 7） |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，无警告 |
+| `cargo run -p openterface-app -- --probe --all` | 无硬件时打印 7 个 USB 设备、匹配 0 个；接入 KVM-GO 后识别 2 个匹配设备（`345F:2132` + `1A86:FE0C`） |
+| `cargo run -p openterface-app -- --hardware` | KVM-GO 真机（修复后固件）：**29 passed, 0 failed (PASS)**，连续 3 次通过（HID 检测/寄存器/轮询/USB 模式与串口 `0x17` 全部通过，elapsed 约 4.3–5.3 s，见 §3.4） |
+| `cargo test --workspace`（Phase 1） | **127 passed / 0 failed**（app 15、audio 18、core 27、input 20、kvm 21、platform 19、video 7，含 golden fixtures、workaround/mock 串口/`SerialSession`/解析器边界） |
+| `cargo fmt --all -- --check`（Phase 1） | 通过 |
+| `cargo clippy --workspace --all-targets -- -D warnings`（Phase 1） | 通过，无警告 |
+| `./target/debug/openterface --hardware --serial-path /dev/cu.usbmodem02615C0D11011`（Phase 1） | KVM-GO 真机：**34 passed, 0 failed (PASS)**，连续 3 次通过（新增 `serial.session_open/info/usb_mode/input_write/close`；CH32V208 以 115200 打开并完成 `GET_INFO`/`0x17`/零报告写入，elapsed 5302–5528 ms，见 §3.5） |
+
+未完成 / 待后续阶段：
+
+- Windows、Linux 的 `cargo build --all-targets` 与 `cargo test` 尚未在对应主机/CI 上运行（当前仅 macOS；Windows/Linux 串口后端与 Phase 1 验证由用户在对应系统单独验证）。
+- 真机验证：KVM-GO 的 macOS HID feature 读寄存器、串口 `0x17` 查询、`GET_INFO` 及 `SerialSession` 115200 链路均已通过（Phase 0 29 项 + Phase 1 新增 5 项 = 34 项，连续 3 次 34 passed/0 failed，见 §3.4/§3.5）；CH9329（`1A86:7523`）与 Mini-KVM / V3 设备无真机，仅 mock/单元/集成覆盖；Windows/Linux 真机输入验证待做。
+- CI workflow（`.github/workflows/ci.yml`）按计划在 Phase 7 落地；建议提前补齐三平台构建以尽早关闭 S1/S4 等平台差异项。

@@ -1,0 +1,16 @@
+[package]
+name = "openterface-kvm"
+description = "KVM session orchestration: state machine, discovery, chip/serial/video/audio wiring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+openterface-core.workspace = true
+openterface-input.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

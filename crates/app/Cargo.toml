@@ -1,0 +1,19 @@
+[package]
+name = "openterface-app"
+description = "Openterface KVM host application and diagnostic CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "openterface"
+path = "src/main.rs"
+
+[dependencies]
+openterface-core.workspace = true
+openterface-platform.workspace = true
+openterface-kvm.workspace = true
+serde.workspace = true
+serde_json.workspace = true

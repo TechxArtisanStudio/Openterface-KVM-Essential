@@ -1,0 +1,15 @@
+[package]
+name = "openterface-core"
+description = "Safe wrappers, backend bridging and device helpers for Openterface_Core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+openterface-core-sys.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

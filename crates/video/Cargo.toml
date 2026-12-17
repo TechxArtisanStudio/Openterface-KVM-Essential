@@ -1,0 +1,11 @@
+[package]
+name = "openterface-video"
+description = "Video format negotiation, frame pipeline and source abstraction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true

@@ -1,0 +1,633 @@
+//! Serial transport session for the KVM control link.
+//!
+//! Phase 1 macOS/CH9329/CH32V208 implementation:
+//! - chip identification from USB VID/PID (`SerialChipKind::from_vid_pid`)
+//! - CH9329 baudrate probing (`9600`/`115200`) and command-based switching
+//!   (`SET_PARA_CFG` + `CMD_RESET` + reopen)
+//! - CH32V208 fixed-baudrate open (115200)
+//! - incremental receive parsing through [`StreamParser`] (garbage tolerant,
+//!   partial and sticky frames)
+//! - `GET_INFO`, `GET_PARA_CFG` and `0x17` USB-switch commands
+//! - open error mapping (not found / busy-permission / timeout / IO)
+
+use std::time::Duration;
+
+use openterface_core::protocol::{
+    build_usb_switch_packet, parse_usb_switch_response, usb_switch_request,
+};
+use openterface_core::stream::{Frame, StreamParser};
+use openterface_core::{CoreError, DeviceInfo, SerialChipKind, SerialTransport, Status, UsbMode};
+use openterface_input::KeyboardState;
+use thiserror::Error;
+
+/// CH9329 `GET_INFO` request (`0x01`).
+pub const CMD_GET_INFO: [u8; 6] = [0x57, 0xAB, 0x00, 0x01, 0x00, 0x03];
+/// CH9329 `GET_PARA_CFG` request (`0x08`).
+pub const CMD_GET_PARA_CFG: [u8; 6] = [0x57, 0xAB, 0x00, 0x08, 0x00, 0x0A];
+/// CH9329 `CMD_RESET` request (`0x0F`).
+pub const CMD_RESET: [u8; 6] = [0x57, 0xAB, 0x00, 0x0F, 0x00, 0x11];
+
+const RESP_GET_INFO: u8 = 0x81;
+const RESP_GET_PARA_CFG: u8 = 0x88;
+const RESP_SET_PARA_CFG: u8 = 0x89;
+const RESP_RESET: u8 = 0x8F;
+const RESP_USB_SWITCH: u8 = 0x97;
+
+const BAUDRATE_LOW: u32 = 9600;
+const BAUDRATE_HIGH: u32 = 115200;
+/// CH32V208 CH9329-compatible link baudrate (fixed).
+pub const CH32V208_BAUDRATE: u32 = BAUDRATE_HIGH;
+
+const USB_SWITCH_RESPONSE_SIZE: usize = 7;
+const SET_PARA_CFG_FLASH_DELAY: Duration = Duration::from_millis(50);
+
+const SET_PARA_CFG_PREFIX_9600: [u8; 12] = [
+    0x57, 0xAB, 0x00, 0x09, 0x32, 0x00, 0x80, 0x00, 0x00, 0x00, 0x25, 0x80,
+];
+const SET_PARA_CFG_PREFIX_115200: [u8; 12] = [
+    0x57, 0xAB, 0x00, 0x09, 0x32, 0x00, 0x80, 0x00, 0x00, 0x01, 0xC2, 0x00,
+];
+/// Remaining 43 payload bytes after the 12-byte prefix (payload total 50).
+const SET_PARA_CFG_MID: [u8; 43] = [
+    0x08, 0x00, 0x00, 0x03, 0x86, 0x1A, 0x29, 0xE1, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0D, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, // 21 bytes
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 32
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 43
+];
+
+/// Errors surfaced by [`SerialSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SerialError {
+    #[error("serial port not found")]
+    NotFound,
+    #[error("serial port busy or permission denied")]
+    AccessDenied,
+    #[error("serial response timed out")]
+    Timeout,
+    #[error("serial I/O error: {0}")]
+    Io(String),
+    #[error("unsupported operation: {0}")]
+    Unsupported(String),
+    #[error("serial protocol error: {0}")]
+    Protocol(String),
+    #[error("serial session is not open")]
+    NotOpen,
+}
+
+impl SerialError {
+    /// Map a Core status to a session error.
+    pub fn from_status(status: Status) -> Self {
+        match status {
+            Status::NotFound => SerialError::NotFound,
+            Status::Busy => SerialError::AccessDenied,
+            Status::Timeout => SerialError::Timeout,
+            Status::NotSupported => SerialError::Unsupported("not supported".into()),
+            Status::Io => SerialError::Io("io error".into()),
+            Status::Uninitialized => SerialError::NotOpen,
+            Status::InvalidArgument => SerialError::Protocol("invalid argument".into()),
+            Status::Ok => SerialError::Io("unexpected ok status".into()),
+            Status::Unknown(code) => SerialError::Io(format!("unknown status {code}")),
+        }
+    }
+}
+
+impl From<CoreError> for SerialError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::Status(status) => SerialError::from_status(status),
+            CoreError::InvalidArgument(message) => SerialError::Protocol(message),
+            CoreError::Ffi(message) => SerialError::Io(format!("ffi: {message}")),
+        }
+    }
+}
+
+/// Decoded `GET_INFO` (`0x81`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChipInfo {
+    /// Firmware version byte.
+    pub version: u8,
+    /// Target USB port is enumerated/connected.
+    pub target_connected: bool,
+    /// Lock LED bitmap (bit0 Num, bit1 Caps, bit2 Scroll).
+    pub indicators: u8,
+}
+
+/// Decoded `GET_PARA_CFG` (`0x88`) payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParamConfig {
+    /// Operating mode byte.
+    pub mode: u8,
+    /// Configured baudrate (big-endian on the wire).
+    pub baudrate: u32,
+}
+
+/// Active serial control session bound to one device.
+#[derive(Debug)]
+pub struct SerialSession {
+    device: DeviceInfo,
+    chip: SerialChipKind,
+    baudrate: u32,
+    transport: Option<SerialTransport>,
+    parser: StreamParser,
+    info: Option<ChipInfo>,
+}
+
+impl SerialSession {
+    /// Open a serial session for `device`, identifying the chip by VID/PID.
+    ///
+    /// - CH32V208: opens at the fixed 115200 baudrate (platform open performs
+    ///   the firmware probe/reset recovery).
+    /// - CH9329 (and unknown serial chips): probes 9600/115200 starting from
+    ///   the device hint with `GET_PARA_CFG`, then opens at the responsive
+    ///   rate.
+    pub fn open(device: &DeviceInfo) -> Result<Self, SerialError> {
+        let chip = SerialChipKind::from_vid_pid(device.vendor_id(), device.product_id());
+        match chip {
+            SerialChipKind::Ch32v208 => Self::open_ch32v208(device),
+            SerialChipKind::Ch9329 | SerialChipKind::Unknown => Self::open_ch9329(device, chip),
+        }
+    }
+
+    fn open_ch32v208(device: &DeviceInfo) -> Result<Self, SerialError> {
+        let chip = SerialChipKind::Ch32v208;
+        let mut open_device = device.clone();
+        open_device.set_default_baudrate(CH32V208_BAUDRATE);
+        let mut transport = SerialTransport::init_serial(&open_device)?;
+        transport.open()?;
+        let mut session = Self {
+            device: open_device,
+            chip,
+            baudrate: CH32V208_BAUDRATE,
+            transport: Some(transport),
+            parser: StreamParser::new(),
+            info: None,
+        };
+        let info = session.get_info()?;
+        session.info = Some(info);
+        Ok(session)
+    }
+
+    fn open_ch9329(device: &DeviceInfo, chip: SerialChipKind) -> Result<Self, SerialError> {
+        let candidates = ch9329_probe_candidates(device);
+        let mut last_error: Option<SerialError> = None;
+        for baudrate in candidates {
+            let mut candidate_device = device.clone();
+            candidate_device.set_default_baudrate(baudrate);
+            let mut transport = match SerialTransport::init_serial(&candidate_device) {
+                Ok(transport) => transport,
+                Err(error) => {
+                    let error = SerialError::from(error);
+                    if is_port_level_error(&error) {
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            if let Err(error) = transport.open() {
+                let error = SerialError::from(error);
+                // Busy/permission/not-found cannot be fixed by another baudrate.
+                if is_port_level_error(&error) {
+                    return Err(error);
+                }
+                last_error = Some(error);
+                continue;
+            }
+            let mut session = Self {
+                device: candidate_device,
+                chip,
+                baudrate,
+                transport: Some(transport),
+                parser: StreamParser::new(),
+                info: None,
+            };
+            match session.query_para_config() {
+                Ok(_config) => {
+                    // Confirm the link with GET_INFO before accepting this rate.
+                    match session.get_info() {
+                        Ok(info) => {
+                            session.info = Some(info);
+                            return Ok(session);
+                        }
+                        Err(error) => {
+                            last_error = Some(error);
+                        }
+                    }
+                }
+                Err(error) if is_probe_retryable(&error) => {
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+            // Dropping `session` closes the transport before trying the next rate.
+        }
+        Err(last_error.unwrap_or(SerialError::Timeout))
+    }
+
+    pub fn chip(&self) -> SerialChipKind {
+        self.chip
+    }
+
+    pub fn baudrate(&self) -> u32 {
+        self.baudrate
+    }
+
+    pub fn info(&self) -> Option<ChipInfo> {
+        self.info
+    }
+
+    pub fn device(&self) -> &DeviceInfo {
+        &self.device
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.transport
+            .as_ref()
+            .is_some_and(SerialTransport::is_open)
+    }
+
+    /// Close the underlying transport. Safe to call when already closed.
+    pub fn close(&mut self) -> Result<(), SerialError> {
+        if let Some(mut transport) = self.transport.take() {
+            transport.close()?;
+        }
+        self.parser = StreamParser::new();
+        Ok(())
+    }
+
+    /// Write raw bytes to the serial transport (used for complete packets).
+    pub fn write(&mut self, data: &[u8]) -> Result<(), SerialError> {
+        let transport = self.transport.as_mut().ok_or(SerialError::NotOpen)?;
+        transport.write(data).map_err(SerialError::from)
+    }
+
+    /// Send one complete CH9329 packet verbatim without re-appending a checksum.
+    ///
+    /// Rejects packets whose header, declared length or checksum is invalid so
+    /// a checksum is never applied twice.
+    pub fn send_packet(&mut self, packet: &[u8]) -> Result<(), SerialError> {
+        if packet.len() < 6 || packet[0] != 0x57 || packet[1] != 0xAB {
+            return Err(SerialError::Protocol("not a CH9329 packet".into()));
+        }
+        let declared = 5 + usize::from(packet[4]) + 1;
+        if packet.len() != declared {
+            return Err(SerialError::Protocol(format!(
+                "packet length {} does not match declared {}",
+                packet.len(),
+                declared
+            )));
+        }
+        let calculated = ch9329_checksum(&packet[..packet.len() - 1]);
+        if calculated != packet[packet.len() - 1] {
+            return Err(SerialError::Protocol(format!(
+                "checksum mismatch: expected 0x{calculated:02x}"
+            )));
+        }
+        self.write(packet)
+    }
+
+    /// Send the current keyboard state as a complete golden packet.
+    pub fn send_keyboard_state(
+        &mut self,
+        keyboard: &KeyboardState,
+        flags: u8,
+    ) -> Result<(), SerialError> {
+        let packet = keyboard.packet(flags)?;
+        self.send_packet(&packet)
+    }
+
+    /// Read the next framed packet, waiting up to the backend read timeout.
+    pub fn read_frame(&mut self) -> Result<Option<Frame>, SerialError> {
+        if let Some(frame) = self.parser.next_frame() {
+            return Ok(Some(frame));
+        }
+        let transport = self.transport.as_mut().ok_or(SerialError::NotOpen)?;
+        let mut buffer = [0u8; 256];
+        loop {
+            match transport.read(&mut buffer) {
+                Ok(0) => return Ok(None),
+                Ok(count) => {
+                    self.parser.push(&buffer[..count]);
+                    if let Some(frame) = self.parser.next_frame() {
+                        return Ok(Some(frame));
+                    }
+                }
+                Err(CoreError::Status(Status::Timeout)) => return Ok(None),
+                Err(error) => return Err(SerialError::from(error)),
+            }
+        }
+    }
+
+    /// Wait for a valid frame whose command byte matches `expected_cmd`.
+    ///
+    /// Unrelated frames (boot `GET_INFO`, acks) and corrupted frames are
+    /// skipped; `Ok(None)` means the read timed out first.
+    fn wait_for_cmd(&mut self, expected_cmd: u8) -> Result<Option<Frame>, SerialError> {
+        loop {
+            match self.read_frame()? {
+                Some(frame) => {
+                    if frame.packet.header[3] != expected_cmd || !frame.is_valid() {
+                        continue;
+                    }
+                    return Ok(Some(frame));
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Send `CMD_GET_INFO` and decode the `0x81` reply.
+    pub fn get_info(&mut self) -> Result<ChipInfo, SerialError> {
+        self.write(&CMD_GET_INFO)?;
+        let frame = self
+            .wait_for_cmd(RESP_GET_INFO)?
+            .ok_or(SerialError::Timeout)?;
+        let data = &frame.packet.data;
+        if data.len() < 3 {
+            return Err(SerialError::Protocol(format!(
+                "short GET_INFO reply: {} payload bytes",
+                data.len()
+            )));
+        }
+        Ok(ChipInfo {
+            version: data[0],
+            target_connected: data[1] == 0x01,
+            indicators: data[2],
+        })
+    }
+
+    /// Send `CMD_GET_PARA_CFG` and decode the `0x88` reply.
+    pub fn query_para_config(&mut self) -> Result<ParamConfig, SerialError> {
+        self.write(&CMD_GET_PARA_CFG)?;
+        let frame = self
+            .wait_for_cmd(RESP_GET_PARA_CFG)?
+            .ok_or(SerialError::Timeout)?;
+        let data = &frame.packet.data;
+        if data.len() < 7 {
+            return Err(SerialError::Protocol(format!(
+                "short GET_PARA_CFG reply: {} payload bytes",
+                data.len()
+            )));
+        }
+        let baudrate = u32::from_be_bytes([data[3], data[4], data[5], data[6]]);
+        Ok(ParamConfig {
+            mode: data[0],
+            baudrate,
+        })
+    }
+
+    /// Switch the CH9329 baudrate via `SET_PARA_CFG` + `CMD_RESET`, then
+    /// reopen the transport at `target` and verify with `GET_PARA_CFG`.
+    ///
+    /// CH32V208 has a fixed baudrate; only the current rate is accepted.
+    pub fn set_baudrate(&mut self, target: u32) -> Result<(), SerialError> {
+        if self.chip == SerialChipKind::Ch32v208 {
+            if target == self.baudrate {
+                return Ok(());
+            }
+            return Err(SerialError::Unsupported(format!(
+                "CH32V208 baudrate is fixed at {}",
+                self.baudrate
+            )));
+        }
+        if target != BAUDRATE_LOW && target != BAUDRATE_HIGH {
+            return Err(SerialError::Unsupported(format!(
+                "unsupported CH9329 baudrate {target}"
+            )));
+        }
+        if target == self.baudrate {
+            return Ok(());
+        }
+        if !self.is_open() {
+            return Err(SerialError::NotOpen);
+        }
+
+        let config = build_set_para_cfg(target, 0x02)?;
+        self.write(&config)?;
+        let reply = self
+            .wait_for_cmd(RESP_SET_PARA_CFG)?
+            .ok_or(SerialError::Timeout)?;
+        check_command_status(&reply)?;
+
+        // Let the chip finish its flash write before asking it to reset.
+        std::thread::sleep(SET_PARA_CFG_FLASH_DELAY);
+        self.write(&CMD_RESET)?;
+        let reply = self.wait_for_cmd(RESP_RESET)?.ok_or(SerialError::Timeout)?;
+        check_command_status(&reply)?;
+
+        self.close()?;
+        let mut next_device = self.device.clone();
+        next_device.set_default_baudrate(target);
+        let mut transport = SerialTransport::init_serial(&next_device)?;
+        transport.open()?;
+        self.device = next_device;
+        self.baudrate = target;
+        self.transport = Some(transport);
+        self.parser = StreamParser::new();
+
+        let verified = self.query_para_config()?;
+        if verified.baudrate != target {
+            return Err(SerialError::Protocol(format!(
+                "device reports baudrate {} after switching to {target}",
+                verified.baudrate
+            )));
+        }
+        Ok(())
+    }
+
+    /// Query the current USB role through the `0x17` command (CH32V208).
+    pub fn usb_mode(&mut self) -> Result<UsbMode, SerialError> {
+        self.usb_switch(usb_switch_request::QUERY)
+    }
+
+    /// Request a USB role switch and return the role reported in the reply.
+    pub fn set_usb_mode(&mut self, mode: UsbMode) -> Result<UsbMode, SerialError> {
+        let request_type = match mode {
+            UsbMode::Target => usb_switch_request::TARGET,
+            UsbMode::Host => usb_switch_request::HOST,
+            UsbMode::Unknown => {
+                return Err(SerialError::Unsupported(
+                    "cannot switch USB mode to unknown".into(),
+                ))
+            }
+        };
+        self.usb_switch(request_type)
+    }
+
+    fn usb_switch(&mut self, request_type: u8) -> Result<UsbMode, SerialError> {
+        let packet = build_usb_switch_packet(request_type)?;
+        self.write(&packet)?;
+        let frame = self
+            .wait_for_cmd(RESP_USB_SWITCH)?
+            .ok_or(SerialError::Timeout)?;
+        if frame.raw.len() < USB_SWITCH_RESPONSE_SIZE {
+            return Err(SerialError::Protocol(format!(
+                "short USB switch reply: {} bytes",
+                frame.raw.len()
+            )));
+        }
+        let status = parse_usb_switch_response(&frame.raw[..USB_SWITCH_RESPONSE_SIZE])?;
+        Ok(match status {
+            0x01 => UsbMode::Target,
+            0x00 => UsbMode::Host,
+            _ => UsbMode::Unknown,
+        })
+    }
+}
+
+fn is_port_level_error(error: &SerialError) -> bool {
+    matches!(error, SerialError::NotFound | SerialError::AccessDenied)
+}
+
+fn is_probe_retryable(error: &SerialError) -> bool {
+    matches!(error, SerialError::Timeout | SerialError::Protocol(_))
+}
+
+/// Baudrate probe order for CH9329-compatible chips: device hint if it is a
+/// supported rate, otherwise 9600, followed by the alternate rate.
+fn ch9329_probe_candidates(device: &DeviceInfo) -> Vec<u32> {
+    let hint = device.default_baudrate();
+    let first = if hint == BAUDRATE_LOW || hint == BAUDRATE_HIGH {
+        hint
+    } else {
+        BAUDRATE_LOW
+    };
+    let second = if first == BAUDRATE_LOW {
+        BAUDRATE_HIGH
+    } else {
+        BAUDRATE_LOW
+    };
+    vec![first, second]
+}
+
+fn ch9329_checksum(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0u8, |acc, &byte| acc.wrapping_add(byte))
+}
+
+/// Build the CH9329 `SET_PARA_CFG` (`0x09`) frame for `target` baudrate.
+pub fn build_set_para_cfg(target: u32, mode: u8) -> Result<Vec<u8>, SerialError> {
+    let mut frame = match target {
+        BAUDRATE_LOW => SET_PARA_CFG_PREFIX_9600.to_vec(),
+        BAUDRATE_HIGH => SET_PARA_CFG_PREFIX_115200.to_vec(),
+        other => {
+            return Err(SerialError::Unsupported(format!(
+                "unsupported CH9329 baudrate {other}"
+            )))
+        }
+    };
+    frame[5] = mode;
+    frame.extend_from_slice(&SET_PARA_CFG_MID);
+    let checksum = ch9329_checksum(&frame);
+    frame.push(checksum);
+    Ok(frame)
+}
+
+fn check_command_status(frame: &Frame) -> Result<(), SerialError> {
+    match frame.packet.data.first() {
+        Some(&0x00) => Ok(()),
+        Some(&code) => Err(SerialError::Protocol(format!(
+            "CH9329 command failed: 0x{code:02x} ({})",
+            ch9329_status_label(code)
+        ))),
+        None => Err(SerialError::Protocol(
+            "CH9329 command reply has no status byte".into(),
+        )),
+    }
+}
+
+fn ch9329_status_label(code: u8) -> &'static str {
+    match code {
+        0xE1 => "receive timeout",
+        0xE2 => "header error",
+        0xE3 => "command error",
+        0xE4 => "checksum error",
+        0xE5 => "parameter error",
+        0xE6 => "execution error",
+        _ => "unknown error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_para_cfg_frames_match_reference_prefixes() {
+        let fast = build_set_para_cfg(115200, 0x02).expect("115200 frame");
+        assert_eq!(fast.len(), 56);
+        assert_eq!(&fast[..5], &SET_PARA_CFG_PREFIX_115200[..5]);
+        assert_eq!(&fast[6..12], &SET_PARA_CFG_PREFIX_115200[6..12]);
+        assert_eq!(fast[5], 0x02);
+        assert_eq!(fast[4], 0x32);
+        assert_eq!(
+            ch9329_checksum(&fast[..55]),
+            fast[55],
+            "checksum appended exactly once"
+        );
+
+        let slow = build_set_para_cfg(9600, 0x02).expect("9600 frame");
+        assert_eq!(slow.len(), 56);
+        assert_eq!(&slow[..5], &SET_PARA_CFG_PREFIX_9600[..5]);
+        assert_eq!(&slow[6..12], &SET_PARA_CFG_PREFIX_9600[6..12]);
+        assert_eq!(slow[5], 0x02);
+        assert_eq!(ch9329_checksum(&slow[..55]), slow[55]);
+        assert_ne!(fast, slow);
+
+        assert_eq!(
+            build_set_para_cfg(38400, 0x02),
+            Err(SerialError::Unsupported(
+                "unsupported CH9329 baudrate 38400".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn request_frames_have_valid_checksums() {
+        for frame in [CMD_GET_INFO, CMD_GET_PARA_CFG, CMD_RESET] {
+            assert_eq!(&frame[..2], &[0x57, 0xAB]);
+            assert_eq!(ch9329_checksum(&frame[..5]), frame[5]);
+        }
+        assert_eq!(CMD_GET_INFO[3], 0x01);
+        assert_eq!(CMD_GET_PARA_CFG[3], 0x08);
+        assert_eq!(CMD_RESET[3], 0x0F);
+    }
+
+    #[test]
+    fn status_mapping_distinguishes_open_failures() {
+        assert_eq!(
+            SerialError::from_status(Status::NotFound),
+            SerialError::NotFound
+        );
+        assert_eq!(
+            SerialError::from_status(Status::Busy),
+            SerialError::AccessDenied
+        );
+        assert_eq!(
+            SerialError::from_status(Status::Timeout),
+            SerialError::Timeout
+        );
+        assert_eq!(
+            SerialError::from_status(Status::Uninitialized),
+            SerialError::NotOpen
+        );
+        assert!(matches!(
+            SerialError::from(CoreError::Status(Status::Io)),
+            SerialError::Io(_)
+        ));
+        assert!(matches!(
+            SerialError::from_status(Status::NotSupported),
+            SerialError::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn probe_candidates_try_both_ch9329_rates() {
+        let mut device = DeviceInfo::new();
+        device.set_vendor_product(0x1A86, 0x7523);
+        assert_eq!(ch9329_probe_candidates(&device), vec![9600, 115200]);
+        device.set_default_baudrate(115200);
+        assert_eq!(ch9329_probe_candidates(&device), vec![115200, 9600]);
+        device.set_default_baudrate(57600);
+        assert_eq!(ch9329_probe_candidates(&device), vec![9600, 115200]);
+    }
+}

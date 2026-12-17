@@ -1,0 +1,266 @@
+//! Integration tests for `SerialSession` against the in-process mock serial
+//! backend: chip/baudrate probing, command reply parsing, USB role switching,
+//! error mapping and packet forwarding.
+
+use std::sync::Mutex;
+
+use openterface_core::mock::{MockHidBackend, MockSerialBackend};
+use openterface_core::{register_backends, DeviceInfo, SerialChipKind, Status, UsbMode};
+use openterface_kvm::serial::{build_set_para_cfg, ChipInfo, SerialError, SerialSession};
+use openterface_kvm::serial::{CMD_GET_INFO, CMD_RESET};
+
+static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_registry() -> std::sync::MutexGuard<'static, ()> {
+    REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn serial_device(vid: u16, pid: u16, baudrate: u32) -> DeviceInfo {
+    let mut device = DeviceInfo::new();
+    device
+        .set_vendor_product(vid, pid)
+        .set_serial_path("mock://serial")
+        .set_profile_id("mock")
+        .set_interface_flags(openterface_core::interface::SERIAL)
+        .set_default_baudrate(baudrate);
+    device
+}
+
+fn ch9329_frame(cmd: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x57, 0xAB, 0x00, cmd, payload.len() as u8];
+    frame.extend_from_slice(payload);
+    let sum = frame.iter().fold(0u8, |acc, &byte| acc.wrapping_add(byte));
+    frame.push(sum);
+    frame
+}
+
+#[test]
+fn ch9329_session_probes_alternate_baudrate_and_switches() {
+    let _guard = lock_registry();
+
+    let serial = MockSerialBackend::new();
+    let state = serial.state();
+    {
+        let mut state = state.lock().unwrap();
+        // Device actually runs at 115200 while the device hint says 9600.
+        state.device_baudrate = Some(115200);
+        state.target_connected = true;
+        state.indicators = 0x02;
+    }
+    let _registration =
+        register_backends(MockHidBackend::new(), serial.clone()).expect("register backends");
+
+    let device = serial_device(0x1A86, 0x7523, 9600);
+    let mut session = SerialSession::open(&device).expect("open at alternate baudrate");
+    assert_eq!(session.chip(), SerialChipKind::Ch9329);
+    assert_eq!(session.baudrate(), 115200);
+    assert_eq!(
+        session.info(),
+        Some(ChipInfo {
+            version: 0x01,
+            target_connected: true,
+            indicators: 0x02,
+        })
+    );
+
+    // USB role query/switch through 0x17.
+    assert_eq!(session.usb_mode().expect("query host"), UsbMode::Host);
+    assert_eq!(
+        session
+            .set_usb_mode(UsbMode::Target)
+            .expect("switch target"),
+        UsbMode::Target
+    );
+    assert_eq!(session.usb_mode().expect("query target"), UsbMode::Target);
+
+    // Command-based baudrate switch down to 9600.
+    session.set_baudrate(9600).expect("switch to 9600");
+    assert_eq!(session.baudrate(), 9600);
+    let config = session.query_para_config().expect("config after switch");
+    assert_eq!(config.baudrate, 9600);
+    assert_eq!(state.lock().unwrap().device_baudrate, Some(9600));
+
+    // Verify the exact frames reached the backend.
+    let writes = state.lock().unwrap().writes.clone();
+    let set_cfg = build_set_para_cfg(9600, 0x02).expect("set config frame");
+    assert!(writes.iter().any(|write| write == &set_cfg));
+    assert!(writes.iter().any(|write| write == &CMD_RESET.to_vec()));
+    let switch_requests: Vec<u8> = writes
+        .iter()
+        .filter(|write| {
+            write.len() == 11 && write[0] == 0x57 && write[1] == 0xAB && write[3] == 0x17
+        })
+        .map(|write| write[9])
+        .collect();
+    assert_eq!(switch_requests, vec![0x03, 0x01, 0x03]);
+
+    session.close().expect("close");
+    assert!(!session.is_open());
+}
+
+#[test]
+fn ch32v208_session_uses_fixed_baudrate_switches_usb_and_sends_packets() {
+    let _guard = lock_registry();
+
+    let serial = MockSerialBackend::new();
+    let state = serial.state();
+    state.lock().unwrap().device_baudrate = Some(115200);
+    let _registration =
+        register_backends(MockHidBackend::new(), serial.clone()).expect("register backends");
+
+    // The profile hint (9600) is overridden by the fixed CH32V208 rate.
+    let device = serial_device(0x1A86, 0xFE0C, 9600);
+    let mut session = SerialSession::open(&device).expect("open ch32v208");
+    assert_eq!(session.chip(), SerialChipKind::Ch32v208);
+    assert_eq!(session.baudrate(), 115200);
+
+    assert_eq!(session.usb_mode().expect("query host"), UsbMode::Host);
+    assert_eq!(
+        session
+            .set_usb_mode(UsbMode::Target)
+            .expect("switch target"),
+        UsbMode::Target
+    );
+    assert_eq!(session.usb_mode().expect("query target"), UsbMode::Target);
+
+    assert_eq!(
+        session.set_baudrate(9600),
+        Err(SerialError::Unsupported(
+            "CH32V208 baudrate is fixed at 115200".into()
+        ))
+    );
+    assert_eq!(session.set_baudrate(115200), Ok(()));
+
+    // Keyboard packet goes out verbatim with a single checksum.
+    let mut keyboard = openterface_input::KeyboardState::new();
+    keyboard.press_usage(0x04);
+    let expected = keyboard.packet(0x01).expect("keyboard packet");
+    session
+        .send_keyboard_state(&keyboard, 0x01)
+        .expect("send keyboard");
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.writes.last(), Some(&expected.to_vec()));
+    }
+
+    // A corrupted packet is rejected before anything is written.
+    let writes_before = state.lock().unwrap().writes.len();
+    let mut bad = expected;
+    bad[13] ^= 0xFF;
+    assert!(matches!(
+        session.send_packet(&bad),
+        Err(SerialError::Protocol(_))
+    ));
+    assert_eq!(state.lock().unwrap().writes.len(), writes_before);
+
+    session.close().expect("close");
+}
+
+#[test]
+fn session_maps_open_errors_and_reports_disconnect() {
+    let _guard = lock_registry();
+
+    let serial = MockSerialBackend::new();
+    let state = serial.state();
+    let _registration =
+        register_backends(MockHidBackend::new(), serial.clone()).expect("register backends");
+
+    let ch9329 = serial_device(0x1A86, 0x7523, 9600);
+    state.lock().unwrap().open_status = Some(Status::Busy);
+    assert_eq!(
+        SerialSession::open(&ch9329).unwrap_err(),
+        SerialError::AccessDenied
+    );
+    state.lock().unwrap().open_status = Some(Status::NotFound);
+    assert_eq!(
+        SerialSession::open(&ch9329).unwrap_err(),
+        SerialError::NotFound
+    );
+
+    let ch32 = serial_device(0x1A86, 0xFE0C, 9600);
+    state.lock().unwrap().open_status = Some(Status::Busy);
+    assert_eq!(
+        SerialSession::open(&ch32).unwrap_err(),
+        SerialError::AccessDenied
+    );
+
+    state.lock().unwrap().open_status = None;
+    let device = serial_device(0x1A86, 0xFE0C, 9600);
+    let mut session = SerialSession::open(&device).expect("open after clearing errors");
+    state.lock().unwrap().disconnected = true;
+    assert!(matches!(session.usb_mode(), Err(SerialError::Io(_))));
+
+    session.close().expect("close");
+    assert!(!session.is_open());
+    assert_eq!(session.usb_mode(), Err(SerialError::NotOpen));
+}
+
+#[test]
+fn session_get_info_skips_garbage_and_corrupt_frames() {
+    let _guard = lock_registry();
+
+    let serial = MockSerialBackend::new();
+    let state = serial.state();
+    state.lock().unwrap().device_baudrate = Some(115200);
+    let _registration =
+        register_backends(MockHidBackend::new(), serial.clone()).expect("register backends");
+
+    let device = serial_device(0x1A86, 0xFE0C, 9600);
+    let mut session = SerialSession::open(&device).expect("open ch32v208");
+
+    let good = ch9329_frame(0x81, &[0x30, 0x01, 0x07, 0, 0, 0, 0, 0]);
+    let mut corrupt = ch9329_frame(0x81, &[0x30, 0x00, 0x00, 0, 0, 0, 0, 0]);
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0xFF;
+    {
+        let mut state = state.lock().unwrap();
+        state
+            .pending_response
+            .extend_from_slice(&[0x00, 0xFF, 0x57]);
+        state.pending_response.extend_from_slice(&corrupt);
+        state.pending_response.extend_from_slice(&good);
+    }
+
+    let info = session.get_info().expect("get info past noise");
+    assert_eq!(
+        info,
+        ChipInfo {
+            version: 0x30,
+            target_connected: true,
+            indicators: 0x07,
+        }
+    );
+    session.close().expect("close");
+}
+
+#[test]
+fn session_replays_boot_info_and_get_para_cfg_frames() {
+    let _guard = lock_registry();
+
+    let serial = MockSerialBackend::new();
+    let state = serial.state();
+    state.lock().unwrap().device_baudrate = Some(9600);
+    let _registration =
+        register_backends(MockHidBackend::new(), serial.clone()).expect("register backends");
+
+    let device = serial_device(0x1A86, 0x7523, 9600);
+    let mut session = SerialSession::open(&device).expect("open ch9329");
+
+    // Queue a boot GET_INFO frame before the next command replies.
+    let boot = [
+        0x57, 0xAB, 0x00, 0x81, 0x08, 0x01, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x92,
+    ];
+    {
+        let mut state = state.lock().unwrap();
+        state.pending_response.extend_from_slice(&boot);
+    }
+    let config = session.query_para_config().expect("config reply");
+    assert_eq!(config.baudrate, 9600);
+    assert_eq!(session.get_info().expect("info").version, 0x01);
+
+    // Verify the GET_INFO request bytes reached the backend.
+    let writes = state.lock().unwrap().writes.clone();
+    assert!(writes.iter().any(|write| write == &CMD_GET_INFO.to_vec()));
+
+    session.close().expect("close");
+}
