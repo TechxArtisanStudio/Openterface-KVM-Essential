@@ -1,8 +1,13 @@
-//! egui preview window for the `--preview` command (macOS, Phase 3).
+//! egui preview window for the `--preview` command (macOS, Phases 3-6).
 //!
-//! The capture pipeline runs on its own thread and only the latest frame is
-//! consumed each repaint. Frames are uploaded as an RGBA texture and drawn with
-//! aspect-preserving letterboxing; `F10`/`F11` toggles fullscreen.
+//! The window is driven by [`SessionOrchestrator`]: a background hot-plug
+//! thread polls HID/serial/camera/audio once per second, the orchestrator
+//! debounces changes and opens/closes the serial transport, chip session,
+//! video pipeline and audio loopback in a fixed order. The capture pipeline
+//! runs on its own thread and only the latest frame is consumed each
+//! repaint. Frames are uploaded as an RGBA texture and drawn with
+//! aspect-preserving letterboxing; `F9` toggles pointer capture, `F10`/`F11`
+//! toggle fullscreen and `Esc` releases capture / exits fullscreen.
 
 use std::fs::File;
 use std::io::Write;
@@ -11,22 +16,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use openterface_audio::{LoopbackStats, LoopbackStatus};
-use openterface_video::{
-    letterbox, CapturePipeline, Frame, FrameFormat, PipelineOptions, PipelineStatus, VideoFormat,
-};
+use openterface_core::{UsbMode, VideoInputStatus};
+use openterface_kvm::{SessionConfig, SessionOrchestrator, SessionState, Subsystem};
+use openterface_video::{letterbox, Frame, FrameFormat, PipelineStatus, VideoFormat};
 
-use crate::audio::{prepare_preview_audio, PreviewAudio};
-use crate::preview_input::{HostInput, VideoGeometry};
-use crate::video::{map_video_error, PreviewSource};
+use crate::preview_input::VideoGeometry;
+use crate::preview_session::{spawn_discovery_poll, DiscoveryPoller, PreviewBackend, RawSnapshot};
+use crate::video::PreviewSource;
 
-const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
-const RECONNECT_DELAY: Duration = Duration::from_millis(150);
-const NO_SIGNAL_AFTER_TIMEOUTS: u32 = 10;
 const REPAINT_INTERVAL: Duration = Duration::from_millis(8);
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
 const LOG_INTERVAL: Duration = Duration::from_secs(1);
-/// First connect starts muted, then fades in after this delay (plan §3.6).
-const AUDIO_FADE_IN_DELAY: Duration = Duration::from_millis(400);
+const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 /// Approximate number of bytes sampled when fingerprinting a frame.
 const HASH_SAMPLE_TARGET: usize = 4096;
 
@@ -34,10 +35,10 @@ const HASH_SAMPLE_TARGET: usize = 4096;
 ///
 /// One line per second records whether the capture pipeline is still
 /// delivering frames (`delivered`, `fps`, `status`), whether the UI consumes
-/// and uploads them (`shown`, `ui_updates`) and whether the image actually
-/// changes (`hash`, `identical_streak`). This separates a stalled capture
-/// from a static HDMI source without needing a terminal attached to the
-/// bundled app.
+/// and uploads them (`shown`, `ui_updates`), whether the image actually
+/// changes (`hash`, `identical_streak`) plus session/hot-plug/audio/input
+/// state. This separates a stalled capture from a static HDMI source without
+/// needing a terminal attached to the bundled app.
 struct DiagLog {
     file: Option<File>,
 }
@@ -77,8 +78,8 @@ pub fn run(prepared: PreviewSource, log_path: Option<&Path>) -> Result<(), Strin
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Openterface Preview")
-            .with_inner_size([1280.0, 720.0])
-            .with_min_inner_size([480.0, 320.0]),
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([960.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -113,7 +114,7 @@ struct PreviewStats {
 impl Default for PreviewStats {
     fn default() -> Self {
         Self {
-            status: PipelineStatus::Starting,
+            status: PipelineStatus::Stopped,
             measured_fps: None,
             average_wait_ms: None,
             last_wait_ms: None,
@@ -132,15 +133,13 @@ impl Default for PreviewStats {
 }
 
 struct PreviewApp {
-    pipeline: Option<CapturePipeline>,
-    startup_error: Option<String>,
+    session: SessionOrchestrator<PreviewBackend>,
+    poller: DiscoveryPoller,
+    latest_snapshot: Option<RawSnapshot>,
     texture: Option<egui::TextureHandle>,
     frame_size: Option<[usize; 2]>,
     frame_format: Option<FrameFormat>,
     rgba_scratch: Vec<u8>,
-    device_unique_id: String,
-    selection_reason: String,
-    negotiated_format: VideoFormat,
     stats: PreviewStats,
     last_stats_at: Instant,
     fullscreen: bool,
@@ -154,14 +153,16 @@ struct PreviewApp {
     identical_streak: u64,
     last_sequence: u64,
     last_frame_at: Option<Instant>,
-    audio: Option<PreviewAudio>,
-    audio_error: Option<String>,
     audio_stats: Option<LoopbackStats>,
     audio_volume_percent: u8,
     audio_muted: bool,
-    audio_auto_unmute_at: Option<Instant>,
-    input: HostInput,
     video_geometry: Option<VideoGeometry>,
+    last_state: SessionState,
+    last_status_poll_at: Instant,
+    usb_mode_polled: bool,
+    device_select_error: Option<String>,
+    last_device_count: usize,
+    last_presence: Option<(bool, bool, bool, bool)>,
 }
 
 impl PreviewApp {
@@ -172,65 +173,35 @@ impl PreviewApp {
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let mut log = DiagLog::open(log_path);
-        let pipeline_options = PipelineOptions {
-            frame_timeout: FRAME_TIMEOUT,
-            reconnect_delay: RECONNECT_DELAY,
-            no_signal_after_timeouts: NO_SIGNAL_AFTER_TIMEOUTS,
-        };
-        let (pipeline, startup_error) =
-            match CapturePipeline::start(prepared.source, prepared.format, pipeline_options) {
-                Ok(pipeline) => (Some(pipeline), None),
-                Err(error) => {
-                    let (_, _, message) = map_video_error(&error);
-                    (None, Some(message))
-                }
-            };
+        let _ = openterface_platform::register_host_backends();
+        let config = SessionConfig::default();
+        let format = prepared.format;
+        let device_unique_id = prepared.device_unique_id.clone();
+        let selection_reason = prepared.selection_reason.clone();
+        let backend = PreviewBackend::new(prepared);
+        let session = SessionOrchestrator::new(config, backend);
+        let poller = spawn_discovery_poll(config.hotplug_poll_ms);
         let now = Instant::now();
-        let (audio, audio_error) = match prepare_preview_audio() {
-            Ok(audio) => {
-                audio.loopback.set_volume(0.8);
-                audio.loopback.set_muted(true);
-                (Some(audio), None)
-            }
-            Err(error) => (None, Some(error)),
-        };
-        let audio_auto_unmute_at = audio.as_ref().map(|_| now + AUDIO_FADE_IN_DELAY);
-        let input = HostInput::connect(Some(&prepared.device_unique_id));
-        log.line(&format!("input {}", input.summary()));
+        log.line(&format!("input {}", session.backend().input().summary()));
         log.line(&format!(
-            "start version={} device={} selection={} format={} log=enabled",
+            "start version={} device={} selection={} format={} log=enabled session_poll_ms={} debounce_ms={} reconnect_interval_ms={} max_reconnect_attempts={}",
             env!("CARGO_PKG_VERSION"),
-            prepared.device_unique_id,
-            prepared.selection_reason,
-            prepared.format
+            device_unique_id,
+            selection_reason,
+            format,
+            config.hotplug_poll_ms,
+            config.debounce_for_current_os(),
+            config.reconnect_interval_ms,
+            config.max_reconnect_attempts,
         ));
-        if let Some(error) = &startup_error {
-            log.line(&format!("pipeline start failed: {error}"));
-        }
-        match &audio {
-            Some(audio) => log.line(&format!(
-                "audio start input={} ({}) output={} input_format={} output_format={}",
-                audio.input_uid,
-                audio.loopback.options().chunk_frames,
-                audio.output_uid,
-                audio.input_format,
-                audio.output_format
-            )),
-            None => log.line(&format!(
-                "audio unavailable (staying silent): {}",
-                audio_error.as_deref().unwrap_or("-")
-            )),
-        }
         Self {
-            pipeline,
-            startup_error,
+            session,
+            poller,
+            latest_snapshot: None,
             texture: None,
             frame_size: None,
             frame_format: None,
             rgba_scratch: Vec::new(),
-            device_unique_id: prepared.device_unique_id,
-            selection_reason: prepared.selection_reason,
-            negotiated_format: prepared.format,
             stats: PreviewStats::default(),
             last_stats_at: now,
             fullscreen: false,
@@ -244,14 +215,16 @@ impl PreviewApp {
             identical_streak: 0,
             last_sequence: 0,
             last_frame_at: None,
-            audio,
-            audio_error,
             audio_stats: None,
             audio_volume_percent: 80,
             audio_muted: true,
-            audio_auto_unmute_at,
-            input,
             video_geometry: None,
+            last_state: SessionState::Discovering,
+            last_status_poll_at: now,
+            usb_mode_polled: false,
+            device_select_error: None,
+            last_device_count: 0,
+            last_presence: None,
         }
     }
 
@@ -261,10 +234,11 @@ impl PreviewApp {
     }
 
     fn consume_latest_frame(&mut self, ctx: &egui::Context) {
-        let Some(pipeline) = self.pipeline.as_ref() else {
-            return;
+        let frame = match self.session.backend().pipeline() {
+            Some(pipeline) => pipeline.slot().take(),
+            None => None,
         };
-        let Some(frame) = pipeline.slot().take() else {
+        let Some(frame) = frame else {
             return;
         };
         let width = frame.width as usize;
@@ -318,40 +292,72 @@ impl PreviewApp {
             return;
         }
         self.last_stats_at = Instant::now();
-        if let Some(audio) = self.audio.as_ref() {
+        if let Some(audio) = self.session.backend().audio() {
             self.audio_stats = Some(audio.loopback.stats());
+        } else {
+            self.audio_stats = None;
         }
         let frame_age_ms = self
             .last_frame_at
             .map(|at| at.elapsed().as_secs_f32() * 1000.0);
         let last_sequence = self.last_sequence;
         let identical_streak = self.identical_streak;
-        let Some(pipeline) = self.pipeline.as_ref() else {
-            self.stats.frame_age_ms = frame_age_ms;
-            self.stats.last_sequence = last_sequence;
-            self.stats.identical_streak = identical_streak;
-            return;
-        };
-        let stats = pipeline.stats();
-        let slot_stats = pipeline.slot_stats();
-        self.stats = PreviewStats {
-            status: pipeline.status(),
-            measured_fps: pipeline.average_fps(),
-            average_wait_ms: pipeline
-                .average_frame_wait()
-                .map(|wait| wait.as_secs_f32() * 1000.0),
-            last_wait_ms: (stats.frames_delivered > 0)
-                .then_some(stats.last_frame_wait.as_secs_f32() * 1000.0),
-            frames_delivered: stats.frames_delivered,
-            frames_dropped: slot_stats.dropped,
-            timeouts: stats.timeouts,
-            disconnects: stats.disconnects,
-            reconnects: stats.reconnects,
-            errors: stats.errors,
-            last_error: pipeline.last_error(),
-            last_sequence,
-            frame_age_ms,
-            identical_streak,
+        let pipeline_snapshot = self.session.backend().pipeline().map(|pipeline| {
+            let stats = pipeline.stats();
+            let slot_stats = pipeline.slot_stats();
+            (
+                pipeline.status(),
+                pipeline.average_fps(),
+                pipeline
+                    .average_frame_wait()
+                    .map(|wait| wait.as_secs_f32() * 1000.0),
+                (stats.frames_delivered > 0)
+                    .then_some(stats.last_frame_wait.as_secs_f32() * 1000.0),
+                stats.frames_delivered,
+                slot_stats.dropped,
+                stats.timeouts,
+                stats.disconnects,
+                stats.reconnects,
+                stats.errors,
+                pipeline.last_error(),
+            )
+        });
+        self.stats = match pipeline_snapshot {
+            Some((
+                status,
+                measured_fps,
+                average_wait_ms,
+                last_wait_ms,
+                frames_delivered,
+                frames_dropped,
+                timeouts,
+                disconnects,
+                reconnects,
+                errors,
+                last_error,
+            )) => PreviewStats {
+                status,
+                measured_fps,
+                average_wait_ms,
+                last_wait_ms,
+                frames_delivered,
+                frames_dropped,
+                timeouts,
+                disconnects,
+                reconnects,
+                errors,
+                last_error,
+                last_sequence,
+                frame_age_ms,
+                identical_streak,
+            },
+            None => PreviewStats {
+                status: PipelineStatus::Stopped,
+                last_sequence,
+                frame_age_ms,
+                identical_streak,
+                ..PreviewStats::default()
+            },
         };
     }
 
@@ -367,6 +373,7 @@ impl PreviewApp {
         } else {
             0.0
         };
+        let audio_error = self.session.audio_error().map(str::to_string);
         let audio_summary = match &self.audio_stats {
             Some(stats) => format!(
                 "audio_status={} audio_frames_written={} audio_peak={} audio_underruns={} audio_reconnects={} audio_volume={:.2} audio_muted={}",
@@ -380,11 +387,51 @@ impl PreviewApp {
             ),
             None => format!(
                 "audio_status=unavailable audio_error={}",
-                self.audio_error.as_deref().unwrap_or("-")
+                audio_error.as_deref().unwrap_or("-")
             ),
         };
+        let machine = self.session.machine();
+        let backend = self.session.backend();
+        let hdmi_summary = match backend.last_hdmi() {
+            Some(status) => format!(
+                "hdmi_connected={} hdmi_resolution={}x{} hdmi_fps_milli={}",
+                status.hdmi_connected, status.width, status.height, status.fps_milli
+            ),
+            None => "hdmi_connected=- hdmi_resolution=- hdmi_fps_milli=-".to_string(),
+        };
+        let session_summary = format!(
+            "session_state={} session_error={} session_error_class={} session_attempts={}/{} serial_open={} control_open={} video_started={} audio_started={} session_video_error={} session_audio_error={} device_count={} device_id={} generation={} profile={} chip={} firmware={} {} usb_mode={} usb_error={}",
+            self.session.state().label(),
+            machine.last_error().unwrap_or("-"),
+            self.session
+                .last_error_class()
+                .map(|class| class.label())
+                .unwrap_or("-"),
+            machine.reconnect_attempts(),
+            self.session.config().max_reconnect_attempts,
+            self.session.serial_open(),
+            self.session.control_open(),
+            self.session.video_started(),
+            self.session.audio_started(),
+            self.session.video_error().unwrap_or("-"),
+            self.session.audio_error().unwrap_or("-"),
+            backend.devices().len(),
+            backend.device_unique_id(),
+            backend.generation().label(),
+            backend.profile(),
+            backend.chip_label().unwrap_or("-"),
+            backend.firmware_label().as_deref().unwrap_or("-"),
+            hdmi_summary,
+            backend
+                .usb_mode()
+                .map(|mode| mode.label())
+                .unwrap_or("-"),
+            backend.usb_error().unwrap_or("-"),
+        );
+        let input_summary = backend.input().log_fields();
+        let audio_devices = backend.audio_for_log();
         let line = format!(
-            "t={:.1}s status={} delivered={} shown={} dropped={} timeouts={} disconnects={} reconnects={} errors={} fps={} avg_wait_ms={} seq={} hash={:016x} identical_streak={} identical_total={} ({:.1}%) frame_age_ms={} ui_updates={} last_error={} {} {}",
+            "t={:.1}s status={} delivered={} shown={} dropped={} timeouts={} disconnects={} reconnects={} errors={} fps={} avg_wait_ms={} last_wait_ms={} seq={} hash={:016x} identical_streak={} identical_total={} ({:.1}%) frame_age_ms={} ui_updates={} last_error={} {} {} {} {}",
             self.started.elapsed().as_secs_f32(),
             stats.status.label(),
             stats.frames_delivered,
@@ -402,6 +449,10 @@ impl PreviewApp {
                 .average_wait_ms
                 .map(|wait| format!("{wait:.2}"))
                 .unwrap_or_else(|| "-".to_string()),
+            stats
+                .last_wait_ms
+                .map(|wait| format!("{wait:.2}"))
+                .unwrap_or_else(|| "-".to_string()),
             self.last_sequence,
             self.last_frame_hash.unwrap_or(0),
             self.identical_streak,
@@ -414,7 +465,9 @@ impl PreviewApp {
             self.ui_updates,
             stats.last_error.as_deref().unwrap_or("-"),
             audio_summary,
-            self.input.log_fields(),
+            audio_devices,
+            session_summary,
+            input_summary,
         );
         self.log.line(&line);
     }
@@ -430,20 +483,155 @@ impl PreviewApp {
         }
     }
 
-    fn error_banner(&self) -> Option<String> {
-        if let Some(error) = &self.startup_error {
-            return Some(error.clone());
+    fn session_color(state: SessionState) -> egui::Color32 {
+        match state {
+            SessionState::Ready => egui::Color32::from_rgb(90, 200, 120),
+            SessionState::Reconnecting => egui::Color32::from_rgb(230, 190, 80),
+            SessionState::Disconnected => egui::Color32::from_rgb(235, 100, 100),
+            _ => egui::Color32::from_gray(170),
+        }
+    }
+
+    fn audio_color(status: &LoopbackStatus) -> egui::Color32 {
+        match status {
+            LoopbackStatus::Streaming => egui::Color32::from_rgb(90, 200, 120),
+            LoopbackStatus::Reconnecting => egui::Color32::from_rgb(230, 190, 80),
+            LoopbackStatus::Failed(_) => egui::Color32::from_rgb(235, 100, 100),
+            _ => egui::Color32::from_gray(170),
+        }
+    }
+
+    fn error_banner_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let state = self.session.state();
+        match state {
+            SessionState::Reconnecting => {
+                let error = self
+                    .session
+                    .machine()
+                    .last_error()
+                    .unwrap_or("device disconnected");
+                let mut text = format!("Reconnecting: {error}");
+                if let Some(class) = self.session.last_error_class() {
+                    text.push_str(&format!(" [{}]", class.label()));
+                }
+                let attempts = self.session.machine().reconnect_attempts();
+                if attempts > 0 {
+                    text.push_str(&format!(
+                        " (attempt {}/{})",
+                        attempts,
+                        self.session.config().max_reconnect_attempts
+                    ));
+                }
+                lines.push(text);
+            }
+            SessionState::Disconnected => {
+                let error = self
+                    .session
+                    .machine()
+                    .last_error()
+                    .unwrap_or("session stopped");
+                lines.push(format!(
+                    "Session disconnected: {error}. Click Retry to reconnect."
+                ));
+            }
+            _ => {}
+        }
+        if state == SessionState::Ready {
+            if let Some(error) = self.session.video_error() {
+                lines.push(format!("Video: {error}"));
+            }
         }
         match &self.stats.status {
-            PipelineStatus::Failed(message) => Some(message.clone()),
-            PipelineStatus::NoSignal => Some(
+            PipelineStatus::Failed(message) => lines.push(format!("Video: {message}")),
+            PipelineStatus::NoSignal if state == SessionState::Ready => lines.push(
                 "No video signal: check the HDMI source and cable connected to the KVM device"
                     .to_string(),
             ),
-            PipelineStatus::Disconnected => {
-                Some("Video device disconnected; attempting to reconnect...".to_string())
+            PipelineStatus::Disconnected if state == SessionState::Ready => {
+                lines.push("Video device disconnected; attempting to reconnect...".to_string())
             }
-            _ => self.stats.last_error.clone(),
+            _ => {
+                if let Some(error) = &self.stats.last_error {
+                    if state == SessionState::Ready {
+                        lines.push(format!("Video: {error}"));
+                    }
+                }
+            }
+        }
+        let input = self.session.backend().input();
+        if let Some(error) = input.serial_error() {
+            lines.push(format!("Input: {error}"));
+        }
+        let snapshot = input.snapshot();
+        if let Some(error) = &snapshot.send_error {
+            lines.push(format!("Input: {error}"));
+        }
+        if let Some(error) = &self.device_select_error {
+            lines.push(format!("Device: {error}"));
+        }
+        lines
+    }
+
+    fn retry_session(&mut self) {
+        self.session.restart();
+        if self.latest_snapshot.is_some() {
+            let presence = self.session.backend().presence();
+            self.session.poll(Instant::now(), presence);
+        }
+        self.usb_mode_polled = false;
+        self.device_select_error = None;
+        self.audio_stats = None;
+        self.log.line("session restart requested (retry)");
+    }
+
+    fn switch_device(&mut self, device_id: &str) {
+        match self.session.backend_mut().select_device(device_id) {
+            Ok(()) => {
+                self.session.restart();
+                if let Some(raw) = self.latest_snapshot.clone() {
+                    self.session.backend_mut().update_discovery(&raw);
+                    let presence = self.session.backend().presence();
+                    self.session.poll(Instant::now(), presence);
+                }
+                self.usb_mode_polled = false;
+                self.device_select_error = None;
+                self.texture = None;
+                self.frame_size = None;
+                self.frame_format = None;
+                self.stats = PreviewStats::default();
+                self.last_frame_hash = None;
+                self.identical_frames_total = 0;
+                self.identical_streak = 0;
+                self.last_sequence = 0;
+                self.last_frame_at = None;
+                self.audio_stats = None;
+                self.log.line(&format!(
+                    "device selected id={device_id} device={} format=pending",
+                    self.session.backend().device_unique_id()
+                ));
+            }
+            Err(error) => {
+                self.device_select_error = Some(error.clone());
+                self.log.line(&format!(
+                    "device select failed id={device_id} error={error}"
+                ));
+            }
+        }
+    }
+
+    fn apply_usb_mode(&mut self, mode: UsbMode) {
+        match self.session.backend_mut().set_usb_mode(mode) {
+            Ok(change) => self.log.line(&format!(
+                "usb mode set mode={} route={} dtr_pulsed={:?}",
+                change.mode.label(),
+                change.route.label(),
+                change.dtr_pulsed
+            )),
+            Err(error) => self.log.line(&format!(
+                "usb mode failed mode={} error={error}",
+                mode.label()
+            )),
         }
     }
 
@@ -451,37 +639,179 @@ impl PreviewApp {
         // While pointer capture is active the cursor is locked/hidden and
         // mouse buttons go to the target; disable interactive controls so a
         // click cannot also trigger the widget under the frozen cursor.
-        let capturing = self.input.capture_state().active;
-        egui::TopBottomPanel::top("openterface-preview-status").show(ctx, |ui| {
+        let state = self.session.state();
+        let machine_error = self.session.machine().last_error().map(str::to_string);
+        let attempts = self.session.machine().reconnect_attempts();
+        let max_attempts = self.session.config().max_reconnect_attempts;
+        let error_class = self.session.last_error_class();
+        let serial_open = self.session.serial_open();
+        let control_open = self.session.control_open();
+        let video_started = self.session.video_started();
+        let audio_started = self.session.audio_started();
+        let video_error = self.session.video_error().map(str::to_string);
+        let audio_error = self.session.audio_error().map(str::to_string);
+        let hdmi: Option<VideoInputStatus> = self.session.backend().last_hdmi();
+        let selected_device_id = self
+            .session
+            .backend()
+            .target_device_id()
+            .map(str::to_string);
+        let devices = self.session.backend().devices().to_vec();
+        let device_name = self.session.backend().device_name().to_string();
+        let generation = self.session.backend().generation();
+        let profile = self.session.backend().profile().to_string();
+        let device_unique_id = self.session.backend().device_unique_id().to_string();
+        let selection_reason = self.session.backend().selection_reason().to_string();
+        let negotiated_format: Option<VideoFormat> = self.session.backend().video_format();
+        let usb_mode = self.session.backend().usb_mode();
+        let usb_error = self.session.backend().usb_error().map(str::to_string);
+        let supports_usb = self.session.backend().supports_usb_switch();
+        let chip_label = self.session.backend().chip_label().map(str::to_string);
+        let firmware = self.session.backend().firmware_label();
+        let target_chip = self.session.backend().target_chip_summary();
+        let control_degraded = self.session.backend().control_degraded();
+        let audio_available = self.session.backend().audio().is_some();
+        let input = self.session.backend().input().snapshot();
+        let video_format = negotiated_format
+            .map(|format| format.to_string())
+            .unwrap_or_else(|| "(pending)".to_string());
+        let video_label = if video_started {
+            match self.stats.measured_fps {
+                Some(fps) => format!("{} ({fps:.1} fps)", self.stats.status.label()),
+                None => self.stats.status.label().to_string(),
+            }
+        } else {
+            "stopped".to_string()
+        };
+        let audio_label = if let Some(stats) = &self.audio_stats {
+            stats.status.label().to_string()
+        } else if audio_available {
+            "starting".to_string()
+        } else {
+            "unavailable".to_string()
+        };
+        let audio_status_color = self
+            .audio_stats
+            .as_ref()
+            .map(|stats| Self::audio_color(&stats.status))
+            .unwrap_or_else(|| egui::Color32::from_gray(170));
+        let video_status_color = Self::status_color(&self.stats.status);
+        let capturing = input.capture.active;
+        let fullscreen = self.fullscreen;
+        let frames_shown = self.frames_shown;
+        let frames_delivered = self.stats.frames_delivered;
+        let frames_dropped = self.stats.frames_dropped;
+        let frame_size = self.frame_size;
+        let frame_format = self.frame_format;
+        let last_sequence = self.stats.last_sequence;
+        let identical_streak = self.stats.identical_streak;
+        let device_select_error = self.device_select_error.clone();
+        let input_ready = state == SessionState::Ready && input.connected;
+
+        let mut volume = self.audio_volume_percent;
+        let mut muted = self.audio_muted;
+        let mut user_toggled_mute = false;
+        let mut request_toggle_capture = false;
+        let mut request_toggle_relative = false;
+        let mut request_fullscreen = false;
+        let mut request_retry = false;
+        let mut requested_device: Option<String> = None;
+        let mut requested_usb_mode: Option<UsbMode> = None;
+
+        egui::TopBottomPanel::top("openterface-preview-toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Openterface Preview");
+                ui.strong("Openterface");
                 ui.separator();
-                ui.label(format!("device: {}", self.device_unique_id));
-                ui.separator();
-                ui.label(format!("format: {}", self.negotiated_format));
-                ui.separator();
-                let color = Self::status_color(&self.stats.status);
-                ui.colored_label(color, format!("status: {}", self.stats.status.label()));
-                if let Some(age) = self.stats.frame_age_ms {
-                    if age > 1000.0 {
+                ui.colored_label(
+                    Self::session_color(state),
+                    format!("session: {}", state.label()),
+                );
+                if state == SessionState::Reconnecting && attempts > 0 {
+                    ui.label(format!("({attempts}/{max_attempts})"));
+                }
+                if state != SessionState::Ready {
+                    if let Some(class) = error_class {
                         ui.colored_label(
                             egui::Color32::from_rgb(230, 190, 80),
-                            format!("no frame for {:.1}s", age / 1000.0),
+                            format!("[{}]", class.label()),
                         );
                     }
                 }
+                if state == SessionState::Disconnected && ui.button("Retry").clicked() {
+                    request_retry = true;
+                }
                 ui.separator();
-                match self.stats.measured_fps {
-                    Some(fps) => ui.label(format!("fps: {fps:.1}")),
-                    None => ui.label("fps: -"),
-                };
+                if devices.len() > 1 {
+                    let current = devices
+                        .iter()
+                        .find(|device| {
+                            Some(device.device_id.as_str()) == selected_device_id.as_deref()
+                        })
+                        .map(|device| device.label())
+                        .unwrap_or_else(|| format!("{device_name} [{}]", generation.label()));
+                    egui::ComboBox::from_id_salt("openterface-device-select")
+                        .selected_text(current)
+                        .width(300.0)
+                        .show_ui(ui, |ui| {
+                            for device in &devices {
+                                let selected = Some(device.device_id.as_str())
+                                    == selected_device_id.as_deref();
+                                if ui.selectable_label(selected, device.label()).clicked()
+                                    && !selected
+                                {
+                                    requested_device = Some(device.device_id.clone());
+                                }
+                            }
+                        });
+                } else {
+                    ui.label(format!("{} [{}]", device_name, generation.label()));
+                }
                 ui.separator();
-                match self.stats.average_wait_ms {
-                    Some(wait) => ui.label(format!("frame wait: {wait:.1} ms avg")),
-                    None => ui.label("frame wait: -"),
-                };
+                ui.label("USB:");
+                let host_selected = usb_mode == Some(UsbMode::Host);
+                let target_selected = usb_mode == Some(UsbMode::Target);
+                let usb_enabled =
+                    state == SessionState::Ready && control_open && supports_usb && !capturing;
+                ui.add_enabled_ui(usb_enabled, |ui| {
+                    if ui
+                        .selectable_label(host_selected, "Host")
+                        .on_hover_text("Switch the KVM USB role to host")
+                        .clicked()
+                        && !host_selected
+                    {
+                        requested_usb_mode = Some(UsbMode::Host);
+                    }
+                    if ui
+                        .selectable_label(target_selected, "Target")
+                        .on_hover_text("Switch the KVM USB role to target")
+                        .clicked()
+                        && !target_selected
+                    {
+                        requested_usb_mode = Some(UsbMode::Target);
+                    }
+                });
+                match usb_mode {
+                    Some(mode) => {
+                        ui.label(format!("mode: {}", mode.label()));
+                    }
+                    None if state == SessionState::Ready && control_open => {
+                        ui.label("mode: -");
+                    }
+                    _ => {}
+                }
+                if supports_usb {
+                    // Current role shown above; unsupported devices show a hint.
+                    if !control_open && state == SessionState::Ready {
+                        ui.label("(control offline)");
+                    }
+                } else if state == SessionState::Ready {
+                    ui.colored_label(egui::Color32::from_gray(150), "unsupported");
+                }
+                if let Some(error) = &usb_error {
+                    ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error.clone());
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if self.fullscreen {
+                    let label = if fullscreen {
                         "Exit fullscreen (F10)"
                     } else {
                         "Fullscreen (F10)"
@@ -490,79 +820,40 @@ impl PreviewApp {
                         .add_enabled(!capturing, egui::Button::new(label))
                         .clicked()
                     {
-                        self.toggle_fullscreen(ctx);
-                    }
-                    if !self.selection_reason.is_empty() {
-                        ui.label(format!("selected: {}", self.selection_reason));
+                        request_fullscreen = true;
                     }
                 });
             });
-        });
-
-        let mut volume = self.audio_volume_percent;
-        let mut muted = self.audio_muted;
-        let mut user_toggled_mute = false;
-        let input = self.input.snapshot();
-        let mut request_toggle_capture = false;
-        let mut request_toggle_relative = false;
-        let mut request_reconnect_input = false;
-        egui::TopBottomPanel::bottom("openterface-preview-footer").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!(
-                    "shown {}  delivered {}  dropped {}",
-                    self.frames_shown, self.stats.frames_delivered, self.stats.frames_dropped
-                ));
-                ui.separator();
-                ui.label(format!(
-                    "timeouts {}  disconnects {}  reconnects {}  errors {}",
-                    self.stats.timeouts,
-                    self.stats.disconnects,
-                    self.stats.reconnects,
-                    self.stats.errors
-                ));
-                ui.separator();
-                match (self.frame_size, self.frame_format) {
-                    (Some([width, height]), Some(format)) => {
-                        ui.label(format!(
-                            "frame: {width}x{height} {format:?}  seq {}  identical {}",
-                            self.stats.last_sequence, self.stats.identical_streak
-                        ));
-                    }
-                    _ => {
-                        ui.label("frame: waiting");
-                    }
+                if input.capture.active {
+                    ui.add_enabled(false, egui::Button::new("Release mouse (F9)"));
+                } else if ui
+                    .add_enabled(input_ready, egui::Button::new("Capture mouse (F9)"))
+                    .clicked()
+                {
+                    request_toggle_capture = true;
+                }
+                let mode_label = if input.capture.want_relative {
+                    "Relative"
+                } else {
+                    "Absolute"
+                };
+                if ui
+                    .add_enabled(
+                        input_ready && input.relative_supported && !input.capture.active,
+                        egui::Button::new(format!("Mouse: {mode_label}")),
+                    )
+                    .clicked()
+                {
+                    request_toggle_relative = true;
+                }
+                ui.label(format!("mode: {}", input.capture.mouse_mode.label()));
+                if input.capture.fallback_active {
+                    ui.colored_label(egui::Color32::from_rgb(230, 190, 80), input.policy_reason);
                 }
                 ui.separator();
-                if let Some(last) = self.stats.last_wait_ms {
-                    ui.label(format!("last frame wait: {last:.1} ms"));
-                }
-                if let Some(age) = self.stats.frame_age_ms {
-                    ui.label(format!("age: {age:.0} ms"));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("F10/F11: fullscreen  Esc: exit fullscreen");
-                });
-            });
-            ui.horizontal(|ui| {
-                let audio_available = self.audio.is_some();
-                ui.label("audio:");
-                match (&self.audio_stats, audio_available) {
-                    (Some(stats), true) => {
-                        let color = match &stats.status {
-                            LoopbackStatus::Streaming => egui::Color32::from_rgb(90, 200, 120),
-                            LoopbackStatus::Reconnecting => egui::Color32::from_rgb(230, 190, 80),
-                            LoopbackStatus::Failed(_) => egui::Color32::from_rgb(235, 100, 100),
-                            _ => egui::Color32::from_gray(170),
-                        };
-                        ui.colored_label(color, stats.status.label());
-                    }
-                    (None, true) => {
-                        ui.label("starting");
-                    }
-                    _ => {
-                        ui.colored_label(egui::Color32::from_rgb(230, 190, 80), "unavailable");
-                    }
-                }
+                ui.label("Audio:");
+                ui.colored_label(audio_status_color, audio_label.clone());
                 ui.add_enabled(
                     audio_available && !capturing,
                     egui::Slider::new(&mut volume, 0..=100)
@@ -577,128 +868,154 @@ impl PreviewApp {
                     muted = !muted;
                     user_toggled_mute = true;
                 }
-                if let Some(stats) = &self.audio_stats {
-                    ui.separator();
-                    ui.label(format!(
-                        "written {} frames  peak {}  underruns {}  reconnects {}",
-                        stats.frames_written, stats.output_peak, stats.underruns, stats.reconnects
-                    ));
-                    if let Some(error) = &stats.last_error {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(230, 190, 80),
-                            format!("audio error: {error}"),
-                        );
-                    }
-                } else if let Some(error) = &self.audio_error {
+                if let Some(error) = &audio_error {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 190, 80),
-                        format!("audio silent: {error}"),
+                        format!("audio error: {error}"),
                     );
                 }
-            });
-            ui.horizontal(|ui| {
-                ui.label("input:");
-                if input.connected {
-                    ui.colored_label(egui::Color32::from_rgb(90, 200, 120), "connected");
-                    let capture_label = if input.capture.active {
-                        "Release mouse (F9)"
-                    } else {
-                        "Capture mouse (F9)"
-                    };
-                    if ui
-                        .add_enabled(!input.capture.active, egui::Button::new(capture_label))
-                        .clicked()
-                    {
-                        request_toggle_capture = true;
-                    }
-                    let mode_label = if input.capture.want_relative {
-                        "Relative"
-                    } else {
-                        "Absolute"
-                    };
-                    if ui
-                        .add_enabled(
-                            input.relative_supported && !input.capture.active,
-                            egui::Button::new(format!("Mouse: {mode_label}")),
-                        )
-                        .clicked()
-                    {
-                        request_toggle_relative = true;
-                    }
-                    ui.separator();
-                    ui.label(format!(
-                        "mode {}  grab {}",
-                        input.capture.mouse_mode.label(),
-                        input.capture.grab.label()
-                    ));
-                    if input.capture.fallback_active {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(230, 190, 80),
-                            input.policy_reason,
-                        );
-                    }
-                    ui.separator();
-                    let stats = input.stats;
-                    ui.label(format!(
-                        "sent {}  kbd {}  abs {}  rel {}  keys {}  repeats {}  dropped_px {}  releases {}",
-                        input.sent_packets,
-                        stats.keyboard_packets,
-                        stats.mouse_absolute_packets,
-                        stats.mouse_relative_packets,
-                        stats.keys_pressed,
-                        stats.repeats_ignored,
-                        stats.relative_dropped_pixels,
-                        stats.release_all_count,
-                    ));
-                    if let Some(error) = &input.send_error {
-                        ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error);
-                        if ui.button("Reconnect input").clicked() {
-                            request_reconnect_input = true;
-                        }
-                    }
-                } else {
-                    ui.colored_label(egui::Color32::from_rgb(230, 190, 80), "unavailable");
-                    if ui.button("Reconnect input").clicked() {
-                        request_reconnect_input = true;
-                    }
-                    if let Some(error) = &input.serial_error {
-                        ui.label(error);
-                    }
+                if let Some(error) = &video_error {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 190, 80),
+                        format!("video error: {error}"),
+                    );
+                }
+                if let Some(error) = &input.send_error {
+                    ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error.clone());
+                } else if let Some(error) = &device_select_error {
+                    ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error.clone());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("F9: capture/release mouse  Esc: release capture");
+                    ui.label("F9 capture  F10 fullscreen  Esc release");
                 });
             });
         });
 
+        egui::TopBottomPanel::bottom("openterface-preview-status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                match hdmi {
+                    Some(status) if status.hdmi_connected => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(90, 200, 120),
+                            format!(
+                                "HDMI: {}x{} @ {:.1} fps",
+                                status.width,
+                                status.height,
+                                status.fps_milli as f32 / 1000.0
+                            ),
+                        );
+                    }
+                    Some(_) => {
+                        ui.colored_label(egui::Color32::from_rgb(230, 190, 80), "HDMI: no signal");
+                    }
+                    None => {
+                        ui.label("HDMI: -");
+                    }
+                }
+                ui.separator();
+                ui.label(format!("chip: {}", chip_label.as_deref().unwrap_or("-")));
+                if control_degraded {
+                    ui.colored_label(egui::Color32::from_rgb(230, 190, 80), "degraded");
+                }
+                ui.separator();
+                ui.label(format!(
+                    "firmware: {}",
+                    firmware.as_deref().unwrap_or("-")
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "serial: {}",
+                    if serial_open { "open" } else { "closed" }
+                ));
+                ui.separator();
+                ui.colored_label(video_status_color, format!("video: {video_label}"));
+                ui.separator();
+                ui.colored_label(
+                    if audio_started || audio_available {
+                        audio_status_color
+                    } else {
+                        egui::Color32::from_gray(170)
+                    },
+                    format!("audio: {audio_label}"),
+                );
+                ui.separator();
+                ui.label(format!("profile: {profile} ({target_chip})"));
+            });
+            ui.horizontal(|ui| {
+                match (frame_size, frame_format) {
+                    (Some([width, height]), Some(format)) => {
+                        ui.label(format!(
+                            "frame: {width}x{height} {format:?}  seq {last_sequence}  identical {identical_streak}"
+                        ));
+                    }
+                    _ => {
+                        ui.label("frame: waiting");
+                    }
+                };
+                ui.separator();
+                ui.label(format!(
+                    "shown {frames_shown}  delivered {frames_delivered}  dropped {frames_dropped}"
+                ));
+                ui.separator();
+                ui.label(format!("format: {video_format}"));
+                ui.separator();
+                ui.label(format!(
+                    "input: {}  sent {}",
+                    if input.connected {
+                        "connected"
+                    } else {
+                        "offline"
+                    },
+                    input.sent_packets
+                ));
+                ui.separator();
+                ui.label(format!("device: {device_unique_id}"));
+                if !selection_reason.is_empty() {
+                    ui.separator();
+                    ui.label(format!("selection: {selection_reason}"));
+                }
+                if let Some(error) = &machine_error {
+                    if state == SessionState::Reconnecting || state == SessionState::Disconnected {
+                        ui.separator();
+                        ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error.clone());
+                    }
+                }
+            });
+        });
+
         if request_toggle_capture {
-            self.input.toggle_capture();
+            let _ = self.session.backend_mut().input_mut().set_capture(true);
         }
         if request_toggle_relative {
-            self.input.toggle_relative();
+            let _ = self.session.backend_mut().input_mut().toggle_relative();
         }
-        if request_reconnect_input {
-            self.input.reconnect(Some(&self.device_unique_id));
+        if request_fullscreen {
+            self.toggle_fullscreen(ctx);
         }
-
+        if request_retry {
+            self.retry_session();
+        }
+        if let Some(device_id) = requested_device {
+            self.switch_device(&device_id);
+        }
+        if let Some(mode) = requested_usb_mode {
+            self.apply_usb_mode(mode);
+        }
         if volume != self.audio_volume_percent {
             self.audio_volume_percent = volume;
-            if let Some(audio) = self.audio.as_ref() {
-                audio.loopback.set_volume(f32::from(volume) / 100.0);
-            }
+            self.session.backend_mut().set_audio_volume_percent(volume);
         }
         if muted != self.audio_muted {
             self.audio_muted = muted;
+            self.session.backend_mut().set_audio_muted(muted);
             if user_toggled_mute {
-                self.audio_auto_unmute_at = None;
-            }
-            if let Some(audio) = self.audio.as_ref() {
-                audio.loopback.set_muted(muted);
+                self.session.backend_mut().cancel_audio_auto_unmute();
             }
         }
     }
 
     fn draw_video(&mut self, ctx: &egui::Context) {
+        let banner_lines = self.error_banner_lines();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
             .show(ctx, |ui| {
@@ -731,33 +1048,60 @@ impl PreviewApp {
                         }
                     }
                     _ => {
+                        let waiting = match self.session.state() {
+                            SessionState::Ready => "Waiting for video frames...",
+                            SessionState::Discovering => "Looking for an Openterface device...",
+                            SessionState::Reconnecting => "Device reconnecting...",
+                            SessionState::Disconnected => "Session disconnected",
+                            _ => "Opening device...",
+                        };
                         painter.text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            "Waiting for video frames...",
+                            waiting,
                             egui::FontId::proportional(18.0),
                             egui::Color32::from_gray(160),
                         );
                     }
                 }
 
-                if let Some(message) = self.error_banner() {
+                if !banner_lines.is_empty() {
+                    let wrap_width = (rect.width() - 64.0).max(120.0);
+                    let font = egui::FontId::proportional(15.0);
+                    let mut galleys = Vec::new();
+                    let mut content_height = 0.0f32;
+                    for line in &banner_lines {
+                        let galley = ctx.fonts(|fonts| {
+                            fonts.layout(
+                                line.clone(),
+                                font.clone(),
+                                egui::Color32::WHITE,
+                                wrap_width,
+                            )
+                        });
+                        content_height += galley.size().y + 4.0;
+                        galleys.push(galley);
+                    }
+                    let banner_height = content_height + 18.0;
                     let banner = egui::Rect::from_min_size(
                         rect.min + egui::vec2(16.0, 16.0),
-                        egui::vec2((rect.width() - 32.0).max(120.0), 44.0),
+                        egui::vec2((rect.width() - 32.0).max(120.0), banner_height),
                     );
                     painter.rect_filled(
                         banner,
                         6.0,
                         egui::Color32::from_rgba_unmultiplied(130, 24, 24, 230),
                     );
-                    painter.text(
-                        banner.left_center() + egui::vec2(12.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        message,
-                        egui::FontId::proportional(15.0),
-                        egui::Color32::WHITE,
-                    );
+                    let mut y = banner.min.y + 9.0;
+                    for galley in galleys {
+                        let height = galley.size().y;
+                        painter.galley(
+                            egui::pos2(banner.min.x + 12.0, y),
+                            galley,
+                            egui::Color32::WHITE,
+                        );
+                        y += height + 4.0;
+                    }
                 }
             });
     }
@@ -776,6 +1120,123 @@ impl eframe::App for PreviewApp {
             self.toggle_fullscreen(ctx);
         }
 
+        // 1. Drain the latest discovery snapshot and drive the session.
+        let mut got_snapshot = false;
+        while let Ok(raw) = self.poller.receiver.try_recv() {
+            self.latest_snapshot = Some(raw);
+            got_snapshot = true;
+        }
+        if got_snapshot {
+            if let Some(raw) = self.latest_snapshot.clone() {
+                self.session.backend_mut().update_discovery(&raw);
+                let presence = self.session.backend().presence();
+                let flags = (
+                    presence.has(Subsystem::Hid),
+                    presence.has(Subsystem::Serial),
+                    presence.has(Subsystem::Camera),
+                    presence.has(Subsystem::Audio),
+                );
+                if self.last_presence != Some(flags) {
+                    self.last_presence = Some(flags);
+                    self.log.line(&format!(
+                        "hotplug hid={} serial={} camera={} audio={} devices={}",
+                        flags.0,
+                        flags.1,
+                        flags.2,
+                        flags.3,
+                        self.session.backend().devices().len()
+                    ));
+                }
+                let device_count = self.session.backend().devices().len();
+                if device_count != self.last_device_count {
+                    self.last_device_count = device_count;
+                    self.log.line(&format!(
+                        "discovery devices={} target={} device={}",
+                        device_count,
+                        self.session.backend().target_device_id().unwrap_or("-"),
+                        self.session.backend().device_unique_id()
+                    ));
+                }
+                self.session.poll(Instant::now(), presence);
+            }
+        }
+        let now = Instant::now();
+        // Re-observe a pending snapshot so the debounce window commits even
+        // between 1 s enumeration polls.
+        if let Some(pending) = self.session.pending_presence() {
+            self.session.poll(now, pending);
+        }
+        self.session.tick(now);
+
+        // 2. Log state transitions and adapt UI-side session state.
+        let state = self.session.state();
+        if state != self.last_state {
+            let machine = self.session.machine();
+            self.log.line(&format!(
+                "session transition {} -> {} attempts={} error_class={} error={} serial_open={} video_started={} audio_started={}",
+                self.last_state.label(),
+                state.label(),
+                machine.reconnect_attempts(),
+                self.session
+                    .last_error_class()
+                    .map(|class| class.label())
+                    .unwrap_or("-"),
+                machine.last_error().unwrap_or("-"),
+                self.session.serial_open(),
+                self.session.video_started(),
+                self.session.audio_started(),
+            ));
+            self.last_state = state;
+            if state == SessionState::Ready {
+                self.usb_mode_polled = false;
+                self.last_status_poll_at = Instant::now()
+                    .checked_sub(STATUS_INTERVAL)
+                    .unwrap_or_else(Instant::now);
+            } else {
+                self.usb_mode_polled = false;
+            }
+        }
+
+        // 3. Periodic HID status poll (HDMI/resolution) and USB role query.
+        if state == SessionState::Ready && self.session.control_open() {
+            if now.duration_since(self.last_status_poll_at) >= STATUS_INTERVAL {
+                self.last_status_poll_at = now;
+                let _ = self.session.backend_mut().poll_hdmi_status();
+            }
+            if !self.usb_mode_polled {
+                self.usb_mode_polled = true;
+                let _ = self.session.backend_mut().query_usb_mode();
+            }
+        }
+
+        // 4. Fatal capture pipeline errors rebuild the video subsystem while
+        //    the rest of the session stays up.
+        let video_failed = self
+            .session
+            .backend()
+            .pipeline()
+            .is_some_and(|pipeline| matches!(pipeline.status(), PipelineStatus::Failed(_)));
+        if video_failed && state == SessionState::Ready {
+            let message = self
+                .session
+                .backend()
+                .pipeline()
+                .and_then(|pipeline| pipeline.last_error())
+                .unwrap_or_else(|| "capture pipeline failed".to_string());
+            self.log.line(&format!(
+                "video pipeline failed ({message}); restarting video"
+            ));
+            self.session.restart_video();
+        }
+
+        // 5. Audio first-connect fade-in and manual volume/mute state.
+        let now = Instant::now();
+        self.session.backend_mut().schedule_audio_fade_in(now);
+        if self.session.backend_mut().take_due_audio_unmute(now) {
+            self.audio_muted = false;
+        }
+
+        // 6. Input events are forwarded only while the session is Ready.
         let (events, modifiers, focused, pointer) = ctx.input(|input| {
             (
                 input.events.clone(),
@@ -784,8 +1245,10 @@ impl eframe::App for PreviewApp {
                 input.pointer.latest_pos(),
             )
         });
-        if self.input.connected() {
-            self.input.handle_frame(
+        let input_ready =
+            state == SessionState::Ready && self.session.backend().input().connected();
+        if input_ready {
+            self.session.backend_mut().input_mut().handle_frame(
                 &events,
                 modifiers,
                 focused,
@@ -795,46 +1258,31 @@ impl eframe::App for PreviewApp {
             );
         }
 
-        if let Some(at) = self.audio_auto_unmute_at {
-            if Instant::now() >= at {
-                self.audio_auto_unmute_at = None;
-                if self.audio_muted {
-                    self.audio_muted = false;
-                    if let Some(audio) = self.audio.as_ref() {
-                        audio.loopback.set_muted(false);
-                    }
-                }
-            }
-        }
-
         self.consume_latest_frame(ctx);
         self.refresh_stats();
         self.log_tick();
         self.draw_status_bar(ctx);
-        self.input.sync_viewport(ctx);
+        self.session.backend_mut().input_mut().sync_viewport(ctx);
         self.draw_video(ctx);
 
         ctx.request_repaint_after(REPAINT_INTERVAL);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(pipeline) = self.pipeline.as_mut() {
-            pipeline.stop();
-        }
-        if let Some(audio) = self.audio.as_mut() {
-            audio.loopback.stop();
-        }
-        self.input.shutdown();
+        self.session.shutdown();
+        let state = self.session.state();
+        let input_summary = self.session.backend().input().summary();
         self.log.line(&format!(
-            "exit t={:.1}s shown={} ui_updates={} identical_total={} last_sequence={} audio_volume={} audio_muted={} input {}",
+            "exit t={:.1}s session={} shown={} ui_updates={} identical_total={} last_sequence={} audio_volume={} audio_muted={} input {}",
             self.started.elapsed().as_secs_f32(),
+            state.label(),
             self.frames_shown,
             self.ui_updates,
             self.identical_frames_total,
             self.last_sequence,
             self.audio_volume_percent,
             self.audio_muted,
-            self.input.summary()
+            input_summary
         ));
     }
 }

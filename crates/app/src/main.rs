@@ -22,6 +22,8 @@ mod macos_video;
 mod preview;
 #[cfg(target_os = "macos")]
 mod preview_input;
+#[cfg(target_os = "macos")]
+mod preview_session;
 mod probe;
 mod video;
 
@@ -62,9 +64,17 @@ OPTIONS:
                        input to the system default output and report loopback
                        statistics (macOS Phase 4 CoreAudio backend)
     --preview          Open the egui preview window streaming the captured video
-                       (macOS AVFoundation backend) with audio controls and
-                       keyboard/mouse forwarding (F9 captures/releases the
-                       mouse, Esc releases capture, F10/F11 fullscreen)
+                       (macOS AVFoundation backend) with a toolbar (session state,
+                       Retry, device selector, USB host/target switch, mouse
+                       capture, relative/absolute pointer, volume/mute,
+                       fullscreen), status bar (HDMI/resolution, chip, firmware,
+                       serial/video/audio state), error banners, and live
+                       hotplug/reconnect handling. Keyboard: F9 captures/releases
+                       the mouse, Esc releases capture, F10/F11 toggles
+                       fullscreen. Device selection lists matched Openterface
+                       devices and AVFoundation cameras on macOS; the full
+                       Windows port-chain / multi-user unique pairing is not
+                       implemented yet (see README)
     --device           Video device unique id / camera path for --video/--preview,
                        or audio input unique id for --audio (default: the matched
                        Openterface device; audio never falls back to the default

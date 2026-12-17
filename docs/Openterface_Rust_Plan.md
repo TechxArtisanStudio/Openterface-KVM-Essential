@@ -7,8 +7,8 @@
 | Core 基线 | `third_party/Openterface_Core` master @ `599931189fe50b8d1fdfd6ecbe71e1ebc0345fde` |
 | 目标平台 | Windows、Linux、macOS（三平台并行） |
 | 支持设备 | Mini-KVM（Gen1）、KVM-GO（Gen3）、V3 |
-| 更新日期 | 2026-12-16 |
-| 状态 | 进行中（Phase 0 骨架完成；macOS Phase 1 串口链路与输入包、Phase 2 设备发现/匹配/芯片 HID/USB 模式、Phase 3 视频采集与预览、Phase 4 音频回环、Phase 5 键鼠输入捕获与映射完成并真机 `--hardware` 34 passed/0 failed；Windows/Linux 后端与真机待验证） |
+| 更新日期 | 2026-12-17 |
+| 状态 | 进行中（Phase 0 骨架完成；macOS Phase 1 串口链路与输入包、Phase 2 设备发现/匹配/芯片 HID/USB 模式、Phase 3 视频采集与预览、Phase 4 音频回环、Phase 5 键鼠输入捕获与映射、Phase 6 会话编排/热插拔/基础 UI 完成并真机 `--hardware` 34 passed/0 failed；Phase 6 真机 UI 拔插/角色切换与 Windows/Linux 后端待验证） |
 
 ---
 
@@ -385,20 +385,22 @@ Openterface UAC 输入（target 音频）
 **目标**：完整会话生命周期与热插拔恢复，提供日常可用的精简 UI。
 
 **代码改动**
-- [ ] `kvm` `Session` 状态机：Discovering→Opening→Initializing→Ready→Reconnecting→Disconnected；错误分类与重试；去抖（Linux USB 重枚举 ≥1500ms，其他 300–500ms）
-- [ ] 热插拔：统一 1s 轮询（HID/串口/摄像头/音频），diff 触发事件；断开时释放 Core transport（`op_native_transport_release`）与 session/controller；重连后重新枚举、重新绑定、重跑启动初始化；避免 RTS/DTR 在海量错误时复位风暴
-- [ ] `app` UI：视频窗口；精简工具栏（连接状态、设备名/代际、USB host/target 切换、全屏、鼠标捕获、音量滑块/静音）；状态栏（HDMI 连接/分辨率、芯片、固件版本、串口/视频/音频状态）；错误横幅
-- [ ] 多设备：枚举到多个设备时允许选择（不实现完整 Windows 端口链/多户唯一配对，先按设备列表选择；限制写入 README/计划）
+- [x] `kvm` `Session` 状态机：Discovering→Opening→Initializing→Ready→Reconnecting→Disconnected；错误分类与重试；去抖（Linux USB 重枚举 ≥1500ms，其他 300–500ms）
+- [x] 热插拔：统一 1s 轮询（HID/串口/摄像头/音频），diff 触发事件；断开时释放 Core transport（`op_native_transport_release`）与 session/controller；重连后重新枚举、重新绑定、重跑启动初始化；避免 RTS/DTR 在海量错误时复位风暴
+- [x] `app` UI：视频窗口；精简工具栏（连接状态、设备名/代际、USB host/target 切换、全屏、鼠标捕获、音量滑块/静音）；状态栏（HDMI 连接/分辨率、芯片、固件版本、串口/视频/音频状态）；错误横幅
+- [x] 多设备：枚举到多个设备时允许选择（不实现完整 Windows 端口链/多户唯一配对，先按设备列表选择；限制写入 README/计划）
 
 **测试**
-- [ ] 单元：状态机转换表全覆盖；去抖计时逻辑；重连顺序断言（关闭顺序/重绑顺序/无重复打开串口）
-- [ ] 集成：假后端注入“仅视频断开 / 仅串口断开 / 仅音频断开 / 整体拔出再插入 / 初始化失败”等场景，断言事件序列与最终状态
-- [ ] 真机：三平台运行中拔插 USB、拔插 HDMI、切换 USB host/target，UI 状态与实际一致
+- [x] 单元：状态机转换表全覆盖；去抖计时逻辑；重连顺序断言（关闭顺序/重绑顺序/无重复打开串口）
+- [x] 集成：假后端注入“仅视频断开 / 仅串口断开 / 仅音频断开 / 整体拔出再插入 / 初始化失败”等场景，断言事件序列与最终状态
+- [ ] 真机：三平台运行中拔插 USB、拔插 HDMI、切换 USB host/target，UI 状态与实际一致（macOS KVM-GO `--probe`/`--hardware` 回归 34 passed/0 failed；`--preview` 在非交互终端受摄像头 TCC 限制退出码 3，UI 交互与拔插/角色切换需在已授权 `.app` 中由用户验证；Windows/Linux 待验证）
 
 **验收标准**
 - 三平台运行 30 分钟无卡死/泄漏式重试；拔插后自动恢复视频、音频与控制
 - 串口始终单句柄打开；无 DTR/RTS 复位循环
 - 基础 UI 可完成全部核心操作
+
+> Phase 6（macOS 路径 + 跨平台纯逻辑）进度（2026-12-17）：`openterface-kvm` 新增 `hotplug.rs`（`Subsystem::{Hid,Serial,Camera,Audio}`、`DevicePresence`/`PresenceDelta` diff、`HotplugTracker`：统一 1s 轮询 `poll_due`、变更需稳定 `debounce_for_current_os()`（Linux `linux_reenumerate_ms=1500`，其他 `debounce_ms=400`）才提交、抖动重置/回退取消、`pending()`/`reset()`，6 单测）与 `orchestrator.rs`（`SessionBackend` 后端抽象与 `SessionOrchestrator`：Discovering→Opening→Initializing→Ready→Reconnecting→Disconnected 全生命周期；打开顺序 `open_serial→open_control→start_video→start_audio`，关闭顺序 `release_input→close_serial→close_control→stop_video→stop_audio`；串口单句柄（重复打开由后端拒绝，`opens==closes`）；重连间隔 `reconnect_interval_ms=1000`、预算 `max_reconnect_attempts=5` 耗尽进入 Disconnected 终态、失败分类 `ErrorClass::{Transient,Unplugged,Permission,Unsupported}`；仅摄像头断开/恢复走 `stop_video`/`start_video` 不影响会话，仅音频断开/恢复 `stop_audio`/`start_audio` 且失败不阻断 Ready，控制/串口丢失走整体 teardown+重连；`restart_video()` 在 Ready 下重建失败的视频管道、`pending_presence()` 供 UI 在轮询间隔内推进去抖；`restart()`/`shutdown()` 释放全部资源；14 单测含 12 个 FakeBackend 集成场景：初始连接/整体拔出再插/仅串口/仅视频/仅音频/音频启动失败/初始化失败重试耗尽/open_control 失败/无设备去抖/restart/shutdown/LinkPresence 映射/restart_video/pending_presence）；`session.rs` 增加 `reconnect_cycle` 计数（重连周期内 Opening/Initializing 失败累计 attempts）、`hotplug_poll_ms=1000`、`classify_session_error`，状态机转换表穷举测试。`openterface-platform` macOS `enumerate_usb_devices()` 改用 IOKit `IOUSBHostDevice` 直接枚举（`backend="iokit"`，替代 ~4s `system_profiler`/`ioreg` 回退；真机实测 11 设备/2 匹配、`--probe` 约 1.2s）。`openterface-app`（仅 macOS）新增 `preview_session.rs`：后台 `openterface-hotplug` 统一 1s 轮询（IOKit USB/HID/serial callout、AVF 相机 id 变化才重跑 camera 枚举、CoreAudio Openterface 音频输入），`RawSnapshot`/`PreviewDeviceInfo`/`device_entries` 多设备列表、`presence_for_device` 按目标设备过滤并喂给编排器；`PreviewBackend` 实现 `SessionBackend`（`SerialSession` 所有权从 `HostInput` 移至编排器后端、`ChipSession` 控制芯片 init/HDMI 状态轮询/固件与芯片标签、`CapturePipeline` 视频、`PreviewAudio` 回环与 400ms 首次淡入、`UsbModeController` host/target 查询与切换（CH32V208 串口 0x17，仅 legacy CH9329 写寄存器后脉冲 DTR）、`restart_video` 用 `open_preview_source` 重开相机）；`preview_input.rs` 改为 `detached` + `attach_serial`/`close_serial`/`release_input`/`serial_transport`，从结构上保证单一串口句柄；`preview.rs` 重写为 `SessionOrchestrator` 驱动：工具栏（连接状态/尝试次数/错误分类/Retry、多设备 ComboBox 选择、USB Host/Target 切换、全屏 F10、鼠标捕获 F9 与 Relative/Absolute、音量滑块/静音、错误提示）、状态栏（HDMI 连接/分辨率/帧率、芯片/降级、固件、串口、视频状态、音频状态、profile、帧尺寸/序号/identical、显存统计、协商格式、输入连接/发送包、设备 id/选择原因）、多行错误横幅、Hotplug/Transition/Video failed 日志；`main.rs` 注册模块并更新 `--preview`/`--device` 帮助。`cargo test --workspace` **325 passed / 0 failed**（app 55（47+8 CLI）、audio 32、core 27、input 49、kvm 84（54+12+2+4+5+7）、platform 35、video 43；较 Phase 5 新增 28：kvm +24（session +4、hotplug +6、orchestrator +14）、app +4），fmt/clippy/build 全绿；KVM-GO 真机 `--probe` 输出 `usb backend: iokit`、`11 total, 2 matched`、逻辑设备 `345f:2132@00200000`，`--hardware` **34 passed / 0 failed (PASS)**（elapsed 1546 ms）；本机 `--preview` 因非交互终端摄像头 TCC `not-determined` 退出码 3（与 Phase 3/4/5 相同），窗口 UI 交互、运行中拔插 USB/HDMI 与 host/target 实际切换需在已授权 `.app` 中由用户验证。多设备限制：仅按 `MatchedDevice` + AVFoundation 设备列表选择，未实现完整 Windows 端口链/多户唯一配对；音频 presence 目前取全部 Openterface 音频输入（单设备场景精确，多设备待细化）。未覆盖：Windows/Linux 后端与真机；运行 30 分钟稳定性与真实热插拔恢复数据。
 
 ---
 
@@ -498,6 +500,6 @@ Openterface UAC 输入（target 音频）
 - [x] Phase 3 — 三平台原生视频采集与显示（macOS AVFoundation + 跨平台纯逻辑 + egui 预览已完成；Windows MF / Linux V4L2 与真机待验证）
 - [x] Phase 4 — 三平台原生音频链路（macOS CoreAudio + 跨平台纯逻辑已完成；Windows WASAPI / Linux ALSA 与真机待验证）
 - [x] Phase 5 — 键鼠输入捕获与映射（macOS 路径 + 跨平台纯逻辑已完成，KVM-GO 真机 `--hardware` 含输入报告写入 smoke 34 passed/0 failed；target 交互打字/鼠标/捕获与 Windows/Linux 后端待用户验证）
-- [ ] Phase 6 — 会话编排、热插拔、基础 UI
+- [x] Phase 6 — 会话编排、热插拔、基础 UI（macOS 路径 + 跨平台纯逻辑已完成；`--probe`/`--hardware` 真机回归通过，UI 拔插/角色切换交互与 Windows/Linux 后端待用户验证）
 - [ ] Phase 7 — 三平台打包与 CI
 - [ ] Phase 8 — 全设备真机矩阵验收与性能/稳定性

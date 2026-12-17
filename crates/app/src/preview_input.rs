@@ -13,21 +13,19 @@
 //! - focus loss releases every key/button and drops the grab
 //!
 //! Complete [`InputPacket`]s are written byte-for-byte to the KVM serial
-//! session opened at startup; if the serial port is unavailable the preview
-//! keeps running (video/audio unaffected) and reports the error in the UI.
+//! session handed in by the session orchestrator through
+//! [`HostInput::attach_serial`]; while the transport is closed the router
+//! still updates its state but writes are skipped, and the session UI reports
+//! the reconnect state.
 
 use eframe::egui;
 use openterface_core::input::keyboard_flags;
-use openterface_core::SerialChipKind;
+use openterface_core::SerialTransport;
 use openterface_input::{
     GrabMode, HostPlatform, InputPacket, InputRouter, InputStats, ModifierSnapshot, MouseButton,
     MouseMode, PhysicalKey, PointerCapture, PointerCaptureState, Viewport,
 };
 use openterface_kvm::serial::SerialSession;
-use openterface_platform::{
-    enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
-    match_devices, Generation, MatchedDevice,
-};
 
 /// Hotkey toggling pointer capture (Esc releases capture while active).
 pub const CAPTURE_HOTKEY: egui::Key = egui::Key::F9;
@@ -296,11 +294,13 @@ pub fn cursor_commands(state: &PointerCaptureState) -> (egui::viewport::CursorGr
 #[derive(Debug, Clone)]
 pub struct InputSnapshot {
     pub connected: bool,
+    #[allow(dead_code)]
     pub serial_error: Option<String>,
     pub send_error: Option<String>,
     pub capture: PointerCaptureState,
     pub relative_supported: bool,
     pub policy_reason: &'static str,
+    #[allow(dead_code)]
     pub stats: InputStats,
     pub sent_packets: u64,
 }
@@ -322,7 +322,7 @@ pub struct HostInput {
 }
 
 impl HostInput {
-    /// Session without a serial transport (used by tests and as fallback).
+    /// Session without a serial transport (the orchestrator attaches one).
     pub fn detached(platform: HostPlatform) -> Self {
         Self {
             router: InputRouter::with_keyboard_flags(keyboard_flags::NONE),
@@ -340,43 +340,45 @@ impl HostInput {
         }
     }
 
-    /// Open the matched device's serial session (best-effort).
-    pub fn connect(preferred_camera_id: Option<&str>) -> Self {
-        let mut input = Self::detached(HostPlatform::current());
-        input.try_open_serial(preferred_camera_id);
-        input
-    }
-
-    /// Retry opening the serial session after a failure.
-    pub fn reconnect(&mut self, preferred_camera_id: Option<&str>) {
-        self.try_open_serial(preferred_camera_id);
-    }
-
-    fn try_open_serial(&mut self, preferred_camera_id: Option<&str>) {
+    /// Attach the single serial session opened by the orchestrator.
+    ///
+    /// Starts from a clean all-released state because the target may have
+    /// missed releases while the link was down.
+    pub fn attach_serial(&mut self, session: SerialSession) {
         self.close_serial();
-        match open_serial_session(preferred_camera_id) {
-            Ok(session) => {
-                self.serial = Some(session);
-                self.serial_error = None;
-                self.send_error = None;
-                // The target may have missed releases while the link was down
-                // (or while a previous session was open); start from a clean
-                // all-released state.
-                if let Ok(packets) = self.router.release_all() {
-                    let _ = self.emit(packets);
-                }
-            }
-            Err(error) => {
-                self.serial = None;
-                self.serial_error = Some(error);
-            }
+        self.serial = Some(session);
+        self.serial_error = None;
+        self.send_error = None;
+        if let Ok(packets) = self.router.release_all() {
+            let _ = self.emit(packets);
         }
+        self.router.set_mode(self.capture.state().mouse_mode);
+        self.wheel.reset();
+        self.last_viewport = None;
     }
 
-    fn close_serial(&mut self) {
+    /// Close and release the serial transport (called by the orchestrator).
+    pub fn close_serial(&mut self) {
         if let Some(mut session) = self.serial.take() {
             let _ = session.close();
         }
+    }
+
+    /// Borrow the serial transport for USB role-switch binding.
+    pub fn serial_transport(&self) -> Option<&SerialTransport> {
+        self.serial.as_ref().and_then(|session| session.transport())
+    }
+
+    /// Release every target key/button while the serial link is still open
+    /// and drop pointer capture. Used on teardown/reconnect.
+    pub fn release_input(&mut self) {
+        if let Ok(packets) = self.router.release_all() {
+            let _ = self.emit(packets);
+        }
+        self.capture.deactivate();
+        self.router.set_mode(self.capture.state().mouse_mode);
+        self.wheel.reset();
+        self.last_viewport = None;
     }
 
     pub fn connected(&self) -> bool {
@@ -387,6 +389,7 @@ impl HostInput {
         self.serial_error.as_deref()
     }
 
+    #[allow(dead_code)]
     pub fn capture_state(&self) -> PointerCaptureState {
         self.capture.state()
     }
@@ -692,12 +695,11 @@ impl HostInput {
         }
     }
 
-    /// Release all inputs and close the serial session on window exit.
+    /// Release all inputs and close the serial session (legacy helper used by
+    /// tests; the orchestrator drives `release_input`/`close_serial` directly).
+    #[allow(dead_code)]
     pub fn shutdown(&mut self) {
-        if let Ok(packets) = self.router.release_all() {
-            let _ = self.emit(packets);
-        }
-        self.capture.deactivate();
+        self.release_input();
         self.close_serial();
     }
 
@@ -743,55 +745,6 @@ impl HostInput {
             }
         )
     }
-}
-
-/// Prefer the serial companion of the previewed camera, then a CH32V208
-/// KVM-GO Gen3 device, then any matched serial device.
-fn select_serial_device<'a>(
-    matched: &'a [MatchedDevice],
-    preferred_camera_id: Option<&str>,
-) -> Option<&'a MatchedDevice> {
-    if let Some(camera_id) = preferred_camera_id {
-        if let Some(device) = matched.iter().find(|device| {
-            device.serial_node.is_some() && device.camera_path.as_deref() == Some(camera_id)
-        }) {
-            return Some(device);
-        }
-    }
-    let mut candidates: Vec<&MatchedDevice> = matched
-        .iter()
-        .filter(|device| device.serial_node.is_some())
-        .collect();
-    candidates.sort_by_key(|device| {
-        (
-            u8::from(device.serial_chip != Some(SerialChipKind::Ch32v208)),
-            u8::from(device.generation != Generation::KvmGoGen3),
-            device.device_id.clone(),
-        )
-    });
-    candidates.first().copied()
-}
-
-fn open_serial_session(preferred_camera_id: Option<&str>) -> Result<SerialSession, String> {
-    openterface_platform::register_host_backends()
-        .map_err(|error| format!("register host backends: {error}"))?;
-    let usb = enumerate_usb();
-    let hid = enumerate_hid_interfaces();
-    let cameras = enumerate_cameras();
-    let serial_ports = enumerate_serial_ports();
-    let matched = match_devices(&usb, &hid, &cameras, &serial_ports);
-    let device = select_serial_device(&matched, preferred_camera_id)
-        .ok_or_else(|| "no matched Openterface serial device".to_string())?;
-    let port = device
-        .serial_path
-        .clone()
-        .or_else(openterface_platform::macos::default_serial_port)
-        .ok_or_else(|| "no serial callout device (/dev/cu.usbmodem*)".to_string())?;
-    let mut info = device
-        .serial_device_info()
-        .ok_or_else(|| "matched device has no serial node".to_string())?;
-    info.set_serial_path(&port);
-    SerialSession::open(&info).map_err(|error| format!("open {port}: {error}"))
 }
 
 #[cfg(test)]

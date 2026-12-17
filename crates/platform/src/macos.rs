@@ -25,6 +25,7 @@ use openterface_core::{
 };
 use serde::Serialize;
 
+use crate::enumerate::UsbDevice;
 use crate::match_rules::SerialPortDescriptor;
 
 pub const BACKEND_NAME: &str = "iokit+posix";
@@ -84,6 +85,7 @@ extern "C" {
         plane: *const c_char,
         parent: *mut u32,
     ) -> IoReturn;
+    fn IORegistryEntryGetName(entry: u32, name: *mut c_char) -> IoReturn;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -1248,6 +1250,95 @@ pub fn default_serial_port() -> Option<String> {
         .collect();
     names.sort();
     names.first().map(|name| format!("/dev/{name}"))
+}
+
+// ── USB device enumeration (IOKit) ──────────────────────────────────────
+
+/// Enumerate `IOUSBHostDevice` registry entries directly through IOKit.
+///
+/// Returns `None` only when the IOKit lookup itself fails (matching
+/// dictionary or iterator unavailable), so callers can fall back to
+/// `system_profiler`/`ioreg`. An empty `Some` list means no USB host devices
+/// are present in the registry. This keeps the 1 s hot-plug poll and
+/// `--probe` in the millisecond range instead of spawning `system_profiler`
+/// and `ioreg` (whose fallback path took ~4 s).
+pub fn enumerate_usb_devices() -> Option<Vec<UsbDevice>> {
+    unsafe {
+        let matching = IOServiceMatching(c"IOUSBHostDevice".as_ptr());
+        if matching.is_null() {
+            return None;
+        }
+        let mut iterator: u32 = 0;
+        // `IOServiceGetMatchingServices` consumes the matching dictionary.
+        let kr = IOServiceGetMatchingServices(
+            K_IO_MAIN_PORT_DEFAULT,
+            matching as *const c_void,
+            &mut iterator as *mut u32,
+        );
+        if kr != 0 {
+            return None;
+        }
+        let mut devices = Vec::new();
+        if iterator == 0 {
+            return Some(devices);
+        }
+        loop {
+            let entry = IOIteratorNext(iterator);
+            if entry == 0 {
+                break;
+            }
+            if let Some(device) = usb_device_from_entry(entry) {
+                devices.push(device);
+            }
+            IOObjectRelease(entry);
+        }
+        IOObjectRelease(iterator);
+        devices.sort_by(|a, b| {
+            (a.vendor_id, a.product_id, &a.location).cmp(&(b.vendor_id, b.product_id, &b.location))
+        });
+        devices.dedup_by(|a, b| {
+            a.vendor_id == b.vendor_id && a.product_id == b.product_id && a.location == b.location
+        });
+        Some(devices)
+    }
+}
+
+unsafe fn usb_device_from_entry(entry: u32) -> Option<UsbDevice> {
+    let vendor_id = iokit_number_property(entry, "idVendor").and_then(|v| u16::try_from(v).ok())?;
+    let product_id =
+        iokit_number_property(entry, "idProduct").and_then(|v| u16::try_from(v).ok())?;
+    let location = iokit_number_property(entry, "locationID")
+        .and_then(|v| u32::try_from(v).ok())
+        .map(|id| format!("{id:08x}"))
+        .unwrap_or_default();
+    let pick_string = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|key| {
+                let value = iokit_string_property(entry, key);
+                value.filter(|text| !text.is_empty())
+            })
+            .unwrap_or_default()
+    };
+    let mut name = pick_string(&["USB Product Name", "kUSBProductString"]);
+    if name.is_empty() {
+        let mut buffer = [0 as c_char; 256];
+        if IORegistryEntryGetName(entry, buffer.as_mut_ptr()) == 0 {
+            name = CStr::from_ptr(buffer.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    let manufacturer = pick_string(&["USB Vendor Name", "kUSBVendorString"]);
+    let serial_number = pick_string(&["USB Serial Number", "kUSBSerialNumberString"]);
+    Some(UsbDevice {
+        vendor_id,
+        product_id,
+        name,
+        manufacturer,
+        serial_number,
+        location,
+        backend: "iokit".to_string(),
+    })
 }
 
 // ── Serial port enumeration (IOKit) ─────────────────────────────────────

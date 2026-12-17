@@ -49,9 +49,17 @@ mod imp {
     use super::UsbDevice;
     use crate::usb_parse::{parse_ioreg_usb, parse_system_profiler_usb};
 
-    pub const BACKEND_NAME: &str = "system_profiler+ioreg";
+    pub const BACKEND_NAME: &str = "iokit";
 
     pub fn enumerate() -> Vec<UsbDevice> {
+        // IOKit matching keeps hot-plug polling and --probe in the
+        // millisecond range; fall back to system_profiler/ioreg only if the
+        // IOKit lookup itself is unavailable or yields nothing.
+        if let Some(devices) = crate::macos::enumerate_usb_devices() {
+            if !devices.is_empty() {
+                return devices;
+            }
+        }
         let profiler = system_profiler();
         if !profiler.is_empty() {
             return profiler;

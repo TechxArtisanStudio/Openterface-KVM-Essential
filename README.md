@@ -14,7 +14,7 @@
 ## 文档
 
 - [计划方案](docs/Openterface_Rust_Plan.md)
-- [平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3 / Phase 4 / Phase 5）](docs/platform-notes.md)
+- [平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3 / Phase 4 / Phase 5 / Phase 6）](docs/platform-notes.md)
 
 ## 快速开始（三平台阶段诊断，当前 macOS 后端最完整）
 
@@ -45,10 +45,15 @@ open target/Openterface.app --args --preview
 # 排查卡帧/无信号：把 AVFoundation 事件、每秒采集/上屏统计与帧指纹写入日志
 open target/Openterface.app --args --preview --log /tmp/op_preview.log
 # 预览窗口键鼠控制 target：F9 捕获/释放鼠标（相对模式锁定光标），Esc 释放捕获，F10/F11 全屏
-# 底栏 input 行显示串口连接、捕获/鼠标模式、grab 与包统计，可切换 Mouse 模式或 Reconnect input
+# 工具栏：会话状态/Retry、多设备选择、USB Host/Target 切换、全屏、鼠标捕获与 Relative/Absolute、音量/静音
+# 状态栏：HDMI 连接/分辨率、芯片/固件、串口/视频/音频状态、帧与输入统计；错误以横幅提示
+# 运行中拔插 USB/HDMI 由统一 1s 热插拔轮询 + 去抖自动重连并恢复视频/音频/控制
+# 多设备限制：按匹配设备列表 + AVFoundation 摄像头选择，未实现完整 Windows 端口链/多户唯一配对
 ```
 
 ## 状态
+
+**Phase 6（macOS 路径 + 跨平台纯逻辑）** 已完成：`openterface-kvm` 新增 `hotplug`（统一 1s 轮询、`DevicePresence`/`PresenceDelta`、`HotplugTracker` 去抖：Linux ≥1500ms、其他 400ms）与 `orchestrator`（`SessionOrchestrator<SessionBackend>` 完整生命周期 Discovering→Opening→Initializing→Ready→Reconnecting→Disconnected、打开/关闭固定顺序、串口单句柄、重连间隔与预算耗尽终态、错误分类、仅摄像头/仅音频热插拔不打断会话、音频失败不阻断、Ready 下视频失败 `restart_video`、`restart()/shutdown()` 有序释放；14 单测 + 12 个假后端集成场景），`session.rs` 补全重连周期计数与转换表穷举测试；`openterface-platform` macOS USB 枚举切到 IOKit `IOUSBHostDevice`（`backend="iokit"`，`--probe` 约 1.2s）；`openterface-app` 新增 `preview_session.rs`（后台 `openterface-hotplug` 统一热插拔发现、`PreviewBackend` 实现 `SessionBackend`：串口所有权移交、ChipSession/HDMI 轮询、CapturePipeline 视频重开、CoreAudio 回环与首次淡入、USB Host/Target 切换与 DTR 仅限 legacy CH9329）并重写 `preview.rs` 为由编排器驱动的视频窗口（工具栏：会话状态/Retry/错误分类、多设备选择、USB 模式、全屏、鼠标捕获/模式、音量/静音；状态栏：HDMI/芯片/固件/串口/视频/音频/profile/帧/输入/设备与选择原因；多行错误横幅；紧凑/展开诊断日志）。`cargo test --workspace` **325 passed / 0 failed**（app 55、audio 32、core 27、input 49、kvm 84、platform 35、video 43），fmt/clippy/build 全绿；KVM-GO 真机 `--probe`（`usb backend: iokit`，11 设备/2 匹配）与 `--hardware` **34 passed / 0 failed**（elapsed 1546 ms）通过。**限制/未覆盖**：多设备选择仅按匹配设备列表 + AVFoundation 摄像头（未实现完整 Windows 端口链/多户唯一配对）；音频 presence 暂取全部 Openterface 音频输入（单设备精确）；`--preview` 真机 UI 交互、运行中拔插 USB/HDMI、host/target 实际切换与 30 分钟稳定性需在已授权 `.app` 中验证（当前非交互终端摄像头 TCC 拒绝，`--preview` 开窗前退出码 3）；Windows/Linux 后端与真机由用户单独验证。
 
 **Phase 5（macOS 路径 + 跨平台纯逻辑）** 已完成：`openterface-input` 新增 `physical`（物理键→US HID usage 表、左右修饰键位、macOS Command→GUI）、`capture`（`PointerCapture` 状态机与 `RelativePointerPolicy`：macOS/Windows `Locked`、Linux X11 `Confined`、Wayland 自动回退绝对模式）、`router`（`InputRouter`/`InputPacket`/`InputStats`：重复按下与自动重复不重发、6 键上限、修饰键同步、绝对坐标黑边钳制/同坐标去重/拖动保持按钮、滚轮分片、相对位移 ±127 分片与限速、切换模式先释放旧模式、失焦/全释放）、`mouse` 扩展 `MouseButton`/`Viewport`/`RelativeMotion`；`tests/router_golden.rs` 逐字节 golden。`openterface-app` `--preview` 新增键鼠转发：egui 事件/修饰键经 `InputRouter` 生成完整 CH9329 包逐字节写入 `SerialSession`（`F9` 捕获/释放、`Esc` 释放、`F10/F11` 全屏），底栏 `input:` 状态/统计/错误与 Capture/Release、Mouse 模式、Reconnect input 按钮，`--log` 每秒与退出追加 `input_*` 统计；`openterface-kvm` 新增 mock 串口逐字节转发测试。`cargo test --workspace` **297 passed / 0 failed**（app 51、audio 32、core 27、input 49、kvm 60、platform 35、video 43），fmt/clippy 全绿；KVM-GO 真机 `--hardware` **34 passed / 0 failed**（含 14 字节键盘释放报告写入与链路存活校验）。target 实际打字/鼠标/捕获交互、真实指针锁定手感与 Windows/Linux 输入后端待用户在对应环境验证。
 

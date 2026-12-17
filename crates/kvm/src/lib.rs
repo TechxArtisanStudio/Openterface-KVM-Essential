@@ -20,12 +20,24 @@
 //! - [`usb_mode::UsbModeController`]: CH32V208 serial vs MS21xx register USB
 //!   role switching (plus legacy DTR pulse hook)
 //!
-//! Device orchestration (transport, video, audio, hot-plug polling) is wired
-//! into [`session::SessionMachine`] in later phases; the transition table
-//! itself is host-independent and unit tested.
+//! Phase 6 wires those building blocks into the host-independent session
+//! layer:
+//!
+//! - [`session::SessionMachine`]: transition engine with reconnect-cycle
+//!   accounting, retry budget and [`ErrorClass`] classification
+//! - [`hotplug::HotplugTracker`] / [`hotplug::DevicePresence`]: unified 1 s
+//!   hot-plug snapshots with OS-specific debounce (1.5 s Linux, 400 ms others)
+//! - [`orchestrator::SessionOrchestrator`]: drives open/close ordering, single
+//!   serial handle, subsystem-only video/audio restarts and bounded retries
+//!   through a host-provided [`SessionBackend`]
+//!
+//! Hosts implement [`SessionBackend`] with their native backends
+//! (`openterface-app` does this for macOS); tests inject a recording fake.
 
 pub mod audio;
 pub mod chip;
+pub mod hotplug;
+pub mod orchestrator;
 pub mod serial;
 pub mod session;
 pub mod usb_mode;
@@ -38,11 +50,15 @@ pub use chip::{
     ChipError, ChipOptions, ChipSession, FirmwareVersion, StartupState,
     DEFAULT_MAX_CONSECUTIVE_FAILURES, LEGACY_USB_SWITCH_THRESHOLD,
 };
+pub use hotplug::{DevicePresence, HotplugTracker, PresenceDelta, Subsystem};
+pub use orchestrator::{LinkPresence, SessionBackend, SessionOrchestrator};
 pub use serial::{
     build_set_para_cfg, ChipInfo, ParamConfig, SerialError, SerialSession, CH32V208_BAUDRATE,
     CMD_GET_INFO, CMD_GET_PARA_CFG, CMD_RESET,
 };
-pub use session::{SessionConfig, SessionEvent, SessionMachine, SessionState};
+pub use session::{
+    classify_session_error, ErrorClass, SessionConfig, SessionEvent, SessionMachine, SessionState,
+};
 pub use usb_mode::{
     select_route, DtrPulse, UsbModeChange, UsbModeController, UsbModeError, UsbModeRoute,
     LEGACY_DTR_PULSE_MS,

@@ -1,6 +1,6 @@
-# 平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3）
+# 平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3 / Phase 4 / Phase 5 / Phase 6）
 
-> 记录 Phase 0/1/2/3 期间在三平台/本机实测得到的结论、环境差异与待真机验证项。
+> 记录 Phase 0–6 期间在三平台/本机实测得到的结论、环境差异与待真机验证项。
 > 计划中的待验证清单编号见 `docs/Openterface_Rust_Plan.md` §6。
 
 ## 1. 本机基线（2026-12-16）
@@ -47,7 +47,7 @@
 | `system_profiler SPUSBDataType -json` | 返回 `{"SPUSBDataType":[]}`（空数组），但本机实际有 USB 设备（见下）；耗时约 4s |
 | `ioreg -r -c IOUSBHostDevice -l -w 0` | 正常列出 7 个设备，耗时远低于 1s |
 
-由于 `system_profiler` 在当前环境返回空，`platform` 的 macOS 枚举实现为：先调 `system_profiler` 并解析 JSON；若结果为空则回退解析 `ioreg` 文本（`backend = "ioreg"`，`usb_backend = "system_profiler+ioreg"`）。两者均有 fixture 单元测试覆盖。
+由于 `system_profiler` 在当前环境返回空，`platform` 的 macOS 枚举实现为：先调 `system_profiler` 并解析 JSON；若结果为空则回退解析 `ioreg` 文本。**Phase 6 更新**：`enumerate_usb_devices()` 改为直接 IOKit 枚举 `IOUSBHostDevice`（`IOServiceMatching`/`IOServiceGetMatchingServices`/`IOIteratorNext`，读取 `idVendor`/`idProduct`/`locationID`/名称/厂商/序列号，回退 `IORegistryEntryGetName`，`backend="iokit"`，location 为 8 位十六进制小写如 `"00200000"`），`enumerate()` 优先使用 IOKit 结果，仅在为空/不可用时才回退 `system_profiler`/`ioreg`。真机实测 `--probe` 约 1.2 s（此前 `system_profiler`/`ioreg` 约 4 s），枚举 11 个 USB 设备、2 个匹配、1 个逻辑设备；`--hardware` 34 passed/0 failed（见 §3.10）。
 
 本机 `--probe --all` 实际枚举到的设备（均为无关设备，匹配数为 0）：
 
@@ -76,7 +76,7 @@
 
 ### 3.3 摄像头 / 音频（S3 / S14 / S18）
 
-- Phase 0 仅完成 `video`、`audio` crate 的纯逻辑与 Fake 测试；**Phase 3** 完成 macOS AVFoundation 视频后端（见 §3.7）；**Phase 4** 完成 macOS CoreAudio 音频后端与跨平台音频回环逻辑（见 §3.8）；**Phase 5** 完成跨平台输入映射/路由/捕获状态机与 `--preview` 键鼠转发（见 §3.9）。
+- Phase 0 仅完成 `video`、`audio` crate 的纯逻辑与 Fake 测试；**Phase 3** 完成 macOS AVFoundation 视频后端（见 §3.7）；**Phase 4** 完成 macOS CoreAudio 音频后端与跨平台音频回环逻辑（见 §3.8）；**Phase 5** 完成跨平台输入映射/路由/捕获状态机与 `--preview` 键鼠转发（见 §3.9）；**Phase 6** 完成会话编排/热插拔/基础 UI（见 §3.10）。
 - **AVFoundation 实测（本机 KVM-GO + 内建/iPhone 摄像头）**：`AVCaptureDevice` 枚举 `USB3 Video` `uniqueID=0x200000345f2132`（与 platform `camera_path` 一致）与 `Ian的iPhone Camera`；KVM-GO 只有 `yuvs`(YUY2)/`420v`(NV12) 原始格式（无 MJPEG），含 1920x1080@25/30/50/60 等；`availableVideoCVPixelFormatTypes` 含 `2vuy yuvs 420v 420f 0x20 BGRA`，当前 shim 直接要求输出 `kBGRA32`。`AVCaptureDeviceTypeExternal`（macOS 14+）与 `BuiltInWideAngleCamera` 用于枚举。
 - **TCC 权限**：本机非交互终端下 `authorizationStatus=0`（not-determined），`requestAccessForMediaType` 返回拒绝（环境限制）；shim 仍保留请求与状态映射（Authorized/NotDetermined/Denied/Restricted/Unknown → `PermissionDenied` 或授权成功），`--video` 实测报告 `authorization=not-determined`、`permission_requested=true`、退出码 3。授权需通过 `scripts/macos-bundle.sh` 生成的 ad-hoc 签名 `target/Openterface.app`（`Info.plist` 含 `NSCameraUsageDescription`），在「系统设置 > 隐私与安全性 > 相机」授权后运行；真机 1080p30 采集/显示与延迟测量待用户授权后验证。
 - **CoreAudio 实测（Phase 4，本机 KVM-GO + EarPods）**：见 §3.8（设备枚举/`model_uid` 匹配、48kHz 2ch 输入→默认输出 44.1kHz 2ch 重采样回环、TCC 状态/请求、`NSMicrophoneUsageDescription`）。
@@ -221,6 +221,24 @@ Core mock 与 `kvm::serial::SerialSession`：
 - **验证结果**：`cargo test --workspace` **297 passed / 0 failed**（app 51、audio 32、core 27、input 49、kvm 60、platform 35、video 43；较 Phase 4 新增 42：input +29、kvm +2、app +11）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过，`cargo build --workspace` 通过。
 - 未覆盖：target 实际打字/鼠标移动/点击/拖动/滚轮/捕获释放的 `.app` 交互验证（当前非交互终端摄像头 TCC 拒绝，`--preview` 在开窗前退出码 3，无法进入窗口）；真实指针锁定下相对 Y 方向与滚轮方向/速度手感；egui 无法区分主键盘与小键盘键位（映射主键位置，留待 winit 物理键层扩展）；Windows/Linux 输入后端与真机。
 
+### 3.10 Phase 6 会话编排、热插拔与基础 UI（2026-12-17，macOS 路径 + 跨平台纯逻辑）
+
+- **`openterface-kvm`**（单测 54 + 集成 30；较 Phase 5 新增 24 单测）：
+  - `session.rs`：补全 `SessionMachine` 重连周期语义（`ReconnectSucceeded`→`Opening` 并置 `reconnect_cycle=true`，周期内 `OpenFailed`/`InitFailed` 累计 `reconnect_attempts`，达到 `max_reconnect_attempts`→`Disconnected` 并写 `last_error="reconnect attempts exhausted"`，`InitSucceeded`→`Ready` 清零 attempts/cycle/error；`Reconnecting` 下 `ReconnectFailed` 直接计数；`DeviceLost` 进入 `Reconnecting` 清 budget；`Shutdown` 任意状态→`Disconnected` 终态）。`ErrorClass::{Transient,Unplugged,Permission,Unsupported}` 与 `classify_session_error`（permission/denied/not authorized→Permission；not found/no such/no matched/disconnected/unplugged/no video capture device→Unplugged；unsupported/no supported→Unsupported；其余 Transient），仅作 UI/日志/策略标注，编排器按预算重试。`SessionConfig` 增加 `hotplug_poll_ms=1000` 与 `debounce_for_current_os()`（Linux `linux_reenumerate_ms=1500`，其他 `debounce_ms=400`）；新增状态机转换表穷举、重连周期累计/成功清零、错误分类、默认配置单测。
+  - `hotplug.rs`（新，6 单测）：`Subsystem::{Hid,Serial,Camera,Audio}`（`ALL`/`label`）、`DevicePresence{pub hid,serial,camera,audio: BTreeSet<String>}`（`set/contains/has/is_empty`、`diff(&next)->PresenceDelta{added,removed}`、`PresenceDelta::touches/added_in/removed_in`）、`HotplugTracker::{new(config),with_timings(poll_interval_ms,debounce_ms),poll_interval,debounce,stable,pending,poll_due(now,last_poll),reset,observe(now,snapshot)->Option<PresenceDelta>}`：与 stable 相同清 pending；变更需持续 `debounce` 才提交并返回 diff；窗口内换值重置计时、回退回 stable 取消；`debounce==0` 立即提交；首次 poll 总到期，之后 `>= poll_interval`。单测覆盖 diff、400ms 边界提交、抖动取消/重置、Linux ≥1500ms、1s 轮询节奏、reset 重新发现。
+  - `orchestrator.rs`（新，14 单测含 12 个 FakeBackend 集成场景）：`LinkPresence{hid,serial,camera,audio}` 与 `SessionBackend` trait（`release_input/close_serial/close_control/stop_video/stop_audio/open_serial/open_control/start_video/start_audio`）。`SessionOrchestrator<B>`：`poll(now, snapshot)` 观察去抖后 `step` 只读 `stable`；`tick(now)` 仅在 Reconnecting 且 `next_retry_at` 到期时重试（无操作无风暴）；`pending_presence()` 供宿主在两次 1s 轮询间重观察以按时提交去抖。打开顺序 `open_serial→open_control→start_video`（若相机在场）`→start_audio`（若音频在场，best-effort 失败只记 `audio_error` 不阻断 Ready）`→Ready`；关闭 `teardown()` 顺序 `release_input→close_serial→close_control→stop_video→stop_audio`（仅在资源活动时执行）；`open_serial` 失败/`open_control` 失败/`begin_init` 视频失败均分类错误+`after_failure`（Reconnecting 设 `next_retry_at=now+reconnect_interval_ms=1000`，否则 teardown）；Ready 下 `!serial || (hid_expected && !hid)`→`DeviceLost`+teardown+重连；仅摄像头丢失→`stop_video`，回来且 `video_expected`→`start_video`；仅音频丢失→`stop_audio` 并重置 `audio_attempted`，回来重试一次（失败置 attempted 避免每 tick 重试）；`restart_video()` 在 Ready 下只 stop/start 视频并记录 `video_error`；`restart()` teardown+重建 state machine+`tracker.reset()`；`shutdown()` 进入终态并 teardown。测试断言操作序列、串口 `opens==closes`、无重复打开/关闭、重连预算耗尽终态、无设备时去抖、restart/shutdown 及新增 `restart_video`/`pending_presence` 场景。
+  - 串口单句柄与无 DTR 复位风暴：`SerialTransport` `Drop` 调 `op_native_transport_release`、`SerialSession::close()` 关闭并释放；`UsbModeController::bind` 不触发 DTR，仅 legacy CH9329 `ChipRegisterWithDtrPulse` 在 `set` 成功后脉冲一次 500ms（KVM-GO CH32V208 走串口 `0x17`），恢复重试不会触发 DTR/RTS 循环。
+- **`openterface-platform`**：macOS `enumerate_usb_devices()` 新增 IOKit `IOUSBHostDevice` 直接枚举并接入 `enumerate()`（见 §3.1），真机 `--probe` 输出 `usb backend: iokit`、`usb devices: 11 total, 2 matched`、逻辑设备 `345f:2132@00200000` 与 Phase 2 一致；单测仍 35（IOKit 路径为真机实测，解析/匹配回退路径已有 fixture 单测）。
+- **`openterface-app`**（仅 macOS 编译的新增/重写部分；单测 47 + CLI 8 = 55）：
+  - `macos_video.rs` 新增 `open_preview_source(device_unique_id)`（`list_avf_formats`→`select_format(None,..)`→TCC→`AvfVideoSource::open`，用于相机热插拔恢复/切换设备重建视频）。
+  - `macos_audio.rs` 新增 `present_audio_keys()`（枚举 CoreAudio 设备，过滤 `has_input && is_openterface_device`，返回 UID 列表供 1s 存在性轮询）。
+  - `preview_input.rs`：`HostInput` 不再自行打开串口（移除 `connect/reconnect/select_serial_device/open_serial_session`），改为 `HostInput::detached(platform)` + `attach_serial(session)`/`close_serial()`/`serial_transport()`/`release_input()`，串口所有权归编排器后端 `PreviewBackend`，保证单句柄；`emit()` 无串口时只维护路由状态不写包；`shutdown()` 改为 `release_input()+close_serial()`（测试兼容保留）；原有 11 单测全部通过。
+  - `preview_session.rs`（新，4 单测）：`spawn_discovery_poll(interval_ms)` 启动 `openterface-hotplug` 后台线程，先 `register_host_backends()`，初始枚举摄像头（`system_profiler`）与 AVF 设备 id 列表，此后每周期枚举 IOKit USB/HID/serial callout、AVF 相机 id（仅变化时重跑 `system_profiler` 相机枚举）与 CoreAudio Openterface 音频输入并 `match_devices`，发送 `RawSnapshot{matched,audio_keys}`；`PreviewDeviceInfo`/`device_entries` 过滤有视频能力的匹配设备、同 device_id 取最完整条目、按 KVM-GO 优先排序；`presence_for_device` 只把目标设备的 `hid_path`/`serial_path`/`camera_path` 与音频 key 写入 `DevicePresence`；`PreviewBackend::new(prepared)` 持有初始 `PreviewSource`，`update_discovery`/`refresh_target` 刷新目标设备与显示信息（目标暂时消失保留最后一次显示信息供 UI），`select_device` 切换设备并清空 HDMI/USB 缓存，`presence()` 供编排器消费。`SessionBackend` 实现：`open_serial` 取目标设备 `serial_path`（回退默认 callout）→`SerialSession::open`→`input.attach_serial`；`open_control` 依次尝试 `control_device_info`/`video_device_info`（按 profile 去重）`ChipSession::open_initialized`；`start_video` 优先消费 `pending_source`，否则 `open_preview_source(device_unique_id)`→`CapturePipeline::start`；`start_audio` `prepare_preview_audio` 并应用音量/静音（默认 80%/静音，首次运行 400ms 后自动取消静音，用户手动切换后不再自动）；`close_*`/`stop_*` 释放资源；`poll_hdmi_status`/`query_usb_mode`/`set_usb_mode` 通过 `UsbModeController::bind`（借用 `control_device`/`control`/`input.serial_transport()`/`serial_port`/`pulse_serial_dtr` DTR hook），失败记录 `usb_error` 不清空会话。测试覆盖设备列表过滤排序、presence 目标/音频、选择设备与拔出保留显示、首次淡入仅一次。
+  - `preview.rs`（重写）：`PreviewApp` 持有 `SessionOrchestrator<PreviewBackend>` 与 `DiscoveryPoller`；`update` 每帧排空快照→`update_discovery`→记录 hotplug/discovery 日志→`session.poll(now,presence)`；存在 `pending_presence` 时每帧重观察以按时提交 400ms 去抖；`tick(now)` 处理重连；状态转换日志；Ready 且 control 打开时每 1s `poll_hdmi_status()`、进入 Ready 首次 `query_usb_mode()`；Ready 下 `PipelineStatus::Failed` 自动 `restart_video()`（记录日志）；音频首次淡入同步 UI；Ready 且串口已连接才向 `HostInput::handle_frame` 转发输入。UI：顶部工具栏两行（`session: <状态>`/尝试次数/错误分类/Disconnected 时 Retry；`devices.len()>1` 时 ComboBox 设备选择否则显示 `名称 [代际]`；USB Host/Target 切换按钮（Ready+control+支持角色切换且未捕获时可用）与当前 `mode:`、不支持/控制离线提示、usb_error；全屏 F10 按钮；Capture mouse (F9)/释放提示、Relative/Absolute 切换、当前 mouse 模式/回退原因、音频状态/音量滑块 0–100%/Mute-Unmute 与 audio/video/send/device 错误、快捷键提示）；底部状态栏两行（HDMI 连接/分辨率/fps 或无信号、chip/降级、firmware、serial open/closed、video 状态+fps、audio 状态、profile 与芯片组合；帧尺寸/格式/seq/identical、shown/delivered/dropped、协商格式、input connected/sent、device unique id、selection 原因、Reconnecting/Disconnected 红色错误）；视频区黑底 letterbox 绘制纹理，无帧按会话状态显示提示，多行红底错误横幅（Reconnecting/Disconnected 详情、视频管道错误、输入串口/发送错误、设备选择错误）；`on_exit` 调用 `session.shutdown()` 按序 teardown 并写退出日志。`--log` 每秒保留原帧/音频字段并追加 `audio_input/output/format`、`session_state/error/error_class/attempts/serial_open/control_open/video_started/audio_started/session_video_error/session_audio_error/device_count/device_id/generation/profile/chip/firmware/hdmi_*/usb_mode/usb_error` 与 `input_*`；另记录 `hotplug`/`discovery`/`session transition`/`video pipeline failed`/`device selected`/`usb mode set|failed`/`session restart` 等事件行。窗口最小尺寸 960x600。
+  - `main.rs`：注册 `mod preview_session;`；`HELP` 更新 `--preview`（工具栏/状态栏/错误横幅/热插拔/USB 切换/快捷键与多设备限制）与 `--device` 说明。
+- **验证结果**：`cargo test --workspace` **325 passed / 0 failed**（app 55（47+8 CLI）、audio 32（28+4）、core 27、input 49（38+7+4）、kvm 84（54 单测+12+2+4+5+7 集成）、platform 35、video 43；较 Phase 5 新增 28：kvm +24、app +4），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --workspace` 全绿。KVM-GO 真机 `--probe`：`usb backend: iokit`、`11 total, 2 matched`，逻辑设备 `device_id=345f:2132@00200000`、`generation=kvm-go-gen3`、`profile=kvm-go-gen3`、`video_chip=MS2130S`、`serial_chip=CH32V208`、`serial_path=/dev/cu.usbmodem02615C0D11011`、`camera_path=0x200000345f2132`、`chip_registers=true`/`serial_usb_switch=true`/`usb_role_switch=true`；`--hardware` **34 passed / 0 failed (PASS)**（elapsed 1546 ms，`hid.usb_mode: target`、`serial.usb_mode: host`）。本机 `target/debug/openterface --preview --log /tmp/phase6-preview.log` 因非交互终端摄像头 TCC 状态 `not-determined` 在开窗前返回 `preview unavailable (exit 3)`（与 Phase 3/4/5 相同），因此窗口 UI、运行中拔插 USB/HDMI 与 host/target 实际切换未能在本会话真机实测。
+- **限制与未覆盖**：多设备选择仅按 `MatchedDevice` 列表 + AVFoundation 设备列表（未实现完整 Windows 端口链/多户唯一配对）；`presence_for_device` 的音频集合取全部 Openterface 音频输入（单设备精确，多设备待按设备过滤）；`ErrorClass::Unsupported` 目前仍按重连预算重试而非立即放弃；Windows/Linux 的后端、热插拔与打包待验证；`.app` 中 30 分钟稳定性、真实拔插恢复与串口单句柄运行日志需用户实测。
+
 ## 4. Spike 结论清单（P0 相关项）
 
 | 编号 | 待验证项 | 当前状态 | 结论 / 风险 / 替代方案 |
@@ -270,9 +288,17 @@ Core mock 与 `kvm::serial::SerialSession`：
 | `cargo fmt --all -- --check`（Phase 5） | 通过 |
 | `cargo clippy --workspace --all-targets -- -D warnings`（Phase 5） | 通过，无警告 |
 | `./target/debug/openterface --hardware`（Phase 5） | KVM-GO 真机：**34 passed, 0 failed (PASS)**，elapsed 5623 ms，含 `serial.session_input_write`（14 字节键盘释放报告写入 + `GET_INFO` 链路存活），见 §3.9 |
+| `cargo test --workspace`（Phase 6） | **325 passed / 0 failed**（app 55（47+8 CLI）、audio 32、core 27、input 49、kvm 84（54+12+2+4+5+7）、platform 35、video 43；较 Phase 5 新增 28：kvm +24、app +4） |
+| `cargo fmt --all -- --check`（Phase 6） | 通过 |
+| `cargo clippy --workspace --all-targets -- -D warnings`（Phase 6） | 通过，无警告 |
+| `cargo build --workspace`（Phase 6） | 通过（debug） |
+| `./target/debug/openterface --probe`（Phase 6） | KVM-GO 真机：`usb backend: iokit`，11 USB 设备/2 匹配，逻辑设备 `345f:2132@00200000`（`kvm-go-gen3`/`MS2130S`/`CH32V208`/`chip_registers=true`/`serial_usb_switch=true`/`usb_role_switch=true`），约 1.2 s，见 §3.10 |
+| `./target/debug/openterface --hardware`（Phase 6） | KVM-GO 真机：**34 passed, 0 failed (PASS)**，elapsed 1546 ms（`hid.usb_mode: target`、`serial.usb_mode: host`），见 §3.10 |
+| `./target/debug/openterface --preview --log /tmp/phase6-preview.log`（Phase 6） | 非交互终端摄像头 TCC `not-determined`，开窗前退出码 3（`preview unavailable ...`），UI/拔插/角色切换真机交互待已授权 `.app` 验证 |
 
 未完成 / 待后续阶段：
 
 - Windows、Linux 的 `cargo build --all-targets` 与 `cargo test` 尚未在对应主机/CI 上运行（当前仅 macOS；Windows/Linux 串口/HID/摄像头后端与 Phase 1/2 验证由用户在对应系统单独验证）。
 - 真机验证：KVM-GO 的 macOS HID feature 读寄存器、串口 `0x17` 查询、`GET_INFO` 及 `SerialSession` 115200 链路、Phase 2 匹配规则/芯片会话/USB 模式均已通过（`--hardware` 34 项，见 §3.4/§3.5/§3.6）；CH9329（`1A86:7523`）与 Mini-KVM / V3 设备无真机，仅 mock/单元/集成覆盖；Windows/Linux 真机输入验证待做。
 - CI workflow（`.github/workflows/ci.yml`）按计划在 Phase 7 落地；建议提前补齐三平台构建以尽早关闭 S1/S4 等平台差异项。
+- Phase 6 `--preview` UI 交互（多设备选择、USB Host/Target 切换后实际枚举状态、运行中拔插 USB/HDMI 自动恢复、串口单句柄日志、无 DTR/RTS 循环、30 分钟稳定性）需在已授权 `.app` 中由用户验证；本会话因终端 TCC 限制未进入窗口。

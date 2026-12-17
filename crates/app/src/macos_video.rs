@@ -452,6 +452,33 @@ pub fn prepare_preview(device: Option<&str>) -> Result<PreviewSource, PreviewPre
     })
 }
 
+/// Re-open an AVFoundation source for an already selected preview device.
+///
+/// Used by the session orchestrator when video restarts after a camera-only
+/// hot-plug cycle; camera permission was already requested at startup.
+pub fn open_preview_source(device_unique_id: &str) -> Result<PreviewSource, String> {
+    let formats = list_avf_formats(device_unique_id).map_err(|error| {
+        let (_, _, message) = map_video_error(&error);
+        message
+    })?;
+    let negotiated = select_format(None, &formats)
+        .ok_or_else(|| format!("device {device_unique_id} exposes no supported capture format"))?;
+    let (_status, _requested, permission_error) = acquire_permission();
+    if let Some(error) = permission_error {
+        return Err(error.message);
+    }
+    let source = AvfVideoSource::open(device_unique_id).map_err(|error| {
+        let (_, _, message) = map_video_error(&error);
+        message
+    })?;
+    Ok(PreviewSource {
+        source: Box::new(source),
+        format: negotiated,
+        device_unique_id: device_unique_id.to_string(),
+        selection_reason: "reopen".to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

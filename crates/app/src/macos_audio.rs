@@ -282,6 +282,18 @@ pub fn fill_and_run(report: &mut AudioReport, options: &AudioOptions) {
 ///
 /// Any failure is returned as a message: the preview keeps streaming video and
 /// simply reports that audio stays silent.
+pub fn present_audio_keys() -> Vec<String> {
+    list_coreaudio_devices()
+        .into_iter()
+        .filter(|device| device.has_input() && is_openterface_device(device))
+        .map(|device| device.uid)
+        .collect()
+}
+
+/// Prepare and start the audio loopback used by the `--preview` window.
+///
+/// Any failure is returned as a message: the preview keeps streaming video and
+/// simply reports that audio stays silent.
 pub fn prepare_preview_audio() -> Result<PreviewAudio, String> {
     let devices = list_coreaudio_devices();
     let selection = match_audio_input(&devices, None).map_err(|error| error.to_string())?;
