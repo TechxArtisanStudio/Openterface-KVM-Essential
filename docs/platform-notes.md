@@ -278,6 +278,15 @@ Core mock 与 `kvm::serial::SerialSession`：
   - 新产物：`/Users/txa/project/Openterface_KM/output/openterface-km-firmware-kvmgo.bin`，**207,924 B**，md5 `9aa267b3f9d921cb54a8c1bf485291fb`，FLASH 207,924 B (46.15%) / RAM 29,360 B (44.80%)。二进制校验：target 侧 `09 02 6D 00 04`（109 B/4 HID：键盘、相对鼠标、绝对鼠标 EP3、媒体 EP4）@`0x317c0`，host 侧 `09 02 4B 00 02`（75 B/2 接口 ACM）@`0x31890`，两者与官方 KVM-GO 固件逐字节一致；mode 7 的 `09 02 0D 01 08` 与 `09 02 E2 00 06` 已不存在；`build/openterface-km-firmware.lst` 中可见 `USBD_EP3_AbortTx()` 已编入（EP3 忙标志修复）。原 mode 7 产物备份在 `/tmp/km-fw-backup/kvmgo-mode7-269if8.{bin,hex}`。
 - **待用户执行/确认**：用新 `output/openterface-km-firmware-kvmgo.bin` 重新烧录后才生效（本机当前未连接 KVM-GO：无 `/dev/cu.usbmodem*`、`ioreg` 无 `1a86:fe0c`/`345f:2132`）。烧录后 Mac 侧应恢复为 `Openterface Host` 2 接口（CDC-ACM）+ `USB3 Video`；target 侧应重新出现 4 个 HID 接口（键盘/相对鼠标/绝对鼠标/媒体）。随后用 `--hardware` 验证串口与 `0x17`（必要时先切回 target），再运行 `.app --preview` 测试键鼠；`GET_INFO.target_connected` 应随 target 接入与枚举变为 `true`（若仍 `false`，先查 target 与 KVM-GO target 口的物理连接/供电，再看 target 端是否枚举到键盘鼠标）。后续若要使用 mode 7（ACM+ECM 网络功能），需另行修复 `APP/usbd_desc.c` mode 7 静态描述符并对照 `docs/usb-endpoint-map-mode7.md` 实测后再烧录，不能直接使用当前默认 `./build.sh kvmgo` 产物。
 
+### 3.14 预览窗口 UI 风格优化（2026-12-21，macOS）
+
+- 新增 `crates/app/src/preview_theme.rs`：集中定义深色蓝调 + 琥珀强调色（`palette`：`BG_DEEP/BG_PANEL/BG_PANEL_ALT/BG_ELEVATED/BG_HOVER/BORDER/TEXT/TEXT_MUTED/TEXT_FAINT/ACCENT/SUCCESS/WARNING/DANGER`），`install()` 通过 `Visuals`/`Style` 统一圆角（按钮/输入 7px、面板 8–12px）、控件四态填充与描边、滑块轨道填充、文本字号（Body 13 / Button 12.5 / Small 11 / Monospace 11.5）与选中态高亮；提供 `pill()` 状态胶囊、`primary_button()` 主操作按钮、`soft_button()` 语义色按钮、`ghost_button()` 次级按钮、`chip()` 分段开关、`meta()` 键值对、`kbd_hint()` 快捷键提示、`brand()` 品牌标识与 `tint()` 半透明色工具。
+- `PreviewApp::new` 改调用 `preview_theme::install(&cc.egui_ctx)`；`status_color/session_color/audio_color` 改用调色板常量。
+- 工具栏重排：面板 `BG_PANEL` + 1px `BORDER` 描边 + 14/10 内边距；第一行品牌块（琥珀圆角方块 + `Openterface PREVIEW`）→ Session 状态胶囊（重连次数并入文本，错误类别独立警告胶囊）→ `Retry` 语义按钮 → 设备下拉/键值对 → `USB` Host/Target 磁贴 + mode 键值对 → 右对齐 `Fullscreen` 按钮与 `F10` 提示；第二行 `Capture mouse · F9` 主按钮（捕获中改为 `Mouse captured · F9 / Esc to release` 危险色胶囊）、Relative/Absolute 磁贴、策略理由警告胶囊、audio 状态键值对 + 无标签滑块 + Mute/Unmute 次级按钮、内联错误与右对齐快捷键提示。
+- 状态栏两行改为 `horizontal_wrapped` 自动换行 + 小号等宽键值：第一行 HDMI/串口 状态胶囊、chip/firmware/video/audio/profile 键值；第二行 frame/frames/format/input/device/selection 与错误。语义色：Streaming/Ready/已连接 = 绿色，NoSignal/Reconnecting = 琥珀色，Failed/Disconnected = 红色。
+- 视频区背景 `BG_DEEP`；有画面时给视频矩形加 1px 边框；无画面时居中显示圆角卡片（标题 + 分状态副标题：Ready/Discovering/Reconnecting/Disconnected/Opening）；错误横幅改为圆角深红卡片 + 左侧 3px 红色强调条；指针捕获时底部居中显示半透明胶囊提示 `Pointer captured · press F9 or Esc to release`。
+- 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿；`cargo test --workspace` **330 passed / 0 failed**（较上轮 +2：`preview_theme` 的 `tint` 与调色板单测）；`scripts/macos-bundle.sh debug` 重建 `target/Openterface.app`（11:06，13,246,096 B）。真机窗口观感仍待已授权摄像头权限的 `.app` 由用户确认。
+
 ## 4. Spike 结论清单（P0 相关项）
 
 | 编号 | 待验证项 | 当前状态 | 结论 / 风险 / 替代方案 |

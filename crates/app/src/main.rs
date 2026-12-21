@@ -24,6 +24,8 @@ mod preview;
 mod preview_input;
 #[cfg(target_os = "macos")]
 mod preview_session;
+#[cfg(target_os = "macos")]
+mod preview_theme;
 mod probe;
 mod video;
 

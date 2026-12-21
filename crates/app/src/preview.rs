@@ -22,6 +22,7 @@ use openterface_video::{letterbox, Frame, FrameFormat, PipelineStatus, VideoForm
 
 use crate::preview_input::VideoGeometry;
 use crate::preview_session::{spawn_discovery_poll, DiscoveryPoller, PreviewBackend, RawSnapshot};
+use crate::preview_theme::{self, palette};
 use crate::video::PreviewSource;
 
 const REPAINT_INTERVAL: Duration = Duration::from_millis(8);
@@ -172,7 +173,7 @@ impl PreviewApp {
         prepared: PreviewSource,
         log_path: Option<&Path>,
     ) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        preview_theme::install(&cc.egui_ctx);
         let mut log = DiagLog::open(log_path);
         let _ = openterface_platform::register_host_backends();
         let config = SessionConfig::default();
@@ -476,30 +477,28 @@ impl PreviewApp {
 
     fn status_color(status: &PipelineStatus) -> egui::Color32 {
         match status {
-            PipelineStatus::Streaming => egui::Color32::from_rgb(90, 200, 120),
-            PipelineStatus::NoSignal | PipelineStatus::Disconnected => {
-                egui::Color32::from_rgb(230, 190, 80)
-            }
-            PipelineStatus::Failed(_) => egui::Color32::from_rgb(235, 100, 100),
-            _ => egui::Color32::from_gray(170),
+            PipelineStatus::Streaming => palette::SUCCESS,
+            PipelineStatus::NoSignal | PipelineStatus::Disconnected => palette::WARNING,
+            PipelineStatus::Failed(_) => palette::DANGER,
+            _ => palette::TEXT_MUTED,
         }
     }
 
     fn session_color(state: SessionState) -> egui::Color32 {
         match state {
-            SessionState::Ready => egui::Color32::from_rgb(90, 200, 120),
-            SessionState::Reconnecting => egui::Color32::from_rgb(230, 190, 80),
-            SessionState::Disconnected => egui::Color32::from_rgb(235, 100, 100),
-            _ => egui::Color32::from_gray(170),
+            SessionState::Ready => palette::SUCCESS,
+            SessionState::Reconnecting => palette::WARNING,
+            SessionState::Disconnected => palette::DANGER,
+            _ => palette::TEXT_MUTED,
         }
     }
 
     fn audio_color(status: &LoopbackStatus) -> egui::Color32 {
         match status {
-            LoopbackStatus::Streaming => egui::Color32::from_rgb(90, 200, 120),
-            LoopbackStatus::Reconnecting => egui::Color32::from_rgb(230, 190, 80),
-            LoopbackStatus::Failed(_) => egui::Color32::from_rgb(235, 100, 100),
-            _ => egui::Color32::from_gray(170),
+            LoopbackStatus::Streaming => palette::SUCCESS,
+            LoopbackStatus::Reconnecting => palette::WARNING,
+            LoopbackStatus::Failed(_) => palette::DANGER,
+            _ => palette::TEXT_MUTED,
         }
     }
 
@@ -702,7 +701,7 @@ impl PreviewApp {
             .audio_stats
             .as_ref()
             .map(|stats| Self::audio_color(&stats.status))
-            .unwrap_or_else(|| egui::Color32::from_gray(170));
+            .unwrap_or(palette::TEXT_MUTED);
         let video_status_color = Self::status_color(&self.stats.status);
         let capturing = input.capture.active;
         let fullscreen = self.fullscreen;
@@ -726,274 +725,350 @@ impl PreviewApp {
         let mut requested_device: Option<String> = None;
         let mut requested_usb_mode: Option<UsbMode> = None;
 
-        egui::TopBottomPanel::top("openterface-preview-toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Openterface");
-                ui.separator();
-                ui.colored_label(
-                    Self::session_color(state),
-                    format!("session: {}", state.label()),
-                );
-                if state == SessionState::Reconnecting && attempts > 0 {
-                    ui.label(format!("({attempts}/{max_attempts})"));
-                }
-                if state != SessionState::Ready {
-                    if let Some(class) = error_class {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(230, 190, 80),
-                            format!("[{}]", class.label()),
+        egui::TopBottomPanel::top("openterface-preview-toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    preview_theme::brand(ui);
+                    ui.add_space(2.0);
+                    ui.separator();
+                    let mut session_text = state.label().to_string();
+                    if state == SessionState::Reconnecting && attempts > 0 {
+                        session_text.push_str(&format!(" {attempts}/{max_attempts}"));
+                    }
+                    preview_theme::pill(ui, Self::session_color(state), &session_text);
+                    if state != SessionState::Ready {
+                        if let Some(class) = error_class {
+                            preview_theme::pill(ui, palette::WARNING, class.label());
+                        }
+                    }
+                    if state == SessionState::Disconnected
+                        && preview_theme::soft_button(ui, "Retry", palette::ACCENT_BRIGHT, true)
+                            .clicked()
+                    {
+                        request_retry = true;
+                    }
+                    ui.separator();
+                    if devices.len() > 1 {
+                        let current = devices
+                            .iter()
+                            .find(|device| {
+                                Some(device.device_id.as_str()) == selected_device_id.as_deref()
+                            })
+                            .map(|device| device.label())
+                            .unwrap_or_else(|| {
+                                format!("{device_name} [{}]", generation.label())
+                            });
+                        egui::ComboBox::from_id_salt("openterface-device-select")
+                            .selected_text(
+                                egui::RichText::new(current).size(12.0).color(palette::TEXT),
+                            )
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                for device in &devices {
+                                    let selected = Some(device.device_id.as_str())
+                                        == selected_device_id.as_deref();
+                                    if ui.selectable_label(selected, device.label()).clicked()
+                                        && !selected
+                                    {
+                                        requested_device = Some(device.device_id.clone());
+                                    }
+                                }
+                            });
+                    } else {
+                        preview_theme::meta(
+                            ui,
+                            "device",
+                            &format!("{device_name} [{}]", generation.label()),
+                            palette::TEXT,
                         );
                     }
-                }
-                if state == SessionState::Disconnected && ui.button("Retry").clicked() {
-                    request_retry = true;
-                }
-                ui.separator();
-                if devices.len() > 1 {
-                    let current = devices
-                        .iter()
-                        .find(|device| {
-                            Some(device.device_id.as_str()) == selected_device_id.as_deref()
-                        })
-                        .map(|device| device.label())
-                        .unwrap_or_else(|| format!("{device_name} [{}]", generation.label()));
-                    egui::ComboBox::from_id_salt("openterface-device-select")
-                        .selected_text(current)
-                        .width(300.0)
-                        .show_ui(ui, |ui| {
-                            for device in &devices {
-                                let selected = Some(device.device_id.as_str())
-                                    == selected_device_id.as_deref();
-                                if ui.selectable_label(selected, device.label()).clicked()
-                                    && !selected
-                                {
-                                    requested_device = Some(device.device_id.clone());
-                                }
-                            }
-                        });
-                } else {
-                    ui.label(format!("{} [{}]", device_name, generation.label()));
-                }
-                ui.separator();
-                ui.label("USB:");
-                let host_selected = usb_mode == Some(UsbMode::Host);
-                let target_selected = usb_mode == Some(UsbMode::Target);
-                let usb_enabled =
-                    state == SessionState::Ready && control_open && supports_usb && !capturing;
-                ui.add_enabled_ui(usb_enabled, |ui| {
-                    if ui
-                        .selectable_label(host_selected, "Host")
-                        .on_hover_text(
-                            "Host role: the KVM USB port acts as a USB host (for a directly attached keyboard/mouse). Target keyboard/mouse forwarding is disabled.",
-                        )
-                        .clicked()
-                        && !host_selected
-                    {
-                        requested_usb_mode = Some(UsbMode::Host);
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("USB")
+                            .size(11.0)
+                            .color(palette::TEXT_FAINT),
+                    );
+                    let host_selected = usb_mode == Some(UsbMode::Host);
+                    let target_selected = usb_mode == Some(UsbMode::Target);
+                    let usb_enabled =
+                        state == SessionState::Ready && control_open && supports_usb && !capturing;
+                    ui.add_enabled_ui(usb_enabled, |ui| {
+                        if preview_theme::chip(ui, host_selected, "Host", usb_enabled)
+                            .on_hover_text(
+                                "Host role: the KVM USB port acts as a USB host (for a directly attached keyboard/mouse). Target keyboard/mouse forwarding is disabled.",
+                            )
+                            .clicked()
+                            && !host_selected
+                        {
+                            requested_usb_mode = Some(UsbMode::Host);
+                        }
+                        if preview_theme::chip(ui, target_selected, "Target", usb_enabled)
+                            .on_hover_text(
+                                "Target role: the KVM emulates keyboard/mouse for the controlled computer. Required for key/mouse forwarding.",
+                            )
+                            .clicked()
+                            && !target_selected
+                        {
+                            requested_usb_mode = Some(UsbMode::Target);
+                        }
+                    });
+                    match usb_mode {
+                        Some(mode) => {
+                            preview_theme::meta(ui, "mode", mode.label(), palette::TEXT_MUTED);
+                        }
+                        None if state == SessionState::Ready && control_open => {
+                            preview_theme::meta(ui, "mode", "-", palette::TEXT_MUTED);
+                        }
+                        _ => {}
                     }
-                    if ui
-                        .selectable_label(target_selected, "Target")
-                        .on_hover_text(
-                            "Target role: the KVM emulates keyboard/mouse for the controlled computer. Required for key/mouse forwarding.",
-                        )
-                        .clicked()
-                        && !target_selected
-                    {
-                        requested_usb_mode = Some(UsbMode::Target);
+                    if supports_usb {
+                        // Current role shown above; unsupported devices show a hint.
+                        if !control_open && state == SessionState::Ready {
+                            ui.label(
+                                egui::RichText::new("(control offline)")
+                                    .size(11.5)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                        }
+                    } else if state == SessionState::Ready {
+                        ui.label(
+                            egui::RichText::new("unsupported")
+                                .size(11.5)
+                                .color(palette::TEXT_MUTED),
+                        );
                     }
+                    if let Some(error) = &usb_error {
+                        ui.colored_label(palette::DANGER, error.clone());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if fullscreen {
+                            "Exit fullscreen"
+                        } else {
+                            "Fullscreen"
+                        };
+                        if preview_theme::ghost_button(ui, label, !capturing).clicked() {
+                            request_fullscreen = true;
+                        }
+                        preview_theme::kbd_hint(ui, "F10");
+                    });
                 });
-                match usb_mode {
-                    Some(mode) => {
-                        ui.label(format!("mode: {}", mode.label()));
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    if input.capture.active {
+                        preview_theme::pill(
+                            ui,
+                            palette::DANGER,
+                            "Mouse captured · F9 / Esc to release",
+                        );
+                    } else if preview_theme::primary_button(ui, "Capture mouse · F9", input_ready)
+                        .clicked()
+                    {
+                        request_toggle_capture = true;
                     }
-                    None if state == SessionState::Ready && control_open => {
-                        ui.label("mode: -");
-                    }
-                    _ => {}
-                }
-                if supports_usb {
-                    // Current role shown above; unsupported devices show a hint.
-                    if !control_open && state == SessionState::Ready {
-                        ui.label("(control offline)");
-                    }
-                } else if state == SessionState::Ready {
-                    ui.colored_label(egui::Color32::from_gray(150), "unsupported");
-                }
-                if let Some(error) = &usb_error {
-                    ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error.clone());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if fullscreen {
-                        "Exit fullscreen (F10)"
+                    let mode_label = if input.capture.want_relative {
+                        "Relative"
                     } else {
-                        "Fullscreen (F10)"
+                        "Absolute"
                     };
-                    if ui
-                        .add_enabled(!capturing, egui::Button::new(label))
-                        .clicked()
-                    {
-                        request_fullscreen = true;
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                if input.capture.active {
-                    ui.add_enabled(false, egui::Button::new("Release mouse (F9)"));
-                } else if ui
-                    .add_enabled(input_ready, egui::Button::new("Capture mouse (F9)"))
-                    .clicked()
-                {
-                    request_toggle_capture = true;
-                }
-                let mode_label = if input.capture.want_relative {
-                    "Relative"
-                } else {
-                    "Absolute"
-                };
-                if ui
-                    .add_enabled(
-                        input_ready && input.relative_supported && !input.capture.active,
-                        egui::Button::new(format!("Mouse: {mode_label}")),
+                    let relative_enabled =
+                        input_ready && input.relative_supported && !input.capture.active;
+                    if preview_theme::chip(
+                        ui,
+                        input.capture.want_relative,
+                        &format!("Mouse: {mode_label}"),
+                        relative_enabled,
                     )
                     .clicked()
-                {
-                    request_toggle_relative = true;
-                }
-                ui.label(format!("mode: {}", input.capture.mouse_mode.label()));
-                if input.capture.fallback_active {
-                    ui.colored_label(egui::Color32::from_rgb(230, 190, 80), input.policy_reason);
-                }
-                ui.separator();
-                ui.label("Audio:");
-                ui.colored_label(audio_status_color, audio_label.clone());
-                ui.add_enabled(
-                    audio_available && !capturing,
-                    egui::Slider::new(&mut volume, 0..=100)
-                        .suffix("%")
-                        .text("volume"),
-                );
-                let mute_label = if muted { "Unmute" } else { "Mute" };
-                if ui
-                    .add_enabled(audio_available && !capturing, egui::Button::new(mute_label))
-                    .clicked()
-                {
-                    muted = !muted;
-                    user_toggled_mute = true;
-                }
-                if let Some(error) = &audio_error {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 190, 80),
-                        format!("audio error: {error}"),
-                    );
-                }
-                if let Some(error) = &video_error {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 190, 80),
-                        format!("video error: {error}"),
-                    );
-                }
-                if let Some(error) = &input.send_error {
-                    ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error.clone());
-                } else if let Some(error) = &device_select_error {
-                    ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error.clone());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("F9 capture  F10 fullscreen  Esc release");
+                    {
+                        request_toggle_relative = true;
+                    }
+                    if input.capture.fallback_active {
+                        preview_theme::pill(ui, palette::WARNING, input.policy_reason);
+                    }
+                    ui.separator();
+                    preview_theme::meta(ui, "audio", &audio_label, audio_status_color);
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = 92.0;
+                        ui.add_enabled(
+                            audio_available && !capturing,
+                            egui::Slider::new(&mut volume, 0..=100).suffix("%"),
+                        )
+                        .on_hover_text("Audio volume");
+                    });
+                    let mute_label = if muted { "Unmute" } else { "Mute" };
+                    if preview_theme::ghost_button(ui, mute_label, audio_available && !capturing)
+                        .clicked()
+                    {
+                        muted = !muted;
+                        user_toggled_mute = true;
+                    }
+                    if let Some(error) = &audio_error {
+                        ui.colored_label(palette::WARNING, format!("audio: {error}"));
+                    }
+                    if let Some(error) = &video_error {
+                        ui.colored_label(palette::WARNING, format!("video: {error}"));
+                    }
+                    if let Some(error) = &input.send_error {
+                        ui.colored_label(palette::DANGER, error.clone());
+                    } else if let Some(error) = &device_select_error {
+                        ui.colored_label(palette::DANGER, error.clone());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        preview_theme::kbd_hint(ui, "F9 capture · F10 fullscreen · Esc release");
+                    });
                 });
             });
-        });
 
-        egui::TopBottomPanel::bottom("openterface-preview-status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                match hdmi {
-                    Some(status) if status.hdmi_connected => {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(90, 200, 120),
-                            format!(
-                                "HDMI: {}x{} @ {:.1} fps",
-                                status.width,
-                                status.height,
-                                status.fps_milli as f32 / 1000.0
-                            ),
+        egui::TopBottomPanel::bottom("openterface-preview-status")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette::BG_PANEL_ALT)
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    match hdmi {
+                        Some(status) if status.hdmi_connected => {
+                            preview_theme::pill(
+                                ui,
+                                palette::SUCCESS,
+                                &format!(
+                                    "HDMI {}x{} · {:.1} fps",
+                                    status.width,
+                                    status.height,
+                                    status.fps_milli as f32 / 1000.0
+                                ),
+                            );
+                        }
+                        Some(_) => {
+                            preview_theme::pill(ui, palette::WARNING, "HDMI no signal");
+                        }
+                        None => {
+                            preview_theme::pill(ui, palette::TEXT_FAINT, "HDMI -");
+                        }
+                    }
+                    preview_theme::meta(
+                        ui,
+                        "chip",
+                        chip_label.as_deref().unwrap_or("-"),
+                        palette::TEXT_MUTED,
+                    );
+                    if control_degraded {
+                        preview_theme::pill(ui, palette::WARNING, "degraded");
+                    }
+                    ui.separator();
+                    preview_theme::meta(
+                        ui,
+                        "firmware",
+                        firmware.as_deref().unwrap_or("-"),
+                        palette::TEXT_MUTED,
+                    );
+                    ui.separator();
+                    preview_theme::pill(
+                        ui,
+                        if serial_open {
+                            palette::SUCCESS
+                        } else {
+                            palette::TEXT_FAINT
+                        },
+                        if serial_open {
+                            "serial open"
+                        } else {
+                            "serial closed"
+                        },
+                    );
+                    ui.separator();
+                    preview_theme::meta(ui, "video", &video_label, video_status_color);
+                    ui.separator();
+                    preview_theme::meta(
+                        ui,
+                        "audio",
+                        &audio_label,
+                        if audio_started || audio_available {
+                            audio_status_color
+                        } else {
+                            palette::TEXT_MUTED
+                        },
+                    );
+                    ui.separator();
+                    preview_theme::meta(
+                        ui,
+                        "profile",
+                        &format!("{profile} · {target_chip}"),
+                        palette::TEXT_MUTED,
+                    );
+                });
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    let frame_text = match (frame_size, frame_format) {
+                        (Some([width, height]), Some(format)) => format!(
+                            "{width}x{height} {format:?} · seq {last_sequence} · identical {identical_streak}"
+                        ),
+                        _ => "waiting".to_string(),
+                    };
+                    preview_theme::meta(ui, "frame", &frame_text, palette::TEXT_MUTED);
+                    ui.separator();
+                    preview_theme::meta(
+                        ui,
+                        "frames",
+                        &format!(
+                            "shown {frames_shown} · delivered {frames_delivered} · dropped {frames_dropped}"
+                        ),
+                        palette::TEXT_MUTED,
+                    );
+                    ui.separator();
+                    preview_theme::meta(ui, "format", &video_format, palette::TEXT_MUTED);
+                    ui.separator();
+                    preview_theme::meta(
+                        ui,
+                        "input",
+                        &format!(
+                            "{} · sent {}",
+                            if input.connected {
+                                "connected"
+                            } else {
+                                "offline"
+                            },
+                            input.sent_packets
+                        ),
+                        if input.connected {
+                            palette::SUCCESS
+                        } else {
+                            palette::TEXT_MUTED
+                        },
+                    );
+                    ui.separator();
+                    preview_theme::meta(ui, "device", &device_unique_id, palette::TEXT_FAINT);
+                    if !selection_reason.is_empty() {
+                        ui.separator();
+                        preview_theme::meta(
+                            ui,
+                            "selection",
+                            &selection_reason,
+                            palette::TEXT_FAINT,
                         );
                     }
-                    Some(_) => {
-                        ui.colored_label(egui::Color32::from_rgb(230, 190, 80), "HDMI: no signal");
+                    if let Some(error) = &machine_error {
+                        if state == SessionState::Reconnecting
+                            || state == SessionState::Disconnected
+                        {
+                            ui.separator();
+                            ui.colored_label(palette::DANGER, error.clone());
+                        }
                     }
-                    None => {
-                        ui.label("HDMI: -");
-                    }
-                }
-                ui.separator();
-                ui.label(format!("chip: {}", chip_label.as_deref().unwrap_or("-")));
-                if control_degraded {
-                    ui.colored_label(egui::Color32::from_rgb(230, 190, 80), "degraded");
-                }
-                ui.separator();
-                ui.label(format!(
-                    "firmware: {}",
-                    firmware.as_deref().unwrap_or("-")
-                ));
-                ui.separator();
-                ui.label(format!(
-                    "serial: {}",
-                    if serial_open { "open" } else { "closed" }
-                ));
-                ui.separator();
-                ui.colored_label(video_status_color, format!("video: {video_label}"));
-                ui.separator();
-                ui.colored_label(
-                    if audio_started || audio_available {
-                        audio_status_color
-                    } else {
-                        egui::Color32::from_gray(170)
-                    },
-                    format!("audio: {audio_label}"),
-                );
-                ui.separator();
-                ui.label(format!("profile: {profile} ({target_chip})"));
+                });
             });
-            ui.horizontal(|ui| {
-                match (frame_size, frame_format) {
-                    (Some([width, height]), Some(format)) => {
-                        ui.label(format!(
-                            "frame: {width}x{height} {format:?}  seq {last_sequence}  identical {identical_streak}"
-                        ));
-                    }
-                    _ => {
-                        ui.label("frame: waiting");
-                    }
-                };
-                ui.separator();
-                ui.label(format!(
-                    "shown {frames_shown}  delivered {frames_delivered}  dropped {frames_dropped}"
-                ));
-                ui.separator();
-                ui.label(format!("format: {video_format}"));
-                ui.separator();
-                ui.label(format!(
-                    "input: {}  sent {}",
-                    if input.connected {
-                        "connected"
-                    } else {
-                        "offline"
-                    },
-                    input.sent_packets
-                ));
-                ui.separator();
-                ui.label(format!("device: {device_unique_id}"));
-                if !selection_reason.is_empty() {
-                    ui.separator();
-                    ui.label(format!("selection: {selection_reason}"));
-                }
-                if let Some(error) = &machine_error {
-                    if state == SessionState::Reconnecting || state == SessionState::Disconnected {
-                        ui.separator();
-                        ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error.clone());
-                    }
-                }
-            });
-        });
 
         if request_toggle_capture {
             // The click that enabled capture belongs to the toolbar; do not
@@ -1038,8 +1113,9 @@ impl PreviewApp {
 
     fn draw_video(&mut self, ctx: &egui::Context) {
         let banner_lines = self.error_banner_lines();
+        let capturing = self.session.backend().input().snapshot().capture.active;
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+            .frame(egui::Frame::NONE.fill(palette::BG_DEEP))
             .show(ctx, |ui| {
                 let available = ui.available_size();
                 let (rect, _response) = ui.allocate_exact_size(available, egui::Sense::hover());
@@ -1051,7 +1127,7 @@ impl PreviewApp {
                     )
                 });
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+                painter.rect_filled(rect, 0.0, palette::BG_DEEP);
 
                 match (&self.texture, self.frame_size) {
                     (Some(texture), Some([width, height])) => {
@@ -1067,29 +1143,67 @@ impl PreviewApp {
                                 egui::pos2(1.0, 1.0),
                             );
                             painter.image(texture.id(), target, uv, egui::Color32::WHITE);
+                            painter.rect_stroke(
+                                target.expand(1.0),
+                                0.0,
+                                egui::Stroke::new(1.0_f32, palette::BORDER),
+                                egui::StrokeKind::Inside,
+                            );
                         }
                     }
                     _ => {
-                        let waiting = match self.session.state() {
-                            SessionState::Ready => "Waiting for video frames...",
-                            SessionState::Discovering => "Looking for an Openterface device...",
-                            SessionState::Reconnecting => "Device reconnecting...",
-                            SessionState::Disconnected => "Session disconnected",
-                            _ => "Opening device...",
+                        let (title, hint) = match self.session.state() {
+                            SessionState::Ready => (
+                                "Waiting for video frames",
+                                "The device is connected; the preview starts as soon as the first frame arrives.",
+                            ),
+                            SessionState::Discovering => (
+                                "Looking for an Openterface device",
+                                "Connect a KVM device to this Mac to begin.",
+                            ),
+                            SessionState::Reconnecting => (
+                                "Device reconnecting",
+                                "The session resumes automatically once the device is back.",
+                            ),
+                            SessionState::Disconnected => (
+                                "Session disconnected",
+                                "Use Retry in the toolbar to reconnect.",
+                            ),
+                            _ => ("Opening device", "Preparing capture and control channels."),
                         };
+                        let card_size = egui::vec2(
+                            (rect.width() - 32.0).clamp(220.0, 440.0),
+                            96.0,
+                        );
+                        let card = egui::Rect::from_center_size(rect.center(), card_size);
+                        painter.rect_filled(card, 12.0, palette::BG_PANEL);
+                        painter.rect_stroke(
+                            card,
+                            12.0,
+                            egui::Stroke::new(1.0_f32, palette::BORDER),
+                            egui::StrokeKind::Inside,
+                        );
                         painter.text(
-                            rect.center(),
+                            card.center() - egui::vec2(0.0, 13.0),
                             egui::Align2::CENTER_CENTER,
-                            waiting,
-                            egui::FontId::proportional(18.0),
-                            egui::Color32::from_gray(160),
+                            title,
+                            egui::FontId::proportional(15.0),
+                            palette::TEXT,
+                        );
+                        painter.text(
+                            card.center() + egui::vec2(0.0, 14.0),
+                            egui::Align2::CENTER_CENTER,
+                            hint,
+                            egui::FontId::proportional(11.5),
+                            palette::TEXT_MUTED,
                         );
                     }
                 }
 
                 if !banner_lines.is_empty() {
-                    let wrap_width = (rect.width() - 64.0).max(120.0);
-                    let font = egui::FontId::proportional(15.0);
+                    let wrap_width = (rect.width() - 76.0).max(160.0);
+                    let font = egui::FontId::proportional(13.5);
+                    let text_color = egui::Color32::from_rgb(255, 228, 228);
                     let mut galleys = Vec::new();
                     let mut content_height = 0.0f32;
                     for line in &banner_lines {
@@ -1097,33 +1211,82 @@ impl PreviewApp {
                             fonts.layout(
                                 line.clone(),
                                 font.clone(),
-                                egui::Color32::WHITE,
+                                text_color,
                                 wrap_width,
                             )
                         });
                         content_height += galley.size().y + 4.0;
                         galleys.push(galley);
                     }
-                    let banner_height = content_height + 18.0;
+                    let banner_height = content_height + 16.0;
                     let banner = egui::Rect::from_min_size(
-                        rect.min + egui::vec2(16.0, 16.0),
-                        egui::vec2((rect.width() - 32.0).max(120.0), banner_height),
+                        rect.min + egui::vec2(18.0, 18.0),
+                        egui::vec2((rect.width() - 36.0).max(160.0), banner_height),
                     );
                     painter.rect_filled(
                         banner,
-                        6.0,
-                        egui::Color32::from_rgba_unmultiplied(130, 24, 24, 230),
+                        10.0,
+                        egui::Color32::from_rgba_unmultiplied(46, 18, 22, 242),
                     );
-                    let mut y = banner.min.y + 9.0;
+                    painter.rect_stroke(
+                        banner,
+                        10.0,
+                        egui::Stroke::new(1.0_f32, preview_theme::tint(palette::DANGER, 96)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let accent = egui::Rect::from_min_size(
+                        egui::pos2(banner.min.x + 9.0, banner.min.y + 10.0),
+                        egui::vec2(3.0, (banner_height - 20.0).max(6.0)),
+                    );
+                    painter.rect_filled(accent, 1.5, palette::DANGER);
+                    let mut y = banner.min.y + 8.0;
                     for galley in galleys {
                         let height = galley.size().y;
                         painter.galley(
-                            egui::pos2(banner.min.x + 12.0, y),
+                            egui::pos2(banner.min.x + 24.0, y),
                             galley,
-                            egui::Color32::WHITE,
+                            text_color,
                         );
                         y += height + 4.0;
                     }
+                }
+
+                if capturing {
+                    let text = "Pointer captured · press F9 or Esc to release";
+                    let font = egui::FontId::proportional(11.5);
+                    let galley = painter.layout_no_wrap(text.to_owned(), font, palette::TEXT);
+                    let dot = 7.0;
+                    let gap = 7.0;
+                    let pad_x = 12.0;
+                    let width = pad_x * 2.0 + dot + gap + galley.size().x;
+                    let height = 28.0;
+                    let center = egui::pos2(rect.center().x, rect.max.y - 24.0);
+                    let pill_rect =
+                        egui::Rect::from_center_size(center, egui::vec2(width, height));
+                    painter.rect_filled(
+                        pill_rect,
+                        height / 2.0,
+                        egui::Color32::from_rgba_unmultiplied(13, 16, 23, 236),
+                    );
+                    painter.rect_stroke(
+                        pill_rect,
+                        height / 2.0,
+                        egui::Stroke::new(1.0_f32, preview_theme::tint(palette::ACCENT, 150)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.circle_filled(
+                        egui::pos2(pill_rect.min.x + pad_x + dot / 2.0, center.y),
+                        dot / 2.0,
+                        palette::ACCENT,
+                    );
+                    painter.galley(
+                        egui::pos2(
+                            pill_rect.min.x + pad_x + dot + gap,
+                            center.y - galley.size().y / 2.0,
+                        ),
+                        galley,
+                        palette::TEXT,
+                    );
                 }
             });
     }
