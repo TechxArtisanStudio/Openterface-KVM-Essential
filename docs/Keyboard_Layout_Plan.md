@@ -1,7 +1,7 @@
 # Openterface_Rust 多语言键盘布局与粘贴适配方案计划
 
-> 目标：像 Openterface_QT 一样支持多语言目标键盘布局（15 套布局、Shift/AltGr/死键、JIS 键），并同步**适配 Host Paste 粘贴功能**，使粘贴可输入变音字符与 AltGr 符号。
-> 日期：2026-12-21　状态：方案定稿，待确认待决项后开始 Phase 0
+> 目标：像 Openterface_QT 一样支持多语言目标键盘布局（14 套布局、Shift/AltGr/死键、JIS 键），并同步**适配 Host Paste 粘贴功能**，使粘贴可输入变音字符与 AltGr 符号。
+> 日期：2026-12-21　状态：Phase 1–4 代码与自动化测试已完成（提交 `12c72ce`/`c6046c4`/`e0d94bb`/`e086f01`）；真机矩阵待用户执行
 > 相关计划：[界面多语言（UI i18n）计划](./UI_MultiLanguage_Plan.md)（独立实施，可并行）
 
 ---
@@ -18,7 +18,7 @@
 
 ### 1.2 Openterface_QT 参考模型（`../Openterface_QT`）
 
-**布局文件**（`config/keyboards/*.json`，15 个；`target/KeyboardLayouts.cpp`、`target/KeyboardManager.cpp`）：
+**布局文件**（`config/keyboards/*.json`，14 个（上游实际文件数，本仓库内置 14 套）；`target/KeyboardLayouts.cpp`、`target/KeyboardManager.cpp`）：
 
 - 文件名即布局 id：`qwerty_us`、`qwerty_uk`、`azerty_fr`、`azerty_be`、`azerty_ch_fr`、`qwertz_de`、`qwertz_ch`、`qwerty_dk`、`qwerty_se`、`qwerty_no`、`qwerty_fi`、`qwerty_es`、`qwerty_it`、`japanese`。
 - 字段：
@@ -46,7 +46,7 @@
 
 ### 2.1 范围内
 
-1. 布局引擎：数据模型、Qt JSON 兼容解析、15 套内置布局、`<config>/keyboards/*.json` 用户自定义布局加载。
+1. 布局引擎：数据模型、Qt JSON 兼容解析、14 套内置布局、`<config>/keyboards/*.json` 用户自定义布局加载。
 2. 按键路由按布局映射：逻辑键/字符 → HID usage，自动注入目标布局要求的 Shift / AltGr(RAlt)，快捷键规则，物理兜底，切换布局先全释放。
 3. **Host Paste 粘贴功能适配**：布局驱动的文本计划器，支持 `char_mapping`（含 `Shift+`/`AltGr+` 前缀）、`unicode_map`、死键多步序列、变音字符与 AltGr 符号；保持进度统计、跳过计数、取消与串口重连语义。
 4. 键盘布局选择 UI、设置持久化、CLI `--keyboard-layout`、诊断日志字段。
@@ -77,7 +77,7 @@
 ### 3.1 新增
 
 - `crates/input/src/layout.rs`：布局模型、Qt JSON 解析、键名规范化、内置目录、字符/键解析（`KeyStep`/`ResolvedStep`）、文本计划器（或放 `paste.rs`）。
-- `crates/input/assets/keyboards/*.json`：15 套内置布局（命名与 Qt 文件 stem 一致便于对照）。
+- `crates/input/assets/keyboards/*.json`：14 套内置布局（命名与 Qt 文件 stem 一致便于对照）。
 - `crates/input/tests/layout_golden.rs` + `crates/input/tests/fixtures/layout_golden.json`：按布局的按键与粘贴逐字节 golden。
 
 ### 3.2 修改
@@ -102,8 +102,8 @@
 **目标**：消除 egui 输入事件、许可证与自定义布局行为的不确定性，产出结论再接线。
 
 - [ ] **0A egui 键事件采集实验**：在 `--preview --log` 临时扩展或独立调试开关，记录原始 `egui::Event::{Key, Text}`（`key`、`physical_key`、`text`、modifiers、pressed/released）在主机布局 US / DE / FR / JP 及死键（德文 `´`+`e`、法文 `^`+`e`）、AltGr（德文 `@`/`{`、法文 `€`）、小键盘/IME 键下的实际序列。确认：非 ASCII 是否只出现在 `Text`、`Text` 与 press 顺序/配对、release 能否配对、死键首击是否无 `Text`、Windows 下 AltGr 修饰键表现。结论写入本文档第 7 节。
-- [ ] **0B 许可证确认**：核对 Qt 布局 JSON 版权归属与再授权可行性；确定内置布局数据来源（复用并署名 vs 按公开键位表重建），保持 Qt JSON 导入兼容。
-- [ ] **0C 事件配对策略定稿**：根据 0A 结论确定「press 事件 + 同帧紧随 `Text`」配对规则、死键中间态处理（延迟/兜底/限制）以及是否需要脱离 eframe 默认集成（默认不需要，评估成本）。
+- [x] **0B 许可证确认**：核对 Qt 布局 JSON 版权归属与再授权可行性；确定内置布局数据来源（复用并署名 vs 按公开键位表重建），保持 Qt JSON 导入兼容。
+- [x] **0C 事件配对策略定稿**：根据 0A 结论确定「press 事件 + 同帧紧随 `Text`」配对规则、死键中间态处理（延迟/兜底/限制）以及是否需要脱离 eframe 默认集成（默认不需要，评估成本）。
 
 **验收标准**：三项结论写入本文档；明确字符/死键映射策略与事件来源；不改变生产行为。
 
@@ -114,20 +114,20 @@
 **目标**：完成多语言布局数据模型、解析与内置目录，全部可离线单测。
 
 **代码改动**
-- [ ] `layout.rs`：
+- [x] `layout.rs`：
   - `KeyboardLayout { id, name, right_to_left, key_map, char_mapping, unicode_map, need_shift_keys, need_altgr_keys }`
   - `KeyStep { key_name, shift, altgr }`、`ResolvedStep { usage, modifiers }`
   - 容错解析 Qt JSON：`Key_*` 前缀、大小写不敏感键名、`Shift+`/`AltGr+` 前缀、数组序列、`U+XXXX` 间接引用、`key_Dead_*`、`Key_Henkan`/`Key_Muhenkan`/`Key_Yen` 等 JIS 名；未知键名跳过并计数/告警。
-  - `LayoutCatalog::builtin()` 嵌入 15 套布局；`parse_layout_json`、`load_layouts_from_dir`（应用层调用，同名覆盖内置）。
+  - `LayoutCatalog::builtin()` 嵌入 14 套布局；`parse_layout_json`、`load_layouts_from_dir`（应用层调用，同名覆盖内置）。
   - 查询 API：`usage_for_logical_key(key_name, host_modifiers)`、`steps_for_char(c)`、`resolve_steps()`。
-- [ ] `crates/input/assets/keyboards/` 放入 15 套布局数据（按 0B 结论复用或重建），与 Qt 文件名/布局 id 一致。
+- [x] `crates/input/assets/keyboards/` 放入 14 套布局数据（按 0B 结论复用或重建），与 Qt 文件名/布局 id 一致。
 
 **测试**
-- [ ] 15 套内置布局全部解析成功、关键字段非空、无未解析死键/字符（或记录允许的告警清单）。
-- [ ] 典型映射断言：德文 `Key_Y→0x1D / Key_Z→0x1C / @→0x14+AltGr / ä→Key_Adiaeresis`；法文 `Key_A→0x14 / Key_Q→0x04 / 1→Key_Ampersand`；UK `@→Key_Apostrophe`；日文 `Key_Yen→0x89 / Henkan 0x8A / Muhenkan 0x8B`；德文 `€` 经 `unicode_map 0x08 + AltGr`。
-- [ ] US 布局 `char_mapping`/`unicode_map` 解析结果与 Core `hid_code_from_char` 对全部可打印 ASCII 逐字符一致。
-- [ ] 容错用例：小写 `key_Dead_Acute`、未知键名、非法 JSON、`char_mapping` 值 `U+00C7` 间接引用、数组序列。
-- [ ] 自定义目录加载：新增、同名覆盖、坏文件跳过且不影响其他布局。
+- [x] 14 套内置布局全部解析成功、关键字段非空、无未解析死键/字符（或记录允许的告警清单）。
+- [x] 典型映射断言：德文 `Key_Y→0x1D / Key_Z→0x1C / @→0x14+AltGr / ä→Key_Adiaeresis`；法文 `Key_A→0x14 / Key_Q→0x04 / 1→Key_Ampersand`；UK `@→Key_Apostrophe`；日文 `Key_Yen→0x89 / Henkan 0x8A / Muhenkan 0x8B`；德文 `€` 经 `unicode_map 0x08 + AltGr`。
+- [x] US 布局 `char_mapping`/`unicode_map` 解析结果与 Core `hid_code_from_char` 对全部可打印 ASCII 逐字符一致。
+- [x] 容错用例：小写 `key_Dead_Acute`、未知键名、非法 JSON、`char_mapping` 值 `U+00C7` 间接引用、数组序列。
+- [x] 自定义目录加载：新增、同名覆盖、坏文件跳过且不影响其他布局。
 
 **验收标准**：`cargo test -p openterface-input` 全绿；Linux CI 上同样通过；US 行为与现有 golden 包不变。
 
@@ -138,17 +138,17 @@
 **目标**：按键按目标布局映射并正确注入/释放 Shift/AltGr，切换布局不粘键。
 
 **代码改动**
-- [ ] `router.rs`：
+- [x] `router.rs`：
   - 新增布局状态与布局感知入口（保留原 `handle_key` 物理路径兼容现有测试）：接受物理键 + 可选逻辑键名/字符，按目标布局解析 usage 与目标修饰键；拿不到逻辑信息回退物理表。
   - 自动修饰键（Shift/AltGr=RAlt 0x40）按按下 key 追踪并随释放精确清除；与主机修饰键合并；6 键上限与自动重复策略不变。
   - 快捷键规则：主机 Ctrl/Alt/GUI 按住时不自动加字符 Shift/AltGr，使用目标布局 `key_map`。
   - `set_layout` 先 `release_all`；`release_all`/失焦清理注入修饰键。
-- [ ] `preview_input.rs`：按 Phase 0C 结论把 `Event::Text` 与 `Event::Key` 配对，将逻辑键名/字符、修饰快照传入 `InputRouter`；持有 `KeyboardLayout`（默认 `qwerty_us`）；提供 `set_keyboard_layout(id)` 触发全释放并取消进行中的粘贴。
+- [x] `preview_input.rs`：按 Phase 0C 结论把 `Event::Text` 与 `Event::Key` 配对，将逻辑键名/字符、修饰快照传入 `InputRouter`；持有 `KeyboardLayout`（默认 `qwerty_us`）；提供 `set_keyboard_layout(id)` 触发全释放并取消进行中的粘贴。
 
 **测试**
-- [ ] 单元（`router.rs`）：逻辑键→HID usage golden（US/DE/FR/UK/JP）；自动 Shift/AltGr 按下注入与释放清除；组合键（Ctrl+C、Ctrl+Shift+Z）不误加字符修饰；逻辑缺失回退物理位置；布局切换发送全释放并清空按下状态；6 键上限/重复键保持；`release_all` 清自动修饰。
-- [ ] 单元（`preview_input.rs`）：`Event::Key`+`Event::Text` 配对产生预期逻辑键/字符；布局切换写出全释放包；热键（F9/Esc/F10）仍被消费不转发。
-- [ ] 集成（`tests/layout_golden.rs`）：按布局的按键 CH9329 包逐字节 golden。
+- [x] 单元（`router.rs`）：逻辑键→HID usage golden（US/DE/FR/UK/JP）；自动 Shift/AltGr 按下注入与释放清除；组合键（Ctrl+C、Ctrl+Shift+Z）不误加字符修饰；逻辑缺失回退物理位置；布局切换发送全释放并清空按下状态；6 键上限/重复键保持；`release_all` 清自动修饰。
+- [x] 单元（`preview_input.rs`）：`Event::Key`+`Event::Text` 配对产生预期逻辑键/字符；布局切换写出全释放包；热键（F9/Esc/F10）仍被消费不转发。
+- [x] 集成（`tests/layout_golden.rs`）：按布局的按键 CH9329 包逐字节 golden。
 
 **验收标准**：现有 US 物理路由与 golden 全部保持；布局映射单元/集成测试全绿；切换布局/失焦无粘键。
 
@@ -183,18 +183,18 @@
 - 边界：大小写字母与 Shift 符号（`need_shift_keys`）、AltGr 符号（德文 `@{}[]\~|€`，法文 `€#{[|`@]}` 等）、死键序列（如西语 `á` 的 `Key_Dead_Acute`+`Key_A`）、`unicode_map` 回退（法文 `ç/ù`、德文 `µ/€/°`）、JIS `¥`；不支持的 CJK 继续跳过；空串/全不支持立即完成。
 
 **代码改动**
-- [ ] `crates/input/src/layout.rs`（或 `paste.rs`）：字符→步骤解析与 `TextPlan` 构建；`KeyStep` 修饰推导。
-- [ ] `crates/input/src/paste.rs`：`PasteJob` 改为步骤队列状态机，新增 `with_layout`，保留 `new` 兼容包装；`PasteProgress` 保持语义（可加步数统计）。
-- [ ] `crates/app/src/preview_input.rs`：`start_paste` 使用当前布局构造 `PasteJob`；`pump_paste` 与日志字段适配步骤数；粘贴浮层/日志显示布局 id 与跳过统计。
+- [x] `crates/input/src/layout.rs`（或 `paste.rs`）：字符→步骤解析与 `TextPlan` 构建；`KeyStep` 修饰推导。
+- [x] `crates/input/src/paste.rs`：`PasteJob` 改为步骤队列状态机，新增 `with_layout`，保留 `new` 兼容包装；`PasteProgress` 保持语义（可加步数统计）。
+- [x] `crates/app/src/preview_input.rs`：`start_paste` 使用当前布局构造 `PasteJob`；`pump_paste` 与日志字段适配步骤数；粘贴浮层/日志显示布局 id 与跳过统计。
 
 **测试**
-- [ ] 单元（`paste.rs`/`layout.rs`）：
+- [x] 单元（`paste.rs`/`layout.rs`）：
   - 德文 `"äöüß€@"` 生成正确 usage+AltGr/Shift 步骤与 press/hold/release/gap 时序；法文 `"éèçà€"`（含 `U+` 间接引用与 `unicode_map` 回退）；西语/带死键序列字符按步骤连续发送并逐字符完成。
   - 进度：`total_chars`/`typed_chars`/`skipped_chars`/`ratio`/`finished` 在各阶段正确；混合 ASCII + 变音 + CJK 时跳过计数准确；`CJK` 仍计入 `skipped_chars`。
   - 时序边界：hold 前不发送、gap 前不发送下一步、空串/仅不支持字符立即 `finished` 且无包。
   - 保留现有 US 用例全部通过（`new` 包装）。
-- [ ] 集成（`tests/layout_golden.rs` + fixture）：DE/FR/ES 粘贴文本的完整 CH9329 包序列逐字节 golden；`app` mock 串口端到端（启动粘贴→pump→包序与进度→完成）。
-- [ ] 交互：粘贴中切换布局/串口设置/失焦取消并发送全释放；粘贴期间主机按键被忽略；粘贴结束恢复主机修饰同步。
+- [x] 集成（`tests/layout_golden.rs` + fixture）：DE/FR/ES 粘贴文本的完整 CH9329 包序列逐字节 golden；`app` mock 串口端到端（启动粘贴→pump→包序与进度→完成）。
+- [x] 交互：粘贴中切换布局/串口设置/失焦取消并发送全释放；粘贴期间主机按键被忽略；粘贴结束恢复主机修饰同步。
 
 **验收标准**：US 粘贴行为与既有 golden 不变；DE/FR/ES 等变音、AltGr、死键序列粘贴包逐字节正确；取消/断开/失焦不残留按键；`cargo test -p openterface-input` 与 app 相关测试全绿。
 
@@ -205,16 +205,16 @@
 **目标**：用户可在 `--preview` 选择目标布局并立即生效、选择持久化、诊断可观测，完成真机键盘 + 粘贴矩阵。
 
 **代码改动**
-- [ ] `preview_settings.rs`：新增 `keyboard_layout: Option<String>`（合法 id 校验，非法回默认；旧文件缺字段兼容）。
-- [ ] `preview.rs`：工具栏或独立 popover 增加键盘布局选择器（显示布局名）；切换立即刷新并提示当前布局；状态提示/串口 popover 显示当前布局；粘贴浮层显示布局感知的跳过统计。
-- [ ] 自定义布局：启动扫描 `<config>/keyboards/*.json` 合并到目录（用户同名覆盖内置）；解析失败只告警不崩溃。
-- [ ] `main.rs`：`--keyboard-layout <id>`（仅 `--preview` 有效，非法/缺值退出码 2 并列出可用 id）；`HELP`、README 更新。
-- [ ] 诊断：`summary()`/`log_fields()` 追加 `keyboard_layout=<id>`。
+- [x] `preview_settings.rs`：新增 `keyboard_layout: Option<String>`（合法 id 校验，非法回默认；旧文件缺字段兼容）。
+- [x] `preview.rs`：工具栏或独立 popover 增加键盘布局选择器（显示布局名）；切换立即刷新并提示当前布局；状态提示/串口 popover 显示当前布局；粘贴浮层显示布局感知的跳过统计。
+- [x] 自定义布局：启动扫描 `<config>/keyboards/*.json` 合并到目录（用户同名覆盖内置）；解析失败只告警不崩溃。
+- [x] `main.rs`：`--keyboard-layout <id>`（仅 `--preview` 有效，非法/缺值退出码 2 并列出可用 id）；`HELP`、README 更新。
+- [x] 诊断：`summary()`/`log_fields()` 追加 `keyboard_layout=<id>`。
 
 **测试**
-- [ ] 设置单测：新字段往返、旧 JSON 兼容、非法布局 id sanitize。
-- [ ] app 单测：布局切换事件路由 + 串口写出全释放；粘贴经 mock 串口写出布局感知字节；CLI 优先级（CLI > 设置 > 默认）。
-- [ ] CLI 测试（`tests/cli.rs`）：`--help` 含新参数；非法/缺值/与非 `--preview` 组合退出码 2。
+- [x] 设置单测：新字段往返、旧 JSON 兼容、非法布局 id sanitize。
+- [x] app 单测：布局切换事件路由 + 串口写出全释放；粘贴经 mock 串口写出布局感知字节；CLI 优先级（CLI > 设置 > 默认）。
+- [x] CLI 测试（`tests/cli.rs`）：`--help` 含新参数；非法/缺值/与非 `--preview` 组合退出码 2。
 - [ ] 真机矩阵（用户执行）：
   - 主机布局 US/DE/FR/JP × 目标布局 US/DE/FR/UK/JP：字母/数字/移位符号/AltGr 符号/死键组合/快捷键（Ctrl+C/V/Z、Alt+Tab）/功能键/小键盘/失焦释放/切换布局不粘键。
   - Host Paste：ASCII、变音字符（`äöüßéèçà`）、带 AltGr 符号（`@€{}[]`）、多行文本、含 CJK 跳过统计、粘贴中取消与切布局。
@@ -228,7 +228,7 @@
 
 | 层级 | 对象 | 关键用例 | 执行环境 |
 |---|---|---|---|
-| 单元 | `layout.rs` | 15 布局解析、键名容错、DE/FR/UK/JP 映射、US 与 Core 一致性、坏 JSON、自定义目录 | 所有平台（含 Linux CI） |
+| 单元 | `layout.rs` | 14 布局解析、键名容错、DE/FR/UK/JP 映射、US 与 Core 一致性、坏 JSON、自定义目录 | 所有平台（含 Linux CI） |
 | 单元 | `router.rs` | 逻辑键 golden、自动 Shift/AltGr、快捷键、物理兜底、布局切换全释放、6 键上限、重复键 | 所有平台 |
 | 单元 | `paste.rs` | DE/FR/ES 字符与死键序列时序、进度统计、CJK 跳过、空串、旧 US 用例 | 所有平台 |
 | 集成 | `layout_golden.rs` | 逐字节 CH9329 包 golden（按键 + 粘贴） | 所有平台 |
@@ -258,18 +258,24 @@
 
 ### 调研结论（Phase 0 回填）
 
-- 0A egui 事件：_待填写_
-- 0B 许可证/资产来源：_待填写_
-- 0C 事件配对/死键策略：_待填写_
+- 0A egui 事件：**未单独执行真机原始事件采集实验**（未加入临时采集开关；真机主机布局 US/DE/FR/JP 与 Windows AltGr 的原始事件日志并入 Phase 4 真机矩阵待用户验证）。实现与单测依据 egui-winit 0.32 事件模型：press 为 `Event::Key`（含 `key`/`physical_key`/`modifiers`/`repeat`），可打印字符的同帧 `Event::Text` 紧随 press 发出，非 ASCII（`@`/`ä`/`ß` 等）只从 `Text` 取字符；release 仅 `Event::Key`（无 `Text`），按物理键配对清除；未配对的 `Text`（IME 提交/多字符）忽略不转发。
+- 0B 许可证/资产来源：采用默认方案——不复制 `Openterface_QT`（AGPL v3）的 JSON，按公开键位表**重建** 14 套内置布局（`crates/input/assets/keyboards/*.json`，保持 Qt JSON 字段/命名兼容，解析器容错 `Key_*`/`key_*`、`Shift+`/`AltGr+`、`U+XXXX`、死键步骤数组与 JIS 键名）；用户仍可通过 `<config>/keyboards/*.json` 导入/同名覆盖。上游 Qt 仓库实际为 14 个布局文件（方案初稿写 15），本仓库内置同样 14 套。
+- 0C 事件配对/死键策略：press 事件与紧邻同帧 `Event::Text` 配对（单字符且非 repeat），逻辑键名/字符优先传给 `InputRouter` 按目标布局解析；解析不到（死键首击、非拉丁主机布局、IME 等）回退 `PhysicalKey::hid_usage()` 物理表；死键实时输入不保证（需主机/目标布局一致时靠物理兜底），**死键多步序列仅在 Host Paste 中按布局步骤完整保证**。不增加文本延迟缓冲，不脱离 eframe 默认集成。
 
 ### 进展记录
 
 - 2026-12-21：方案从合并版拆分为独立计划，并把 Host Paste 适配细化为独立 Phase 3。
+- 2026-12-21 Phase 1（`12c72ce`）：`openterface-input` 新增 `layout.rs`（Qt JSON 容错解析、`LayoutCatalog::builtin()` 嵌入 14 套布局、`parse_layout_json`/`load_from_dir` 同名覆盖与坏文件告警、`usage_for_logical_key`/`steps_for_char`/`ResolvedStep`），59 项 input 单测覆盖 14 布局解析、DE/FR/UK/JP 映射、US 与 Core ASCII 逐字符一致、容错与自定义目录；US 既有 golden 不变。
+- 2026-12-21 Phase 2（`c6046c4`）：`router.rs` 布局感知路由（逻辑键/字符优先 + 物理兜底）、按物理键追踪自动 Shift/AltGr（6 键上限、释放精确清除、`release_all`/失焦/切布局清空）、快捷键不误加字符修饰、`set_layout` 先全释放；`preview_input.rs` 配对 `Event::Key` + `Event::Text`、`HostInput::set_keyboard_layout` 取消粘贴并写全释放包、热键仍消费；`tests/layout_golden.rs` 逐字节 CH9329 包 golden。
+- 2026-12-21 Phase 3（`e0d94bb`）：`PasteJob` 改为步骤队列状态机，新增 `PasteJob::with_layout`（保留 `new` US 兼容包装），支持 `char_mapping` 字符串/数组/`U+XXXX`/`unicode_map` 回退、死键多步序列、Shift/AltGr 推导、`\r\n`/`\n`→Enter、`\t`→Tab、无法映射计入 `skipped_chars`；`PasteProgress` 增加 `total_steps`/`steps_sent`；`preview_input.rs` 按当前布局构造粘贴、粘贴中切布局/串口/失焦取消并全释放、`pasting` 门控忽略主机键与修饰同步；DE/FR/ES 粘贴包序列 golden 与 mock 串口端到端测试。
+- 2026-12-21 UI i18n 并行基础（`fcebf2b`）：en/zh locale 与工具栏语言选择器；Phase 4 布局选择器新增文案同步纳入 en/zh。
+- 2026-12-21 Phase 4（`e086f01`）：`preview_settings.rs` 增加 `keyboard_layout` 持久化/合法性校验/旧文件兼容与 `<config>/keyboards` 校验（7 单测）；`preview_input.rs` 新增 `load_custom_layouts`（同名覆盖、坏文件告警不失败）及自定义布局路由单测；`main.rs` 新增 `--keyboard-layout <id>`（仅 `--preview`，缺值/非法/非 preview 组合退出码 2 并列出可用 id）；`preview.rs` 启动加载用户布局目录并记录日志、按 CLI > 设置 > 默认解析布局、工具栏键盘图标 popover 选择器（与 audio/serial/language 互斥、点击外部/Esc 关闭、即时切换并持久化、切换发送全释放并取消粘贴、提示与日志）、串口 popover/诊断栏/粘贴浮层显示当前布局、粘贴开始/完成日志含步数与布局、`resolve_keyboard_layout` 单测；CLI 测试覆盖 `--help` 与用法错误。
+- 2026-12-21 验证：`cargo test --workspace` **419 passed / 0 failed**（app 99（89 单测 + 10 CLI）、audio 33、core 27、input 81、kvm 88、platform 40、video 51）；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 全绿。真机键盘/粘贴矩阵（主机布局 × 目标布局、AltGr/死键、JIS、失焦/切布局、粘贴取消）需在已授权 `.app` 与真机 target 上由用户执行，结果回填本节。
 
 ---
 
-## 8. 待确认事项
+## 8. 待确认事项（决策记录）
 
-1. **DT1 许可**：Qt 仓库的布局 JSON 是否可重新授权进 MIT 仓库，还是按公开键位数据重建布局表并仅保留 Qt JSON 导入兼容（默认后者）？
-2. **DT2 自定义布局**：本阶段是否只需「配置目录放置 JSON 自动加载」，图形化布局编辑器/导入对话框延后？
-3. **DT3 死键实时输入**：若 Phase 0A 证明 egui 无法可靠配对死键首击，是否接受「死键字符走物理兜底（要求主机/目标布局一致）或仅保证粘贴中的死键序列」这一限制？
+1. **DT1 许可（已决）**：按公开键位表重建 14 套内置布局，不复制 Qt AGPL 资产；保留 Qt JSON 格式导入与同名覆盖兼容。
+2. **DT2 自定义布局（已决）**：本阶段仅支持配置目录 `<config>/keyboards/*.json` 自动加载；图形化布局编辑器/导入对话框延后。
+3. **DT3 死键实时输入（已决）**：接受限制——实时按键死键/非拉丁主机布局走物理兜底（要求主机/目标布局一致），死键多步序列仅保证 Host Paste。

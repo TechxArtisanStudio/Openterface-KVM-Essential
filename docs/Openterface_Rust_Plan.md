@@ -7,7 +7,7 @@
 | Core 基线 | `third_party/Openterface_Core` master @ `599931189fe50b8d1fdfd6ecbe71e1ebc0345fde` |
 | 目标平台 | Windows、Linux、macOS（三平台并行） |
 | 支持设备 | Mini-KVM（Gen1）、KVM-GO（Gen3）、V3 |
-| 更新日期 | 2026-12-17 |
+| 更新日期 | 2026-12-21 |
 | 状态 | 进行中（Phase 0 骨架完成；macOS Phase 1 串口链路与输入包、Phase 2 设备发现/匹配/芯片 HID/USB 模式、Phase 3 视频采集与预览、Phase 4 音频回环、Phase 5 键鼠输入捕获与映射、Phase 6 会话编排/热插拔/基础 UI 完成并真机 `--hardware` 34 passed/0 failed；Phase 6 真机 UI 拔插/角色切换与 Windows/Linux 后端待验证） |
 
 ---
@@ -378,6 +378,8 @@ Openterface UAC 输入（target 音频）
 
 > Phase 5（macOS 路径 + 跨平台纯逻辑）进度（2026-12-17）：`openterface-input` 新增 `physical`（`PhysicalKey` 覆盖字母/数字/标点/F1–F24/导航编辑/小键盘/8 个左右修饰键，`label`/`hid_usage`/`MODIFIER_KEYS`/`modifier_bit`，左 Ctrl/Shift/Alt/Meta→LGUI、右→RGUI）、`capture`（`MouseMode`/`GrabMode`/`HostPlatform` 含 `current()` 与 `detect_linux_session`、`RelativePointerPolicy`：macOS/Windows `Locked`、Linux X11 `Confined`、Wayland 不支持时自动回退 absolute，`PointerCapture` 捕获/释放/切换/失焦/抓取失败状态机）、`router`（`ModifierSnapshot`、`InputPacket::{Keyboard(14B),MouseAbsolute(13B),MouseRelative(11B),Media(10B),AppleFn(8B)}`、`InputStats`、`InputRouter`：重复按下与自动重复不重发、6 键上限、修饰键同步、绝对同坐标去重且拖动保持按钮、滚轮分片、`switch_mode` 先发旧模式全释放、`release_all` 键盘+当前模式鼠标释放）、`mouse` 扩展 `MouseButton`、`Viewport`/`map_absolute_to_range` 黑边钳制与 `RelativeMotion`（小数余量、±127 分片、默认每帧 8 包限速与丢弃统计）；`tests/router_golden.rs` + `tests/fixtures/input_golden.json` 逐字节校验物理键/修饰键/绝对/相对与 workaround flag。`openterface-app` 新增 `preview_input.rs`（仅 macOS 编译）：`HostInput` 通过 `match_devices` 选中与预览相机同设备的串口（回退 CH32V208/KVM-GO/默认节点）并打开 `SerialSession`，将 egui `Event::{Key,PointerMoved,PointerButton,MouseMoved,MouseWheel,WindowFocused,PointerGone}` 与每帧 `Modifiers` 路由到 `InputPacket` 并逐包写入串口；macOS `Command`→GUI，`F9` 捕获/释放、`Esc` 释放、`F10/F11` 全屏不转发；绝对模式按视频面板 rect（`VideoGeometry`）映射并处理拖出面板按钮释放、相对模式按帧 `flush_relative()`、滚轮 `WheelAccumulator`（Line/Page/Point 累积转行）；失焦一次性全释放并退出捕获、切换模式先释放旧模式、串口重连先发全释放；`CursorGrab`（macOS Locked）/`CursorVisible` 经 `ViewportCommand` 下发，串口失败仅提示不阻塞视频/音频；`--preview` 底栏加入 `input:` 状态（connected/capture/mouse 模式/grab/统计/错误 + Capture/Release、Mouse 模式与 Reconnect input 按钮，捕获中禁用全屏与音量控件），`--log` 每秒与退出追加 `input_*` 字段。`openterface-kvm` 新增 `tests/input_forwarding.rs`（事件→`InputRouter`→`MockSerialBackend` 逐字节写出与 `parse_ch9329_packet` 严格校验；指针捕获状态切换模式与 grab 策略）。`cargo test --workspace` **297 passed / 0 failed**（app 51（43+8 CLI）、audio 32、core 27、input 49（38 单测+7 fixture+4 router golden）、kvm 60（30+12+2+4+5+7）、platform 35、video 43；较 Phase 4 新增 42：input +29、kvm +2、app +11），fmt/clippy 全绿；KVM-GO 真机 `--hardware` 34 passed/0 failed（含 `serial.session_input_write` 14 字节键盘释放报告写入 + `GET_INFO` 链路存活）。未覆盖：egui 无法区分主键盘与小键盘键位（映射主键位置，winit 层物理键扩展点）；真实指针锁定下的相对 Y 方向与滚轮方向/速度手感、target 实际打字/点击/拖动/滚轮/捕获的 `.app` 交互验证（当前非交互终端摄像头 TCC 拒绝无法进入窗口）；Windows/Linux 输入后端与真机按约定由用户单独验证。
 
+> 附加计划（多语言键盘布局与 Host Paste，见 [Keyboard_Layout_Plan.md](Keyboard_Layout_Plan.md)）进度（2026-12-21）：`openterface-input` 新增 `layout.rs`（Qt JSON 兼容解析、14 套内置布局嵌入、`<config>/keyboards/*.json` 同名覆盖与坏文件告警、逻辑键/字符→HID usage 与死键步骤解析），`router.rs` 支持布局感知路由与按物理键追踪的自动 Shift/AltGr（快捷键不误加修饰、切换先全释放、失焦/释放清空），`paste.rs` 改为布局驱动步骤队列（`PasteJob::with_layout`，支持死键序列、`unicode_map` 回退、CJK 跳过统计，保留 US `new` 兼容包装）；`openterface-app` 新增 `HostInput::set_keyboard_layout`（全释放并取消粘贴）、`Event::Key`+`Event::Text` 配对与布局感知粘贴、键盘布局设置持久化（`keyboard_layout`，旧设置兼容）、启动扫描用户布局目录、工具栏键盘图标 popover 选择器（即时生效并提示、串口/诊断栏/粘贴浮层显示当前布局）、`--preview --keyboard-layout <id>`（CLI > 设置 > 默认 `qwerty_us`，非法/缺值/非 preview 退出码 2 并列出可用 id）及 en/zh 文案。`cargo test --workspace` **419 passed / 0 failed**（app 99（89 单测 + 10 CLI）、audio 33、core 27、input 81、kvm 88、platform 40、video 51），fmt/clippy 全绿；真机多主机布局 × 目标布局键盘/粘贴矩阵待用户在已授权 `.app` 与真机 target 上执行并回填计划文档。
+
 ---
 
 ### Phase 6 — 会话编排、热插拔与基础 UI
@@ -505,3 +507,4 @@ Openterface UAC 输入（target 音频）
 - [ ] Phase 8 — 全设备真机矩阵验收与性能/稳定性
 
 > 附加计划：[界面多语言（UI i18n）](UI_MultiLanguage_Plan.md) — Phase 0/1 与动态文案本地化（en/zh）已完成；其余 11 种语言与双平台手动走查待补。
+> 附加计划：[多语言键盘布局与 Host Paste](Keyboard_Layout_Plan.md) — Phase 1–4 代码与自动化测试已完成（`12c72ce`/`c6046c4`/`e0d94bb`/`e086f01`，14 套内置布局 + 自定义目录 + 布局感知粘贴/UI/设置/CLI）；真机矩阵待用户验证。
