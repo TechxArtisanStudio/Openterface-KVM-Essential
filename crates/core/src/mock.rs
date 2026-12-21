@@ -199,6 +199,10 @@ pub struct MockSerialState {
     /// When true, frames other than `CMD_RESET` are ignored with no reply,
     /// simulating a wedged CH9329 whose HID output stopped responding.
     pub unresponsive: bool,
+    /// When true, every frame is ignored with no reply until the port is
+    /// reopened, simulating a wedged USB serial endpoint that only recovers
+    /// after close/reopen (Qt `restartPort`).
+    pub requires_reopen: bool,
 }
 
 impl Default for MockSerialState {
@@ -220,6 +224,7 @@ impl Default for MockSerialState {
             indicators: 0,
             info_version: 0x01,
             unresponsive: false,
+            requires_reopen: false,
         }
     }
 }
@@ -266,6 +271,9 @@ fn mock_push_frame(state: &mut MockSerialState, cmd: u8, payload: &[u8]) {
 
 fn mock_handle_frame(state: &mut MockSerialState, frame: &[u8]) {
     let cmd = frame[3];
+    if state.requires_reopen {
+        return;
+    }
     if state.unresponsive && cmd != CMD_RESET {
         return;
     }
@@ -379,6 +387,7 @@ impl SerialBackend for MockSerialBackend {
             return Status::Io;
         }
         state.opened = true;
+        state.requires_reopen = false;
         Status::Ok
     }
 

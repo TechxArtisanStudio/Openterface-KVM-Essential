@@ -459,6 +459,45 @@ fn ch9329_reset_recovers_unresponsive_chip() {
 }
 
 #[test]
+fn ch9329_reset_restarts_port_when_chip_ignores_commands() {
+    let _guard = lock_registry();
+
+    let serial = MockSerialBackend::new();
+    let state = serial.state();
+    state.lock().unwrap().device_baudrate = Some(CH9329_BAUDRATE_HIGH);
+    let _registration =
+        register_backends(MockHidBackend::new(), serial.clone()).expect("register backends");
+
+    let device = serial_device(0x1A86, 0x7523, CH9329_BAUDRATE_HIGH);
+    let mut session = SerialSession::open(&device).expect("open ch9329");
+    // The endpoint ignores every frame (even CMD_RESET) until it is reopened,
+    // exercising Qt `restartPort` fallback in `reset()`.
+    {
+        let mut state = state.lock().unwrap();
+        state.pending_response.clear();
+        state.requires_reopen = true;
+    }
+    assert!(matches!(session.get_info(), Err(SerialError::Timeout)));
+    let writes_before = state.lock().unwrap().writes.len();
+
+    session.reset().expect("reopen recovers the link");
+    {
+        let state = state.lock().unwrap();
+        assert!(!state.requires_reopen);
+        assert!(state.opened);
+        let writes = &state.writes[writes_before..];
+        assert!(writes.iter().any(|write| write == &CMD_RESET.to_vec()));
+        assert!(writes.iter().any(|write| write == &CMD_GET_INFO.to_vec()));
+    }
+    assert!(session.is_open());
+    assert_eq!(session.baudrate(), CH9329_BAUDRATE_HIGH);
+    assert!(session.info().is_some());
+    let info = session.get_info().expect("chip answers after reopen");
+    assert_eq!(info.version, 0x01);
+    session.close().expect("close");
+}
+
+#[test]
 fn reset_is_rejected_for_ch32v208_and_times_out_when_silent() {
     let _guard = lock_registry();
 

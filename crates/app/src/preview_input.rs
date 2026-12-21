@@ -2743,6 +2743,52 @@ mod tests {
     }
 
     #[test]
+    fn reset_serial_reopens_port_when_chip_ignores_commands() {
+        use openterface_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_core::DeviceInfo;
+
+        let _backends = lock_backends();
+        let serial = MockSerialBackend::new();
+        let state = serial.state();
+        {
+            let mut state = state.lock().unwrap();
+            state.device_baudrate = Some(115200);
+            state.target_connected = true;
+        }
+        let _registration = openterface_core::register_backends(MockHidBackend::new(), serial)
+            .expect("register mock backends");
+        let mut device = DeviceInfo::new();
+        device
+            .set_vendor_product(0x1A86, 0x7523)
+            .set_serial_path("mock://serial")
+            .set_profile_id("mock")
+            .set_interface_flags(openterface_core::interface::SERIAL)
+            .set_default_baudrate(115200);
+
+        let session = SerialSession::open(&device).expect("open mock ch9329 session");
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        host.serial = Some(session);
+        {
+            let mut state = state.lock().unwrap();
+            state.pending_response.clear();
+            state.requires_reopen = true;
+        }
+
+        host.reset_serial()
+            .expect("port reopen recovers an unresponsive endpoint");
+        assert!(host.connected());
+        {
+            let state = state.lock().unwrap();
+            assert!(!state.requires_reopen);
+            assert!(state.opened);
+        }
+        assert!(
+            host.reset_serial().is_ok(),
+            "link stays usable after reopen"
+        );
+    }
+
+    #[test]
     fn reset_serial_rejects_ch32v208() {
         use openterface_core::mock::{MockHidBackend, MockSerialBackend};
         use openterface_core::DeviceInfo;

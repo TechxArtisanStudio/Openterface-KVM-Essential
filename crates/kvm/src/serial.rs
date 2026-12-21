@@ -59,6 +59,9 @@ const RESET_SETTLE_DELAY: Duration = Duration::from_millis(150);
 /// `GET_INFO` verification poll attempts after a standalone reset.
 const RESET_VERIFY_ATTEMPTS: usize = 4;
 const RESET_VERIFY_DELAY: Duration = Duration::from_millis(150);
+/// Close/reopen settle delay used by [`SerialSession::restart_port`]
+/// (matches Qt `SerialPortManager::restartPortInternalAsync`).
+const RESTART_PORT_DELAY: Duration = Duration::from_millis(500);
 const SET_PARA_ATTEMPTS: usize = 2;
 const REOPEN_ATTEMPTS: usize = 10;
 const REOPEN_RETRY_DELAY: Duration = Duration::from_millis(80);
@@ -569,11 +572,15 @@ impl SerialSession {
     /// Send the CH9329 software reset (`CMD_RESET`, `0x0F`) and wait until
     /// the chip answers `GET_INFO` again.
     ///
-    /// This recovers a CH9329 whose HID output has stopped responding. The
-    /// reset acknowledgement (`0x8F`) is not required because a wedged chip
-    /// may not reply to it; the post-reset `GET_INFO` poll is authoritative.
-    /// CH32V208 uses the firmware `0x31` system reset during transport open
-    /// instead, so this command is rejected for it.
+    /// Follows Qt `SerialPortManager::sendResetCommand` (`sendSyncCommand`)
+    /// and `CH9329Strategy::performReset`: wait for the `0x8F` reset reply
+    /// (which also drains stale frames queued before the reset; its status
+    /// byte is informational like Qt's `resetResponseReceived`), let the chip
+    /// reboot, then verify with `GET_INFO`. If the chip still stays silent,
+    /// fall back to [`SerialSession::restart_port`] (Qt's `restartPort`)
+    /// to close and reopen the serial endpoint. CH32V208 uses the firmware
+    /// `0x31` system reset during transport open instead, so this command is
+    /// rejected for it.
     pub fn reset(&mut self) -> Result<(), SerialError> {
         if self.chip != SerialChipKind::Ch9329 {
             return Err(SerialError::Unsupported(format!(
@@ -586,9 +593,60 @@ impl SerialSession {
         }
         self.parser = StreamParser::new();
         self.write(&CMD_RESET)?;
-        // Let the chip reboot; any `0x8F` reply is skipped by the GET_INFO
-        // waiter below.
+        // Sync reply semantics from Qt `sendSyncCommand(CMD_RESET)`: waits up
+        // to the transport read timeout, skipping unrelated/stale frames. A
+        // fully wedged chip may never acknowledge, so a timeout is tolerated
+        // and the post-reset `GET_INFO` verification stays authoritative.
+        self.wait_for_cmd(RESP_RESET)?;
+        // Let the chip reboot after the acknowledgement.
         std::thread::sleep(RESET_SETTLE_DELAY);
+        match self.verify_info_after_reset() {
+            Ok(()) => Ok(()),
+            Err(error @ (SerialError::Timeout | SerialError::Protocol(_))) => {
+                // Qt `restartPort` equivalent: closes and reopens the port
+                // after a short delay when the command path did not revive
+                // the link.
+                match self.restart_port() {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Close and reopen the serial port at the current baudrate, then
+    /// confirm the chip answers `GET_INFO` again.
+    ///
+    /// Mirrors Qt `SerialPortManager::restartPort` (close, 500 ms delay,
+    /// reopen same port/baudrate). Reopening clears host-side endpoint
+    /// state without re-probing/reconfiguring the chip; if the reopen
+    /// fails the session is left closed.
+    pub fn restart_port(&mut self) -> Result<(), SerialError> {
+        if !self.is_open() {
+            return Err(SerialError::NotOpen);
+        }
+        let device = self.device.clone();
+        let baudrate = self.baudrate;
+        self.close_transport_only();
+        std::thread::sleep(RESTART_PORT_DELAY);
+        let transport = Self::open_transport(&device, baudrate)?;
+        let mut session = Self {
+            device: with_baudrate(&device, baudrate),
+            chip: self.chip,
+            baudrate,
+            transport: Some(transport),
+            parser: StreamParser::new(),
+            info: None,
+        };
+        let info = session.get_info()?;
+        session.info = Some(info);
+        *self = session;
+        Ok(())
+    }
+
+    /// Poll `GET_INFO` after a reset until the chip answers again.
+    fn verify_info_after_reset(&mut self) -> Result<(), SerialError> {
         let mut last_error = SerialError::Timeout;
         for attempt in 0..RESET_VERIFY_ATTEMPTS {
             if attempt > 0 {
