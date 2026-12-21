@@ -1,8 +1,9 @@
 //! Host input routing for the `--preview` window (macOS Phase 5).
 //!
 //! egui/winit events are translated into [`HostInput`] calls:
-//! - physical key / modifier events feed [`InputRouter`] (US layout, left/right
-//!   modifiers, macOS Command → GUI, auto-repeat dropped, 6-key rollover)
+//! - physical key / modifier events feed [`InputRouter`] (target keyboard
+//!   layout, logical keys/characters, left/right modifiers, macOS Command →
+//!   GUI, auto-repeat dropped, 6-key rollover)
 //! - absolute pointer mapping uses the video panel rect and captured frame
 //!   size (letterbox/pillarbox aware, clamped to the video edges)
 //! - relative pointer mode uses raw `MouseMoved` deltas accumulated and split
@@ -535,8 +536,10 @@ impl HostInput {
 
     /// Start typing `text` to the target as a Host Paste job.
     ///
-    /// The clipboard text is mapped to US-layout keyboard reports and sent by
-    /// [`HostInput::pump_paste`] with per-character press/release timing.
+    /// The clipboard text is mapped through the active target keyboard layout
+    /// (Shift/AltGr symbols, accented keys, `unicode_map` fallback and dead-key
+    /// sequences) and sent by [`HostInput::pump_paste`] with per-step
+    /// press/release timing.
     pub fn start_paste(&mut self, text: &str, now: Instant) -> Result<(), String> {
         if self.serial.is_none() {
             return Err("serial session is not open".to_string());
@@ -545,7 +548,7 @@ impl HostInput {
             return Err("clipboard is empty".to_string());
         }
         let flags = self.router.keyboard_flags();
-        let job = PasteJob::new(text, flags, now);
+        let job = PasteJob::with_layout(text, self.router.layout(), flags, now);
         let progress = job.progress();
         if progress.total_chars == 0 {
             return Err(if progress.skipped_chars > 0 {
@@ -702,16 +705,15 @@ impl HostInput {
 
     /// Release everything and drop capture (focus loss / window shutdown).
     pub fn focus_lost(&mut self) -> Vec<InputPacket> {
-        self.cancel_paste();
+        let mut produced = self.take_cancelled_paste_packets().unwrap_or_default();
         self.capture.focus_lost();
-        let packets = match self.router.release_all() {
-            Ok(packets) => self.emit(packets),
-            Err(_) => Vec::new(),
-        };
+        if let Ok(packets) = self.router.release_all() {
+            produced.extend(self.emit(packets));
+        }
         // Everything was just released in the old mode; align silently.
         self.router.set_mode(self.capture.state().mouse_mode);
         self.wheel.reset();
-        packets
+        produced
     }
 
     fn emit(&mut self, packets: Vec<InputPacket>) -> Vec<InputPacket> {
@@ -1094,7 +1096,7 @@ impl HostInput {
         let state = self.capture.state();
         let paste = self.paste_progress();
         format!(
-            "input_connected={} input_serial_baudrate={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_pasting={} input_paste_total={} input_paste_typed={} input_paste_skipped={} input_error={} keyboard_layout={}",
+            "input_connected={} input_serial_baudrate={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_pasting={} input_paste_total={} input_paste_typed={} input_paste_skipped={} input_paste_steps_sent={} input_paste_total_steps={} input_error={} keyboard_layout={}",
             self.connected(),
             self.serial_baudrate()
                 .map(|baudrate| baudrate.to_string())
@@ -1118,6 +1120,8 @@ impl HostInput {
             paste.map(|progress| progress.total_chars).unwrap_or(0),
             paste.map(|progress| progress.typed_chars).unwrap_or(0),
             paste.map(|progress| progress.skipped_chars).unwrap_or(0),
+            paste.map(|progress| progress.steps_sent).unwrap_or(0),
+            paste.map(|progress| progress.total_steps).unwrap_or(0),
             if self.serial_error.is_some() || self.send_error.is_some() {
                 "true"
             } else {
@@ -2252,6 +2256,117 @@ mod tests {
         }
         assert_eq!(parsed[6].header[3], 0x02);
         assert_eq!(parsed[7].header[3], 0x02);
+
+        // Layout-aware Host Paste on the German target: "ä@中" types
+        // Key_Adiaeresis (0x34), AltGr+Key_Q (RALT 0x40 / 0x14) and skips the
+        // CJK character, with per-step press/hold/release/gap timing.
+        let packets = layout_host
+            .set_keyboard_layout("qwertz_de")
+            .expect("switch back to German");
+        assert_eq!(packets.len(), 2);
+        let t0 = Instant::now();
+        layout_host
+            .start_paste("ä@中", t0)
+            .expect("start layout paste");
+        let paste_start = state.lock().unwrap().written.len();
+        let progress = layout_host.paste_progress().expect("layout paste active");
+        assert_eq!(progress.total_chars, 2);
+        assert_eq!(progress.skipped_chars, 1);
+        assert_eq!(progress.total_steps, 2);
+        assert_eq!(progress.steps_sent, 0);
+        assert_eq!(progress.typed_chars, 0);
+        let log = layout_host.log_fields();
+        assert!(log.contains("keyboard_layout=qwertz_de"));
+        assert!(log.contains("input_pasting=true"));
+        assert!(log.contains("input_paste_total=2"));
+        assert!(log.contains("input_paste_skipped=1"));
+        assert!(log.contains("input_paste_total_steps=2"));
+        assert!(log.contains("input_paste_steps_sent=0"));
+
+        // Host key events are gated while Host Paste owns the keyboard.
+        let packets = frame(
+            &mut layout_host,
+            &[key_event(egui::Key::A, Some(egui::Key::A), true)],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+        assert_eq!(layout_host.paste_progress().unwrap().total_steps, 2);
+
+        assert!(layout_host.pump_paste(t0)); // press ä
+        assert_eq!(layout_host.paste_progress().unwrap().typed_chars, 0);
+        assert!(!layout_host.pump_paste(t0 + Duration::from_millis(29)));
+        assert!(layout_host.pump_paste(t0 + Duration::from_millis(30))); // release ä
+        let progress = layout_host.paste_progress().unwrap();
+        assert_eq!(progress.typed_chars, 1);
+        assert_eq!(progress.steps_sent, 1);
+        assert!(layout_host
+            .log_fields()
+            .contains("input_paste_steps_sent=1"));
+        assert!(!layout_host.pump_paste(t0 + Duration::from_millis(59)));
+        assert!(layout_host.pump_paste(t0 + Duration::from_millis(60))); // press @
+        assert!(layout_host.pump_paste(t0 + Duration::from_millis(90))); // release @
+        assert!(layout_host.paste_progress().is_none());
+
+        let written = state.lock().unwrap().written.clone();
+        let paste_frames = split_serial_frames(&written[paste_start..]);
+        assert_eq!(paste_frames.len(), 4);
+        let parsed: Vec<_> = paste_frames
+            .iter()
+            .map(|frame| {
+                openterface_core::protocol::parse_ch9329_packet(frame)
+                    .unwrap_or_else(|error| panic!("invalid paste frame: {error}"))
+            })
+            .collect();
+        assert_eq!(parsed[0].header[3], 0x02);
+        assert_eq!(parsed[0].data[0], 0);
+        assert_eq!(parsed[0].data[2], 0x34); // ä
+        assert_eq!(&parsed[1].data[..], &[0u8; 8]);
+        assert_eq!(parsed[2].data[0], modifiers::RALT);
+        assert_eq!(parsed[2].data[2], 0x14); // @
+        assert_eq!(&parsed[3].data[..], &[0u8; 8]);
+
+        // After paste ends, host modifier synchronization resumes: pressing
+        // host Shift emits one LSHIFT report, and releasing clears it.
+        let packets = layout_host.handle_frame(
+            &[],
+            egui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            true,
+            false,
+            Some(geometry),
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(keyboard_bytes(&packets[0])[5], modifiers::LSHIFT);
+        let packets = frame(&mut layout_host, &[], Some(geometry));
+        assert_eq!(packets.len(), 1);
+        assert!(keyboard_bytes(&packets[0])[5..13].iter().all(|b| *b == 0));
+
+        // Focus loss cancels an active paste and releases everything: the
+        // cancel report (zero keyboard) plus release_all (keyboard + mouse).
+        layout_host
+            .start_paste("ä", t0)
+            .expect("start paste before focus loss");
+        assert!(layout_host.paste_progress().is_some());
+        let packets = layout_host.focus_lost();
+        assert!(layout_host.paste_progress().is_none());
+        assert_eq!(packets.len(), 3);
+        assert_eq!(keyboard_bytes(&packets[0])[5], 0);
+        assert!(keyboard_bytes(&packets[0])[7..13].iter().all(|b| *b == 0));
+        assert!(keyboard_bytes(&packets[1])[7..13].iter().all(|b| *b == 0));
+        assert_eq!(packets[2].kind(), "mouse_abs");
+
+        // Closing the serial link drops an active paste job.
+        let session = SerialSession::open(&device).expect("reopen mock serial for close");
+        layout_host.serial = Some(session);
+        layout_host
+            .start_paste("ä", t0)
+            .expect("start paste before close");
+        assert!(layout_host.paste_progress().is_some());
+        layout_host.close_serial();
+        assert!(layout_host.paste_progress().is_none());
     }
 
     fn split_serial_frames(bytes: &[u8]) -> Vec<Vec<u8>> {

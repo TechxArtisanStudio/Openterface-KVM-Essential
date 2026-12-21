@@ -4,11 +4,12 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use openterface_core::input::{build_keyboard, keyboard_flags, modifiers};
 use openterface_input::{
     HostModifiers, InputPacket, InputRouter, LayoutCatalog, LayoutKeyInput, ModifierSnapshot,
-    PhysicalKey,
+    PasteJob, PhysicalKey, PASTE_KEY_GAP, PASTE_KEY_HOLD,
 };
 use serde_json::Value;
 
@@ -247,5 +248,81 @@ fn egui_logical_key_names_resolve_through_layout_tables() {
             (expected_modifiers, expected_usage),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn layout_paste_packets_match_golden() {
+    let golden = fixture("layout_golden.json");
+    let entries = golden["paste"].as_array().expect("paste entries");
+    assert!(!entries.is_empty());
+    let catalog = LayoutCatalog::builtin();
+    let hold_ms = PASTE_KEY_HOLD.as_millis() as u64;
+    let gap_ms = PASTE_KEY_GAP.as_millis() as u64;
+
+    for entry in entries {
+        let name = entry["name"].as_str().expect("entry name");
+        let layout_id = entry["layout"].as_str().expect("entry layout");
+        let layout = catalog
+            .get(layout_id)
+            .unwrap_or_else(|| panic!("{name}: layout {layout_id}"));
+        let text = entry["text"].as_str().expect("text");
+        let flags = u8::try_from(entry["flags"].as_u64().expect("flags")).expect("u8 flags");
+        let expected: Vec<Vec<u8>> = entry["packets"]
+            .as_array()
+            .expect("packet list")
+            .iter()
+            .map(hex_bytes)
+            .collect();
+
+        let t0 = Instant::now();
+        let mut job = PasteJob::with_layout(text, layout, flags, t0);
+        let progress = job.progress();
+        assert_eq!(
+            progress.total_chars,
+            entry["total_chars"].as_u64().unwrap() as usize,
+            "{name}: total_chars"
+        );
+        assert_eq!(
+            progress.total_steps,
+            entry["total_steps"].as_u64().unwrap() as usize,
+            "{name}: total_steps"
+        );
+        assert_eq!(
+            progress.skipped_chars,
+            entry["skipped_chars"].as_u64().unwrap() as usize,
+            "{name}: skipped_chars"
+        );
+
+        // Drive the job with the fixed press -> hold -> release -> gap cadence:
+        // report k is emitted at t0 + (k/2)*(hold+gap) plus `hold` for releases.
+        let mut emitted = Vec::with_capacity(expected.len());
+        for k in 0..expected.len() {
+            let cycle = (k as u64 / 2) * (hold_ms + gap_ms);
+            let at = t0 + Duration::from_millis(cycle + if k % 2 == 1 { hold_ms } else { 0 });
+            if k % 2 == 0 {
+                // Nothing may be emitted one millisecond before the press.
+                let early = at - Duration::from_millis(1);
+                if early >= t0 {
+                    assert_eq!(job.poll(early), None, "{name}: early report at {k}");
+                }
+            }
+            let packet = job
+                .poll(at)
+                .unwrap_or_else(|| panic!("{name}: missing report {k}"));
+            emitted.push(packet.to_vec());
+        }
+        assert_eq!(emitted, expected, "{name}: packet sequence");
+        assert!(job.is_finished(), "{name}: finished flag");
+        let progress = job.progress();
+        assert_eq!(
+            progress.typed_chars, progress.total_chars,
+            "{name}: typed_chars"
+        );
+        assert_eq!(
+            progress.steps_sent, progress.total_steps,
+            "{name}: steps_sent"
+        );
+        assert_eq!(progress.ratio(), 1.0, "{name}: ratio");
     }
 }
