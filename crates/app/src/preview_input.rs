@@ -340,6 +340,8 @@ pub struct HostInput {
     layouts: LayoutCatalog,
     capture: PointerCapture,
     serial: Option<SerialSession>,
+    #[cfg(test)]
+    test_connected: bool,
     serial_error: Option<String>,
     send_error: Option<String>,
     wheel: WheelAccumulator,
@@ -367,6 +369,8 @@ impl HostInput {
             layouts: LayoutCatalog::builtin(),
             capture: PointerCapture::new(platform),
             serial: None,
+            #[cfg(test)]
+            test_connected: false,
             serial_error: None,
             send_error: None,
             wheel: WheelAccumulator::new(),
@@ -450,7 +454,17 @@ impl HostInput {
     }
 
     pub fn connected(&self) -> bool {
+        #[cfg(test)]
+        if self.test_connected {
+            return true;
+        }
         self.serial.is_some()
+    }
+
+    /// Simulate an attached serial transport (screenshot tests only).
+    #[cfg(test)]
+    pub(crate) fn set_test_connected(&mut self, connected: bool) {
+        self.test_connected = connected;
     }
 
     /// Active target keyboard layout.
@@ -562,6 +576,19 @@ impl HostInput {
         self.wheel.reset();
         self.last_viewport = None;
         Ok(())
+    }
+
+    /// Start a paste job without an attached serial transport (tests only):
+    /// used by screenshot tests to render the Host Paste overlay.
+    #[cfg(test)]
+    pub(crate) fn test_start_paste(&mut self, text: &str, now: Instant) -> bool {
+        let flags = self.router.keyboard_flags();
+        let job = PasteJob::with_layout(text, self.router.layout(), flags, now);
+        if job.progress().total_chars == 0 {
+            return false;
+        }
+        self.paste = Some(job);
+        true
     }
 
     /// Progress of an active Host Paste job, if any.

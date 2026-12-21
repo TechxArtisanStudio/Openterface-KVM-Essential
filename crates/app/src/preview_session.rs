@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use openterface_audio::LoopbackStats;
 use openterface_core::{
     DeviceInfo, SerialChipKind, SerialTransport, UsbMode, VideoChipKind, VideoInputStatus,
 };
@@ -93,6 +94,20 @@ pub struct DiscoveryPoller {
 impl Drop for DiscoveryPoller {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl DiscoveryPoller {
+    /// Poller whose channel is already closed, for headless tests that feed
+    /// snapshots directly instead of enumerating real hardware.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        let (sender, receiver) = channel();
+        drop(sender);
+        Self {
+            receiver,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
@@ -279,6 +294,19 @@ pub fn presence_for_device(
     presence
 }
 
+/// Test-only switches that let headless UI screenshot tests drive the
+/// backend into session states without touching real serial/HID/audio
+/// hardware or opening user settings.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct TestHardware {
+    enabled: bool,
+    fail_open_serial: Option<String>,
+    fail_open_control: Option<String>,
+    serial_baudrate: Option<u32>,
+    audio_available: bool,
+}
+
 /// Real host backend driven by [`openterface_kvm::SessionOrchestrator`].
 pub struct PreviewBackend {
     pending_source: Option<PreviewSource>,
@@ -311,6 +339,10 @@ pub struct PreviewBackend {
     usb_mode: Option<UsbMode>,
     usb_error: Option<String>,
     auto_selected_target: Option<String>,
+    #[cfg(test)]
+    test_hardware: TestHardware,
+    #[cfg(test)]
+    test_audio_stats: Option<LoopbackStats>,
 }
 
 impl PreviewBackend {
@@ -349,7 +381,65 @@ impl PreviewBackend {
             usb_mode: None,
             usb_error: None,
             auto_selected_target: None,
+            #[cfg(test)]
+            test_hardware: TestHardware::default(),
+            #[cfg(test)]
+            test_audio_stats: None,
         }
+    }
+
+    /// Enable simulated serial/control transport so the orchestrator can reach
+    /// `Ready` without real hardware (tests only).
+    #[cfg(test)]
+    pub(crate) fn enable_test_hardware(&mut self) {
+        self.test_hardware.enabled = true;
+        self.test_hardware.serial_baudrate = self
+            .ch9329_baudrate_preference
+            .or(Some(CH9329_PREFERRED_BAUDRATE));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_audio_available(&mut self, available: bool) {
+        self.test_hardware.audio_available = available;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_audio_stats(&mut self, stats: Option<LoopbackStats>) {
+        self.test_audio_stats = stats;
+    }
+
+    /// Current loopback statistics for the UI (simulated in tests).
+    pub fn audio_stats(&self) -> Option<LoopbackStats> {
+        #[cfg(test)]
+        if let Some(stats) = &self.test_audio_stats {
+            return Some(stats.clone());
+        }
+        self.audio.as_ref().map(|audio| audio.loopback.stats())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_open_failures(&mut self, serial: Option<&str>, control: Option<&str>) {
+        self.test_hardware.fail_open_serial = serial.map(str::to_string);
+        self.test_hardware.fail_open_control = control.map(str::to_string);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_hdmi_status(&mut self, status: VideoInputStatus) {
+        self.last_hdmi = Some(status);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_usb_mode(&mut self, mode: UsbMode) {
+        self.usb_mode = Some(mode);
+    }
+
+    /// True when an audio loopback is available (or simulated in tests).
+    pub fn audio_available(&self) -> bool {
+        #[cfg(test)]
+        if self.test_hardware.audio_available {
+            return true;
+        }
+        self.audio.is_some()
     }
 
     /// Apply a raw discovery poll: refresh the device list and target match.
@@ -484,6 +574,10 @@ impl PreviewBackend {
 
     /// Baudrate of the open serial link, if any.
     pub fn serial_baudrate(&self) -> Option<u32> {
+        #[cfg(test)]
+        if self.test_hardware.enabled {
+            return self.test_hardware.serial_baudrate;
+        }
         self.input.serial_baudrate()
     }
 
@@ -539,10 +633,6 @@ impl PreviewBackend {
 
     pub fn pipeline(&self) -> Option<&CapturePipeline> {
         self.pipeline.as_ref()
-    }
-
-    pub fn audio(&self) -> Option<&PreviewAudio> {
-        self.audio.as_ref()
     }
 
     pub fn input(&self) -> &HostInput {
@@ -635,6 +725,10 @@ impl PreviewBackend {
     }
 
     pub fn poll_hdmi_status(&mut self) -> Option<VideoInputStatus> {
+        #[cfg(test)]
+        if self.test_hardware.enabled {
+            return self.last_hdmi;
+        }
         let status = self.control.as_mut()?.poll_input_status().ok()?;
         self.last_hdmi = Some(status);
         Some(status)
@@ -683,6 +777,13 @@ impl PreviewBackend {
 
     /// Query the current USB role (host/target).
     pub fn query_usb_mode(&mut self) -> Result<UsbMode, String> {
+        #[cfg(test)]
+        if self.test_hardware.enabled {
+            let mode = self.usb_mode.unwrap_or(UsbMode::Host);
+            self.usb_mode = Some(mode);
+            self.usb_error = None;
+            return Ok(mode);
+        }
         let result: Result<UsbMode, String> = if self.uses_serial_usb_switch() {
             self.input.serial_usb_mode()
         } else {
@@ -741,6 +842,8 @@ impl SessionBackend for PreviewBackend {
 
     fn close_serial(&mut self) {
         self.input.close_serial();
+        #[cfg(test)]
+        self.input.set_test_connected(false);
         self.serial_port = None;
         self.clear_usb_state();
     }
@@ -771,6 +874,19 @@ impl SessionBackend for PreviewBackend {
             .matched_current
             .as_ref()
             .ok_or_else(|| "no matched Openterface serial device".to_string())?;
+        #[cfg(test)]
+        if self.test_hardware.enabled {
+            if let Some(error) = self.test_hardware.fail_open_serial.clone() {
+                return Err(error);
+            }
+            self.serial_port = matched
+                .serial_path
+                .clone()
+                .or_else(|| Some("/dev/cu.test".to_string()));
+            self.input.set_test_connected(true);
+            self.clear_usb_state();
+            return Ok(());
+        }
         let port = matched
             .serial_path
             .clone()
@@ -802,6 +918,14 @@ impl SessionBackend for PreviewBackend {
             .matched_current
             .as_ref()
             .ok_or_else(|| "no matched Openterface control device".to_string())?;
+        #[cfg(test)]
+        if self.test_hardware.enabled {
+            let _ = matched;
+            if let Some(error) = self.test_hardware.fail_open_control.clone() {
+                return Err(error);
+            }
+            return Ok(());
+        }
         let mut candidates: Vec<DeviceInfo> = Vec::new();
         if let Some(info) = matched.control_device_info() {
             candidates.push(info);
@@ -866,6 +990,11 @@ impl SessionBackend for PreviewBackend {
     fn start_audio(&mut self) -> Result<(), String> {
         if self.audio.is_some() {
             self.stop_audio();
+        }
+        #[cfg(test)]
+        if self.test_hardware.enabled {
+            self.reset_audio_fade_in();
+            return Ok(());
         }
         let audio = prepare_preview_audio()?;
         audio

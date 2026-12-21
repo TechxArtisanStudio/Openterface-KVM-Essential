@@ -406,17 +406,25 @@ pub fn chip(ui: &mut egui::Ui, selected: bool, text: &str, enabled: bool) -> Res
 }
 
 /// Faint label + colored value pair (used in the diagnostics drawer).
+///
+/// Rendered as a single `Label` with a mixed-format `LayoutJob` so it behaves
+/// as one atomic widget inside wrapping rows instead of overflowing them.
 pub fn meta(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(label).size(10.5).color(palette::TEXT_FAINT));
-        ui.label(
-            RichText::new(value)
-                .size(10.5)
-                .monospace()
-                .color(value_color),
-        );
-    });
+    let label_format = egui::TextFormat {
+        font_id: egui::FontId::proportional(10.5),
+        color: palette::TEXT_FAINT,
+        ..Default::default()
+    };
+    let value_format = egui::TextFormat {
+        font_id: egui::FontId::monospace(10.5),
+        color: value_color,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(label, 0.0, label_format.clone());
+    job.append(" ", 0.0, label_format);
+    job.append(value, 0.0, value_format);
+    ui.add(egui::Label::new(job).extend());
 }
 
 /// Thin vertical divider with breathing room, used between toolbar groups.
@@ -546,6 +554,28 @@ pub fn two_line_info(
         palette::TEXT_MUTED,
     );
     response
+}
+
+/// Width that [`two_line_info`] will allocate for `title` / `subtitle`.
+///
+/// The toolbar uses this to decide whether optional two-line info fits in the
+/// remaining space, so longer localized labels or a wider device selector
+/// drop the block instead of overlapping the left-hand controls.
+pub fn two_line_info_width(ui: &egui::Ui, title: &str, subtitle: &str) -> f32 {
+    let title_galley =
+        ui.painter()
+            .layout_no_wrap(title.to_owned(), FontId::proportional(11.0), palette::TEXT);
+    let subtitle_galley = ui.painter().layout_no_wrap(
+        subtitle.to_owned(),
+        FontId::proportional(9.5),
+        palette::TEXT_MUTED,
+    );
+    15.0 + 5.0 + title_galley.size().x.max(subtitle_galley.size().x)
+}
+
+/// Width that [`two_line_info_button`] will allocate (includes horizontal padding).
+pub fn two_line_info_button_width(ui: &egui::Ui, title: &str, subtitle: &str) -> f32 {
+    two_line_info_width(ui, title, subtitle) + 10.0
 }
 
 /// Clickable variant of [`two_line_info`] with toolbar hover/active chrome

@@ -458,6 +458,34 @@ impl Default for PreviewStats {
     }
 }
 
+/// Inputs needed to construct a [`PreviewApp`]. Production fills this from
+/// `eframe` + persisted settings; screenshot tests inject deterministic
+/// settings, a detached poller and no user layout directory.
+struct PreviewStartup<'a> {
+    prepared: PreviewSource,
+    log_path: Option<&'a Path>,
+    language: Option<LanguagePreference>,
+    keyboard_layout: Option<String>,
+    settings: PreviewSettings,
+    system_language: Option<Language>,
+    user_layouts_dir: Option<&'a Path>,
+    poller: Option<DiscoveryPoller>,
+    /// When false, runtime preference changes are kept in memory only
+    /// (headless tests must never touch the user's settings file).
+    persist_settings: bool,
+}
+
+/// Popup anchors recorded from an actual toolbar layout pass so headless
+/// screenshot tests can open popovers directly under their toolbar buttons.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+struct TestToolbarAnchors {
+    audio: Option<egui::Pos2>,
+    serial: Option<egui::Pos2>,
+    language: Option<egui::Pos2>,
+    layout: Option<egui::Pos2>,
+}
+
 struct PreviewApp {
     session: SessionOrchestrator<PreviewBackend>,
     poller: DiscoveryPoller,
@@ -512,6 +540,10 @@ struct PreviewApp {
     language_popup_anchor: Option<egui::Pos2>,
     keyboard_layout_popup_open: bool,
     keyboard_layout_popup_anchor: Option<egui::Pos2>,
+    /// When false, preference changes stay in memory (headless tests).
+    persist_settings: bool,
+    #[cfg(test)]
+    test_anchors: TestToolbarAnchors,
 }
 
 impl PreviewApp {
@@ -522,22 +554,54 @@ impl PreviewApp {
         language: Option<LanguagePreference>,
         keyboard_layout: Option<String>,
     ) -> Self {
-        preview_theme::install(&cc.egui_ctx);
+        Self::build(
+            &cc.egui_ctx,
+            PreviewStartup {
+                prepared,
+                log_path,
+                language,
+                keyboard_layout,
+                settings: PreviewSettings::load(),
+                system_language: crate::i18n::system_language(),
+                user_layouts_dir: PreviewSettings::keyboards_dir().as_deref(),
+                poller: None,
+                persist_settings: true,
+            },
+        )
+    }
+
+    fn build(ctx: &egui::Context, startup: PreviewStartup<'_>) -> Self {
+        let PreviewStartup {
+            prepared,
+            log_path,
+            language,
+            keyboard_layout,
+            mut settings,
+            system_language,
+            user_layouts_dir,
+            poller,
+            persist_settings,
+        } = startup;
+        preview_theme::install(ctx);
         let mut log = DiagLog::open(log_path);
-        let font_report = preview_fonts::install(&cc.egui_ctx);
+        let font_report = preview_fonts::install(ctx);
         log.line(&font_report.log_line());
+        // Under `cfg(test)` the headless harness installs mock backends for
+        // input tests; registering the real host backends here would replace
+        // those process-wide registrations and race with parallel tests.
+        #[cfg(not(test))]
         let _ = openterface_platform::register_host_backends();
         let config = SessionConfig::default();
         let format = prepared.format;
         let device_unique_id = prepared.device_unique_id.clone();
         let selection_reason = prepared.selection_reason.clone();
-        let system_language = crate::i18n::system_language();
-        let mut settings = PreviewSettings::load();
         if matches!(language, Some(LanguagePreference::Auto)) && settings.ui_language.is_some() {
             // `--language auto` stores the automatic preference explicitly.
             settings.ui_language = None;
-            if let Err(error) = settings.save() {
-                log.line(&format!("settings save failed error={error}"));
+            if persist_settings {
+                if let Err(error) = settings.save() {
+                    log.line(&format!("settings save failed error={error}"));
+                }
             }
         }
         let language_explicit = match language {
@@ -554,8 +618,8 @@ impl PreviewApp {
 
         // Load user layouts from `<config>/keyboards/*.json` before resolving
         // the active layout; bad files are logged and skipped.
-        if let Some(dir) = PreviewSettings::keyboards_dir() {
-            let report = session.backend_mut().input_mut().load_custom_layouts(&dir);
+        if let Some(dir) = user_layouts_dir {
+            let report = session.backend_mut().input_mut().load_custom_layouts(dir);
             for warning in &report.warnings {
                 log.line(&format!("keyboard layout warning {warning}"));
             }
@@ -598,7 +662,7 @@ impl PreviewApp {
             "keyboard layout resolved id={active_layout_id} source={layout_source}"
         ));
 
-        let poller = spawn_discovery_poll(config.hotplug_poll_ms);
+        let poller = poller.unwrap_or_else(|| spawn_discovery_poll(config.hotplug_poll_ms));
         let now = Instant::now();
         log.line(&format!("input {}", session.backend().input().summary()));
         log.line(&format!(
@@ -620,7 +684,7 @@ impl PreviewApp {
             poller,
             latest_snapshot: None,
             texture: None,
-            no_device_texture: load_no_device_texture(&cc.egui_ctx),
+            no_device_texture: load_no_device_texture(ctx),
             frame_size: None,
             frame_format: None,
             rgba_scratch: Vec::new(),
@@ -667,7 +731,19 @@ impl PreviewApp {
             language_popup_anchor: None,
             keyboard_layout_popup_open: false,
             keyboard_layout_popup_anchor: None,
+            persist_settings,
+            #[cfg(test)]
+            test_anchors: TestToolbarAnchors::default(),
         }
+    }
+
+    /// Persist preview preferences unless persistence is disabled for a
+    /// headless test fixture.
+    fn save_settings(&self) -> Result<(), String> {
+        if !self.persist_settings {
+            return Ok(());
+        }
+        self.settings.save()
     }
 
     /// Translate `key` with the current UI language.
@@ -689,7 +765,7 @@ impl PreviewApp {
         self.i18n = Catalog::new(effective);
         self.language_explicit = language.is_some();
         self.settings.ui_language = language.map(|language| language.code().to_string());
-        let save_result = self.settings.save();
+        let save_result = self.save_settings();
         let preference = if language.is_some() {
             "explicit"
         } else {
@@ -729,7 +805,7 @@ impl PreviewApp {
                     )
                 };
                 self.settings.keyboard_layout = Some(actual_id.clone());
-                let save_result = self.settings.save();
+                let save_result = self.save_settings();
                 if was_pasting {
                     self.paste_error = None;
                     self.log.line(&format!(
@@ -826,11 +902,7 @@ impl PreviewApp {
             return;
         }
         self.last_stats_at = Instant::now();
-        if let Some(audio) = self.session.backend().audio() {
-            self.audio_stats = Some(audio.loopback.stats());
-        } else {
-            self.audio_stats = None;
-        }
+        self.audio_stats = self.session.backend().audio_stats();
         let frame_age_ms = self
             .last_frame_at
             .map(|at| at.elapsed().as_secs_f32() * 1000.0);
@@ -1263,7 +1335,7 @@ impl PreviewApp {
         let firmware = self.session.backend().firmware_label();
         let target_chip = self.session.backend().target_chip_summary();
         let control_degraded = self.session.backend().control_degraded();
-        let audio_available = self.session.backend().audio().is_some();
+        let audio_available = self.session.backend().audio_available();
         let input = self.session.backend().input().snapshot();
         let video_format = negotiated_format
             .map(|format| format.to_string())
@@ -1503,7 +1575,6 @@ impl PreviewApp {
                     // Right-aligned macOS-style toolbar items.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        let right_space = ui.available_width();
 
                         // USB Host / Target switch.
                         let usb_switch_enabled = state == SessionState::Ready
@@ -1583,9 +1654,9 @@ impl PreviewApp {
                             audio_button_enabled,
                         )
                         .on_hover_text(self.tf("toolbar.audio_tip", &[("status", &audio_label)]));
+                        audio_anchor = Some(speaker.rect.right_bottom() + egui::vec2(0.0, 6.0));
                         if speaker.clicked() {
                             audio_popup_toggle = true;
-                            audio_anchor = Some(speaker.rect.right_bottom() + egui::vec2(0.0, 6.0));
                         }
 
                         // Fullscreen.
@@ -1652,10 +1723,10 @@ impl PreviewApp {
                             !capturing,
                         )
                         .on_hover_text(language_tip);
+                        language_anchor =
+                            Some(language_button.rect.right_bottom() + egui::vec2(0.0, 6.0));
                         if language_button.clicked() {
                             language_popup_toggle = true;
-                            language_anchor =
-                                Some(language_button.rect.right_bottom() + egui::vec2(0.0, 6.0));
                         }
 
                         // Keyboard layout picker: shows the active target layout
@@ -1686,15 +1757,15 @@ impl PreviewApp {
                             !capturing,
                         )
                         .on_hover_text(layout_tip);
+                        layout_anchor =
+                            Some(layout_button.rect.right_bottom() + egui::vec2(0.0, 6.0));
                         if layout_button.clicked() {
                             layout_popup_toggle = true;
-                            layout_anchor =
-                                Some(layout_button.rect.right_bottom() + egui::vec2(0.0, 6.0));
                         }
 
                         // Mouse link indicator (dropped when the
                         // toolbar is very tight, e.g. multi-device + error).
-                        if right_space >= 305.0 {
+                        if ui.available_width() >= 40.0 {
                             preview_theme::divider(ui);
                             let input_color = if input.connected {
                                 palette::SUCCESS
@@ -1728,29 +1799,41 @@ impl PreviewApp {
 
                         // Serial info (two-line). On CH9329 the item is also the
                         // baudrate selector, mirroring the audio icon popover.
-                        let serial_min_space = if is_ch9329 { 300.0 } else { 520.0 };
-                        if right_space >= serial_min_space {
+                        let (serial_title, serial_subtitle, serial_color) =
+                            match (&serial_port_path, serial_open) {
+                                (Some(path), true) => {
+                                    let base = path.rsplit('/').next().unwrap_or(path.as_str());
+                                    (
+                                        preview_theme::truncate_mid(base, 19),
+                                        serial_baudrate
+                                            .map(|baud| format!("{baud} bps"))
+                                            .unwrap_or_else(|| self.t("status.open").to_string()),
+                                        palette::SUCCESS,
+                                    )
+                                }
+                                _ => (
+                                    self.t("toolbar.serial").to_string(),
+                                    self.t("status.closed").to_string(),
+                                    palette::TEXT_FAINT,
+                                ),
+                            };
+                        let serial_width = if is_ch9329 {
+                            preview_theme::two_line_info_button_width(
+                                ui,
+                                &serial_title,
+                                &serial_subtitle,
+                            )
+                        } else {
+                            preview_theme::two_line_info_width(ui, &serial_title, &serial_subtitle)
+                        };
+                        // Keep room for the compact display/HDMI indicator that
+                        // sits to the left of the serial block so the serial info
+                        // cannot squeeze the video status out completely.
+                        let serial_gap = 15.0;
+                        let compact_display_width = 22.0;
+                        if ui.available_width() >= serial_width + serial_gap + compact_display_width
+                        {
                             preview_theme::divider(ui);
-                            let (serial_title, serial_subtitle, serial_color) =
-                                match (&serial_port_path, serial_open) {
-                                    (Some(path), true) => {
-                                        let base = path.rsplit('/').next().unwrap_or(path.as_str());
-                                        (
-                                            preview_theme::truncate_mid(base, 19),
-                                            serial_baudrate
-                                                .map(|baud| format!("{baud} bps"))
-                                                .unwrap_or_else(|| {
-                                                    self.t("status.open").to_string()
-                                                }),
-                                            palette::SUCCESS,
-                                        )
-                                    }
-                                    _ => (
-                                        self.t("toolbar.serial").to_string(),
-                                        self.t("status.closed").to_string(),
-                                        palette::TEXT_FAINT,
-                                    ),
-                                };
                             let serial_state = if serial_open {
                                 self.t("status.open")
                             } else {
@@ -1800,66 +1883,66 @@ impl PreviewApp {
                                 )
                             };
                             let response = response.on_hover_text(serial_tip);
+                            serial_anchor =
+                                Some(response.rect.right_bottom() + egui::vec2(0.0, 6.0));
                             if is_ch9329 && response.clicked() {
                                 serial_popup_toggle = true;
-                                serial_anchor =
-                                    Some(response.rect.right_bottom() + egui::vec2(0.0, 6.0));
                             }
                         }
 
                         // Resolution / HDMI info (two-line, mirrors macOS ResolutionView).
-                        if right_space >= 370.0 {
-                            let (res_title, res_subtitle, res_color, res_tip) = match hdmi {
-                                Some(status) if status.hdmi_connected => {
-                                    let title = format!("{}x{}", status.width, status.height);
-                                    let subtitle =
-                                        format!("{:.0} Hz", status.fps_milli as f32 / 1000.0);
-                                    let width = status.width.to_string();
-                                    let height = status.height.to_string();
-                                    let fps = format!("{:.3}", status.fps_milli as f32 / 1000.0);
-                                    let mhz =
-                                        format!("{:.2}", status.pixel_clock_khz as f32 / 1000.0);
-                                    let tip = self.tf(
-                                        "toolbar.hdmi_tip",
-                                        &[
-                                            ("width", &width),
-                                            ("height", &height),
-                                            ("fps", &fps),
-                                            ("mhz", &mhz),
-                                            ("capture", &video_format),
-                                            ("pipeline", &pipeline_status_label),
-                                        ],
-                                    );
-                                    (title, subtitle, palette::SUCCESS, tip)
-                                }
-                                Some(_) => (
-                                    self.t("toolbar.hdmi_no_signal").to_string(),
-                                    "HDMI".to_string(),
-                                    palette::WARNING,
-                                    self.t("toolbar.hdmi_no_signal_tip").to_string(),
-                                ),
-                                None => {
-                                    let (title, subtitle) = match frame_size {
-                                        Some([width, height]) => (
-                                            format!("{width}x{height}"),
-                                            frame_format
-                                                .map(|format| format!("{format:?}"))
-                                                .unwrap_or_default(),
-                                        ),
-                                        None => {
-                                            ("—".to_string(), self.t("toolbar.video").to_string())
-                                        }
-                                    };
-                                    let tip = self.tf(
-                                        "toolbar.hdmi_pending_tip",
-                                        &[
-                                            ("capture", &video_format),
-                                            ("pipeline", &pipeline_status_label),
-                                        ],
-                                    );
-                                    (title, subtitle, palette::TEXT_MUTED, tip)
-                                }
-                            };
+                        let (res_title, res_subtitle, res_color, res_tip) = match hdmi {
+                            Some(status) if status.hdmi_connected => {
+                                let title = format!("{}x{}", status.width, status.height);
+                                let subtitle =
+                                    format!("{:.0} Hz", status.fps_milli as f32 / 1000.0);
+                                let width = status.width.to_string();
+                                let height = status.height.to_string();
+                                let fps = format!("{:.3}", status.fps_milli as f32 / 1000.0);
+                                let mhz = format!("{:.2}", status.pixel_clock_khz as f32 / 1000.0);
+                                let tip = self.tf(
+                                    "toolbar.hdmi_tip",
+                                    &[
+                                        ("width", &width),
+                                        ("height", &height),
+                                        ("fps", &fps),
+                                        ("mhz", &mhz),
+                                        ("capture", &video_format),
+                                        ("pipeline", &pipeline_status_label),
+                                    ],
+                                );
+                                (title, subtitle, palette::SUCCESS, tip)
+                            }
+                            Some(_) => (
+                                self.t("toolbar.hdmi_no_signal").to_string(),
+                                "HDMI".to_string(),
+                                palette::WARNING,
+                                self.t("toolbar.hdmi_no_signal_tip").to_string(),
+                            ),
+                            None => {
+                                let (title, subtitle) = match frame_size {
+                                    Some([width, height]) => (
+                                        format!("{width}x{height}"),
+                                        frame_format
+                                            .map(|format| format!("{format:?}"))
+                                            .unwrap_or_default(),
+                                    ),
+                                    None => ("—".to_string(), self.t("toolbar.video").to_string()),
+                                };
+                                let tip = self.tf(
+                                    "toolbar.hdmi_pending_tip",
+                                    &[
+                                        ("capture", &video_format),
+                                        ("pipeline", &pipeline_status_label),
+                                    ],
+                                );
+                                (title, subtitle, palette::TEXT_MUTED, tip)
+                            }
+                        };
+                        let res_width =
+                            preview_theme::two_line_info_width(ui, &res_title, &res_subtitle);
+                        let available = ui.available_width();
+                        if available >= res_width + 14.0 {
                             preview_theme::two_line_info(
                                 ui,
                                 IconKind::Display,
@@ -1868,7 +1951,7 @@ impl PreviewApp {
                                 &res_subtitle,
                             )
                             .on_hover_text(res_tip);
-                        } else {
+                        } else if available >= 24.0 {
                             let display_color = match hdmi {
                                 Some(status) if status.hdmi_connected => palette::SUCCESS,
                                 Some(_) => palette::WARNING,
@@ -1917,6 +2000,15 @@ impl PreviewApp {
                         draw_toolbar(ui);
                     });
             }
+        }
+        #[cfg(test)]
+        {
+            self.test_anchors = TestToolbarAnchors {
+                audio: audio_anchor,
+                serial: serial_anchor,
+                language: language_anchor,
+                layout: layout_anchor,
+            };
         }
         if audio_popup_toggle {
             self.audio_popup_open = !self.audio_popup_open;
@@ -2562,7 +2654,6 @@ impl PreviewApp {
                             },
                         );
                         ui.separator();
-                        ui.separator();
                         preview_theme::meta(
                             ui,
                             self.t("diagnostics.layout"),
@@ -2643,7 +2734,7 @@ impl PreviewApp {
                     self.serial_baud_error = None;
                     self.serial_reset_error = None;
                     self.settings.ch9329_baudrate = Some(actual);
-                    if let Err(error) = self.settings.save() {
+                    if let Err(error) = self.save_settings() {
                         self.log
                             .line(&format!("settings save failed error={error}"));
                     }
@@ -2912,7 +3003,9 @@ impl PreviewApp {
                         }
                     }
                 } else {
-                    if no_device {
+                    if no_device && self.i18n.language() == Language::En {
+                        // The bundled artwork contains baked-in English copy, so
+                        // other languages fall through to the localized overlay.
                         if let Some(texture) = &self.no_device_texture {
                             let size = texture.size();
                             if let Some(layout) = letterbox(
@@ -3132,8 +3225,10 @@ impl PreviewApp {
     }
 }
 
-impl eframe::App for PreviewApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl PreviewApp {
+    /// One headless-compatible UI frame. `eframe::App::update` is a thin
+    /// wrapper so integration screenshot tests can drive the same code.
+    fn update_ui(&mut self, ctx: &egui::Context) {
         self.ui_updates += 1;
 
         // Closing the window while pointer capture is active must restore the
@@ -3400,6 +3495,12 @@ impl eframe::App for PreviewApp {
 
         ctx.request_repaint_after(REPAINT_INTERVAL);
     }
+}
+
+impl eframe::App for PreviewApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
+    }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.session.shutdown();
@@ -3452,6 +3553,9 @@ fn expand_rgb24(data: &[u8], scratch: &mut Vec<u8>) {
         scratch.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
     }
 }
+
+#[cfg(test)]
+mod screenshot;
 
 #[cfg(test)]
 mod tests {

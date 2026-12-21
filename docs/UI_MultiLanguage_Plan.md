@@ -163,7 +163,8 @@
 | 单元 | `preview_settings.rs` | `ui_language` 往返、旧文件兼容、非法值 sanitize | 所有平台 |
 | 集成 | `tests/cli.rs` | `--language` 帮助、非法/缺值/组合退出码 2 | macOS/Windows |
 | 单元 | `preview.rs` 辅助 | 枚举状态穷举 key、错误横幅/粘贴进度本地化渲染 | macOS/Windows |
-| 手动 | UI 走查 | 13 语言截图、字体渲染、长文案溢出、运行时切换持久化 | Windows/macOS |
+| 集成 | `preview/screenshot.rs`（无窗口） | 真实渲染 `--preview` 界面为 PNG：13 语言 × 6 场景（主界面/音频/串口/语言/布局/粘贴）+ 5 语言（en/zh/ja/de/ru）× 7 状态（无设备/重连中/已断开/多设备下拉/USB Target/全屏工具栏/指针捕获），共 113 张；自动检查状态机与关键断言 | 所有平台（无需窗口/GL/硬件） |
+| 手动 | UI 走查 | 真实窗口双平台走查：字体渲染、运行时切换持久化、错误横幅/禁用态/焦点/DPI | Windows/macOS |
 
 ---
 
@@ -205,6 +206,14 @@
   - `README.md` 更新完整 13 种语言列表；`docs/Openterface_Rust_Plan.md` 更新多语言 UI 状态。
   - 验证：`cargo test --workspace` 全绿（app 94 单测 + 10 CLI 测试）、`cargo fmt --check`、`cargo clippy -p openterface-app --all-targets` 全绿。
   - 待人工：Windows/macOS 下 13 种语言真实窗口截图走查（字体无豆腐块、长文案无截断、运行时切换与重启持久化）。
+- 2026-12-21：新增无窗口界面截图集成测试（Phase 3 自动化走查）。
+  - 新增 `crates/app/src/preview/screenshot.rs`：构造真实 `PreviewApp` 与 `SessionOrchestrator`，用系统字体回退（`preview_fonts::install`）执行真实 egui 布局/绘制，再以软件光栅器复刻 `egui_glow` 预乘 sRGB 混合输出 PNG；全程不创建窗口/GL 上下文，不触碰串口、摄像头、音频（`cfg(test)` 后端钩子，poller 分离，测试期不写用户设置）。运行：`cargo test -p openterface-app --bin openterface render_preview_ui_screenshots`（13 语言 × 6 场景 78 张）与 `render_preview_ui_state_screenshots`（en/zh/ja/de/ru × 7 状态 35 张），输出到 `<workspace>/target/ui-screenshots/{lang}_{scene}.png`（`target/` 已忽略，不入库）。
+  - 状态测试经真实状态机驱动：`Discovering` 空状态、`Ready → Reconnecting(attempts 1/5) → Disconnected`（`max_reconnect_attempts` 耗尽 + Retry CTA）、多设备下拉、USB Target 切换、全屏覆盖工具栏、指针捕获胶囊；并把 `time += 1.0s` 跳过 egui `Area` 淡入（`Area` 首帧不产出几何，需先布局一帧再推进时间）后光栅化。
+  - 走查发现并修复：
+    1. 多设备下拉 + 长译文（ru/ja/de 等）时工具栏右侧信息溢出并覆盖左侧按钮：原可选信息块使用初始 `right_space` 阈值判断，未扣除已放置的右侧核心项和累计宽度；改为按 `ui.available_width()` 实时预算，新增 `preview_theme::two_line_info_width`/`two_line_info_button_width` 精确测量，空间不足时依次折叠/隐藏 HDMI 分辨率、串口信息或鼠标状态，并为紧凑显示器图标预留空间，保证任何语言都不重叠。
+    2. 诊断底栏 `meta()` 在 es/it/pt/sv/da/ro 等长译文下按字符竖排溢出：改为单一 `Label` + 混合字体 `LayoutJob`（faint 比例字体标签 + 等宽着色值），整体换行；去掉 diagnostics 行内重复 `separator`。
+    3. 无设备空状态的非英文界面仍显示 `NoDevice.png` 内置英文文案：位图仅在 `En` 使用，其他语言走本地化 `empty.*` 覆盖层。
+  - 目视走查结论：13 语言主界面与 5 种 popup/paste 面板均无豆腐块、无截断/溢出；新增 35 张状态截图（含空状态/重连/断开横幅、设备下拉、USB Target、全屏工具栏、指针捕获胶囊）底栏/工具栏/横幅均在界内。仍在真实窗口待人工走查：双平台字体与 DPI、音频不可用禁用态、错误横幅（`serial_baud_error`/`paste_error`/`device_select_error`）、`notice` 胶囊、全屏工具栏自动隐藏等。
 
 ---
 
