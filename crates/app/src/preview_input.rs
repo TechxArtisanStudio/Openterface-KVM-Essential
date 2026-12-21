@@ -320,6 +320,11 @@ pub struct HostInput {
     was_focused: bool,
     focused: bool,
     events_seen: u64,
+    motion_events: u64,
+    button_events: u64,
+    /// Drop pointer events for one frame after a toolbar click toggled
+    /// capture/mouse mode (the click belonged to the UI, not the target).
+    suppress_pointer_frame: bool,
     sent_packets: u64,
 }
 
@@ -340,6 +345,9 @@ impl HostInput {
             was_focused: false,
             focused: false,
             events_seen: 0,
+            motion_events: 0,
+            button_events: 0,
+            suppress_pointer_frame: false,
             sent_packets: 0,
         }
     }
@@ -447,6 +455,17 @@ impl HostInput {
         self.set_capture(!active)
     }
 
+    /// Swallow pointer events for the next [`HostInput::handle_frame`] call.
+    ///
+    /// Toolbar buttons that toggle capture or mouse mode are activated by a
+    /// pointer click; the same frame's `PointerButton`/`MouseMoved` events
+    /// must not be forwarded to the target (otherwise enabling capture sends
+    /// a stray click and the click that switches mode to relative starts
+    /// moving the target cursor).
+    pub fn suppress_next_pointer_frame(&mut self) {
+        self.suppress_pointer_frame = true;
+    }
+
     /// Toggle the absolute/relative preference (matches the capture state).
     pub fn toggle_relative(&mut self) -> Vec<InputPacket> {
         let want = self.capture.state().want_relative;
@@ -534,6 +553,7 @@ impl HostInput {
         }
         self.was_focused = true;
         self.events_seen += events.len() as u64;
+        let suppress_pointer = std::mem::take(&mut self.suppress_pointer_frame);
         if self.pointer.is_none() {
             self.pointer = pointer_fallback;
         }
@@ -546,6 +566,17 @@ impl HostInput {
         }
 
         for event in events {
+            if suppress_pointer
+                && matches!(
+                    event,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::MouseMoved(_)
+                        | egui::Event::MouseWheel { .. }
+                )
+            {
+                continue;
+            }
             match event {
                 egui::Event::Key {
                     key,
@@ -595,6 +626,7 @@ impl HostInput {
                     pressed,
                     ..
                 } => {
+                    self.button_events += 1;
                     self.pointer = Some(*pos);
                     let Some(button) = mouse_button_from_egui(*button) else {
                         continue;
@@ -635,6 +667,7 @@ impl HostInput {
                     }
                 }
                 egui::Event::MouseMoved(delta) => {
+                    self.motion_events += 1;
                     if self.router.mode() == MouseMode::Relative {
                         self.router.motion_relative(delta.x, delta.y);
                     }
@@ -745,13 +778,15 @@ impl HostInput {
         let stats = self.router.stats();
         let state = self.capture.state();
         format!(
-            "input_connected={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_error={}",
+            "input_connected={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_error={}",
             self.connected(),
             state.active,
             state.mouse_mode.label(),
             state.grab.label(),
             self.focused,
             self.events_seen,
+            self.motion_events,
+            self.button_events,
             self.sent_packets,
             stats.keyboard_packets,
             stats.mouse_absolute_packets,
@@ -1666,5 +1701,95 @@ mod tests {
             assert_eq!(packets.len(), 1);
             assert_eq!(&keyboard_bytes(&packets[0])[7..13], &[0u8; 6]);
         }
+    }
+
+    #[test]
+    fn toolbar_toggle_suppresses_pointer_events_for_one_frame() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let geometry = panel_geometry();
+
+        // A toolbar click enables capture; F9 in the same frame models the
+        // mode switch while the click/motion belonging to the UI must be
+        // swallowed.
+        host.suppress_next_pointer_frame();
+        let packets = frame(
+            &mut host,
+            &[
+                key_event(egui::Key::F9, Some(egui::Key::F9), true),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(20.0, 20.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::MouseMoved(egui::vec2(10.0, 0.0)),
+            ],
+            Some(geometry),
+        );
+        assert_eq!(host.router().mode(), MouseMode::Relative);
+        // Only the old-mode release packets are emitted, never relative
+        // motion or the stray click.
+        assert_eq!(host.stats().mouse_relative_packets, 0);
+        assert!(packets.iter().all(|packet| packet.kind() != "mouse_rel"));
+        let log = host.log_fields();
+        assert!(log.contains("input_motion_events=0"));
+        assert!(log.contains("input_button_events=0"));
+
+        // The very next frame forwards relative motion and buttons again.
+        let packets = frame(
+            &mut host,
+            &[egui::Event::MouseMoved(egui::vec2(10.0, 0.0))],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].kind(), "mouse_rel");
+        let packets = frame(
+            &mut host,
+            &[egui::Event::PointerButton {
+                pos: egui::pos2(20.0, 20.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].kind(), "mouse_rel");
+        let log = host.log_fields();
+        assert!(log.contains("input_motion_events=1"));
+        assert!(log.contains("input_button_events=1"));
+    }
+
+    #[test]
+    fn log_fields_count_motion_and_button_events() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let geometry = panel_geometry();
+        frame(
+            &mut host,
+            &[key_event(egui::Key::F9, Some(egui::Key::F9), true)],
+            Some(geometry),
+        );
+        frame(
+            &mut host,
+            &[
+                egui::Event::MouseMoved(egui::vec2(5.0, 2.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(30.0, 30.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(30.0, 30.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            Some(geometry),
+        );
+        let log = host.log_fields();
+        assert!(log.contains("input_motion_events=1"));
+        assert!(log.contains("input_button_events=2"));
     }
 }

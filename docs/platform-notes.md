@@ -250,6 +250,21 @@ Core mock 与 `kvm::serial::SerialSession`：
   - `preview_input.rs`：处理 egui-winit 将 Cmd/Ctrl+C/X/V 转成的 `Event::Copy/Cut/Paste`（按物理键 C/X/V 发送按下，释放仍由 `Event::Key` 清除）；`--log` 与启动 `summary` 新增 `input_focused`、`input_events` 便于诊断焦点与事件到达；新增单测 `clipboard_shortcut_events_forward_physical_keys`。
 - **验证**：`cargo test --workspace` **326 passed / 0 failed**（app 56（48 单测+8 CLI）、audio 32、core 27、input 49、kvm 84、platform 35、video 43），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿；`.app` 重建成功。本机仍因非交互终端 TCC 无法打开 `--preview` 窗口，真机键鼠到 target 的实际效果需用户在已授权 `.app` 中确认（确认工具栏 `USB: Target`，日志关注 `input_focused=true`、`input_events` 增长、`input_packets_sent` 增长、`usb_mode=target`）。
 
+### 3.12 捕获事件路径复查与再次修复（2026-12-21）
+
+用户复测反馈键鼠仍不能正确使用，要求确认是否为捕获（capture）事件路径问题。排查与修复：
+
+- **设备再次处于 USB Host 角色（主因，不是 capture 门控）**：复测开始时 `--hardware` 再次出现 `serial.usb_switch_query: rx=[57 ab 00 97 01 00 9a] mode=host`（HID 寄存器仍为 `target`，两者不一致），Host 角色下 KVM-GO 不作为 target 的 HID 键鼠设备，因此键盘与鼠标**同时**失效。用 Python termios（115200 原始模式，`/dev/cu.usbmodem02615C0D11011`）发送 `0x17 TARGET` 包 `57 ab 00 17 05 00 00 00 00 01 1f`（角色切换触发 USB 重枚举，应答可能在端口重置时丢失，未读到）；随后多次 `--hardware` 均 **34 passed / 0 failed (PASS)**，`serial.usb_switch_query: rx=[57 ab 00 97 01 01 9b] mode=target`、`hid.usb_mode: target`、`serial.usb_mode: target`，角色保持 target。`GET_INFO` 的 `target_connected` 在该固件下 target 角色仍为 `false`，不能作为连接判据。`--probe`：`10 total, 2 matched`。
+- **捕获事件路径核对（egui 0.32.3 / egui-winit 0.32.3 / eframe 0.32.3 / winit 0.30.13 源码）**：
+  - 相对移动：winit macOS `maybe_dispatch_device_event` 将 `NSEvent` `deltaX/deltaY` 原样作为 `DeviceEvent::MouseMotion`，eframe `device_event` 仅在 `focused_viewport` 为 `Some`（由 `WindowEvent::Focused` 维护）时转成 `egui::Event::MouseMoved`；egui 坐标系 y 向下，HID 相对鼠标 `+dy` 向下，方向一致，未做取反。`RelativeMotion` 已保留小数余量（`split_fraction`），不会因逐帧截断丢失慢速移动。
+  - 按键：`Event::PointerButton` 仅在 egui-winit `pointer_pos_in_points` 为 `Some`（收到过 `CursorMoved` 且未 `CursorLeft`）时生成；`WindowEvent::Focused` 同时写入 `InputState.focused` 与 `Event::WindowFocused`。键盘路由不依赖 `capture.active`，只在 `Ready && input.connected()` 且 `ctx.input.focused` 时转发，所以「键盘也失效」指向 Host 角色 / 失焦 / 串口未连，而非捕获状态。
+  - macOS `CursorGrabMode::Locked` 在 winit 0.30.13 中只是 `CGDisplay::associate_mouse_and_mouse_cursor_position(false)`（全局状态，不会自动居中或验证焦点），`CursorGrab::Confined` 返回 `NotSupported`。
+- **本轮代码修复**（`crates/app`）：
+  - `preview_input.rs`：新增 `suppress_next_pointer_frame()` 与单帧抑制——点击工具栏 `Capture mouse (F9)` / `Mouse:` 切换按钮时由 `preview.rs` 调用，屏蔽该帧的 `PointerMoved/PointerButton/MouseMoved/MouseWheel`，避免触发按钮的那次点击/移动在新模式下泄漏给 target（此前点 Capture 会多发一次点击、切 Relative 的同帧点击会带动 target 光标）；`--log` 新增 `input_motion_events`、`input_button_events` 计数；新增单测 `toolbar_toggle_suppresses_pointer_events_for_one_frame`、`log_fields_count_motion_and_button_events`。
+  - `preview.rs`：Ready 且串口连接时每帧末 `surrender_focus` 清除 egui 键盘焦点，防止 `Space/Enter`（或滑块方向键）重新激活上次点击的工具栏控件（egui 按钮聚焦时参与 `FAKE_PRIMARY_CLICKED`）而误切模式/全屏；窗口 `close_requested` 且捕获激活时在关闭帧内 `release_input` + `sync_viewport`，恢复 macOS 光标关联与可见性并释放按键（否则捕获中退出会留下系统级光标锁定）；USB Host/Target 按钮 tooltip 说明两种角色对键鼠转发的影响。
+- **验证**：`cargo test --workspace` **328 passed / 0 failed**（app 58（50 单测+8 CLI）、audio 32、core 27、input 49、kvm 84、platform 35、video 43），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿；`.app` 重建（`target/Openterface.app/Contents/MacOS/openterface`，13,158,400 字节）。
+- **待用户确认**：设备复插/上电后若工具栏 `mode: host` 或出现红条提示，先点 `USB: Target`（本机 `--hardware` 已确认当前为 target）；运行 `open /Users/txa/project/Openterface_Rust/target/Openterface.app --args --preview --log /tmp/op_preview.log`，日志关注 `usb_mode=target`、`input_focused=true`、`input_events`/`input_motion_events`/`input_button_events` 增长、`input_packets_sent` 增长、`input_error=false`，以及 host 模式下 `input_mode`/`input_grab`。若在 Host 与 Target 间自行切换，请确认选择 Target 后键鼠恢复。
+
 ## 4. Spike 结论清单（P0 相关项）
 
 | 编号 | 待验证项 | 当前状态 | 结论 / 风险 / 替代方案 |

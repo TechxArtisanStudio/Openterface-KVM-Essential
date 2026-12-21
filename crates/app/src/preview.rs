@@ -163,6 +163,7 @@ struct PreviewApp {
     device_select_error: Option<String>,
     last_device_count: usize,
     last_presence: Option<(bool, bool, bool, bool)>,
+    closing_cleanup_done: bool,
 }
 
 impl PreviewApp {
@@ -225,6 +226,7 @@ impl PreviewApp {
             device_select_error: None,
             last_device_count: 0,
             last_presence: None,
+            closing_cleanup_done: false,
         }
     }
 
@@ -781,7 +783,9 @@ impl PreviewApp {
                 ui.add_enabled_ui(usb_enabled, |ui| {
                     if ui
                         .selectable_label(host_selected, "Host")
-                        .on_hover_text("Switch the KVM USB role to host")
+                        .on_hover_text(
+                            "Host role: the KVM USB port acts as a USB host (for a directly attached keyboard/mouse). Target keyboard/mouse forwarding is disabled.",
+                        )
                         .clicked()
                         && !host_selected
                     {
@@ -789,7 +793,9 @@ impl PreviewApp {
                     }
                     if ui
                         .selectable_label(target_selected, "Target")
-                        .on_hover_text("Switch the KVM USB role to target")
+                        .on_hover_text(
+                            "Target role: the KVM emulates keyboard/mouse for the controlled computer. Required for key/mouse forwarding.",
+                        )
                         .clicked()
                         && !target_selected
                     {
@@ -990,9 +996,19 @@ impl PreviewApp {
         });
 
         if request_toggle_capture {
+            // The click that enabled capture belongs to the toolbar; do not
+            // forward it (or any motion from this frame) to the target.
+            self.session
+                .backend_mut()
+                .input_mut()
+                .suppress_next_pointer_frame();
             let _ = self.session.backend_mut().input_mut().set_capture(true);
         }
         if request_toggle_relative {
+            self.session
+                .backend_mut()
+                .input_mut()
+                .suppress_next_pointer_frame();
             let _ = self.session.backend_mut().input_mut().toggle_relative();
         }
         if request_fullscreen {
@@ -1116,6 +1132,20 @@ impl PreviewApp {
 impl eframe::App for PreviewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ui_updates += 1;
+
+        // Closing the window while pointer capture is active must restore the
+        // OS cursor association/visibility and release held keys before the
+        // window disappears (macOS keeps `CGAssociateMouseAndMouseCursorPosition(false)`
+        // even after the process exits). Viewport commands queued here are
+        // still processed by eframe in this closing frame.
+        if ctx.input(|input| input.viewport().close_requested()) && !self.closing_cleanup_done {
+            self.closing_cleanup_done = true;
+            if self.session.backend().input().capture_state().active {
+                self.session.backend_mut().input_mut().release_input();
+                self.session.backend_mut().input_mut().sync_viewport(ctx);
+            }
+        }
+
         let was_fullscreen = self.fullscreen;
         let toggle_requested = ctx
             .input(|input| input.key_pressed(egui::Key::F10) || input.key_pressed(egui::Key::F11));
@@ -1273,6 +1303,15 @@ impl eframe::App for PreviewApp {
             );
         }
         self.session.backend_mut().input_mut().sync_viewport(ctx);
+        if input_ready {
+            // Toolbar widgets must not keep egui keyboard focus: Space/Enter
+            // (or arrow keys on a focused slider) would otherwise re-activate
+            // the last clicked control while those keys are forwarded to the
+            // target.
+            if let Some(focused_id) = ctx.memory(|memory| memory.focused()) {
+                ctx.memory_mut(|memory| memory.surrender_focus(focused_id));
+            }
+        }
 
         ctx.request_repaint_after(REPAINT_INTERVAL);
     }
