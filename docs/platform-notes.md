@@ -313,6 +313,12 @@ Core mock 与 `kvm::serial::SerialSession`：
 - 修复：`preview_theme::two_line_info()` 改为纯绘制实现——`painter().layout_no_wrap()` 生成 11pt 标题与 9.5pt 次行 galley（`Title`/副标题不再依赖 `RichText::strong`，原实现 `strong()` 只影响颜色，显式 `.color()` 后原本也不加粗），按 `icon 15 + gap 5 + max(标题, 次行宽度)` 计算精确尺寸并 `allocate_exact_size`，左侧居中绘制图标，右侧按 `(标题高 + 1 + 次行高)` 垂直居中绘制两行；无嵌套布局，在右到左布局中按精确宽度参与排布。
 - 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿；`cargo test --workspace` **331 passed / 0 failed**；`scripts/macos-bundle.sh debug` 重建 `target/Openterface.app`（11:25，含 `AppIcon.icns`）。仍需用户以已授权 `.app` 目视确认工具栏恢复单行、右侧分辨率/串口完整显示。
 
+### 3.18 未签名 DMG 打包脚本与 GitHub Actions（2026-12-21，macOS）
+
+- 新增 `scripts/macos-dmg.sh [debug|release]`：调用 `scripts/macos-bundle.sh` 生成 `.app`（保留 ad-hoc 签名：arm64 运行与 TCC 归属所需），校验 `codesign --verify --deep --strict` 与 `AppIcon.icns` 存在；`ditto` 拷贝到临时目录 + `/Applications` 符号链接，`hdiutil create -volname Openterface -fs HFS+ -format UDZO` 生成 `dist/Openterface-<version>-macos-<arch>.dmg`，`hdiutil verify` 校验并输出大小/sha256；DMG 本身**不做** Developer ID 签名、公证或 staple（支持 `OPENTERFACE_DIST_DIR` 覆盖输出目录）。
+- 新增 `.github/workflows/package-macos.yml`：`workflow_dispatch` 与 `v*` tag 触发；矩阵 `macos-15`（arm64）+ `macos-15-intel`（x86_64），`actions/checkout@v4`（`submodules: recursive`）、`dtolnay/rust-toolchain@master`（1.100.1 + rustfmt/clippy）、`Swatinem/rust-cache@v2`、执行 `scripts/macos-dmg.sh release`，并用 `actions/upload-artifact@v4` 上传 `dist/*.dmg`（artifact 名 `Openterface-macos-<arch>-unsigned-dmg`，保留 14 天；`permissions: contents: read`）。
+- 验证：`bash -n scripts/macos-dmg.sh`、Ruby YAML 解析通过；本机 `scripts/macos-dmg.sh debug` 生成 `dist/Openterface-0.1.0-macos-arm64.dmg`（4,393,708 B，sha256 `186352dd…`），`hdiutil verify` VALID；只读挂载核对包含 `Openterface.app`（`codesign` ad-hoc 有效、Identifier `studio.techxartisan.openterface.rust`、TeamIdentifier not set、含 `AppIcon.icns`）与 `Applications -> /Applications` 符号链接；`codesign -dv <dmg>` 确认 DMG 未签名，`spctl` 对未签名 DMG 拒绝（符合预期）。GitHub Actions 上的双架构实际运行待推送后由用户手动触发或打 tag 验证。
+
 ## 4. Spike 结论清单（P0 相关项）
 
 | 编号 | 待验证项 | 当前状态 | 结论 / 风险 / 替代方案 |

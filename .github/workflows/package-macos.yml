@@ -1,0 +1,63 @@
+name: Package macOS DMG (unsigned)
+
+# Builds unsigned macOS DMG installers for Apple Silicon (arm64) and Intel
+# (x86_64). The .app inside keeps the ad-hoc signature produced by
+# scripts/macos-bundle.sh (needed to run on arm64 and to attribute camera /
+# microphone TCC prompts), but the DMG is not Developer ID signed, notarized
+# or stapled.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package-dmg:
+    name: Unsigned DMG (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Build unsigned DMG
+        run: |
+          set -euo pipefail
+          chmod +x scripts/macos-bundle.sh scripts/macos-dmg.sh
+          scripts/macos-dmg.sh release
+          ls -lh dist/
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Openterface-macos-${{ matrix.arch }}-unsigned-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 14

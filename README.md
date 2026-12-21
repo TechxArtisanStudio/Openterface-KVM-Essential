@@ -42,6 +42,10 @@ cargo run -p openterface-app -- --audio --device <audio-input-uid> --log /tmp/op
 # 需要授权提示/系统设置授权时，构建 ad-hoc 签名 .app（Info.plist 含 NSCameraUsageDescription + NSMicrophoneUsageDescription，图标使用 macOS 版 AppIcon）
 scripts/macos-bundle.sh debug
 open target/Openterface.app --args --preview
+# 打未签名 DMG（内部测试用）：.app 保持 ad-hoc 签名（arm64 运行与 TCC 归属所需），DMG 不做 Developer ID 签名/公证
+scripts/macos-dmg.sh release
+# 产物：dist/Openterface-<version>-macos-<arch>.dmg（含 Openterface.app 与 /Applications 链接）
+# GitHub Actions：.github/workflows/package-macos.yml（手动触发或推送 v* tag），arm64 + x86_64 两个未签名 DMG 上传为 artifacts
 # 排查卡帧/无信号：把 AVFoundation 事件、每秒采集/上屏统计与帧指纹写入日志
 open target/Openterface.app --args --preview --log /tmp/op_preview.log
 # 预览窗口键鼠控制 target：F9 捕获/释放鼠标（相对模式锁定光标），Esc 释放捕获，F10/F11 全屏
