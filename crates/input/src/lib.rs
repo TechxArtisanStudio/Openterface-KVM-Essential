@@ -15,11 +15,15 @@
 //!   and relative motion to complete [`InputPacket`]s for the serial link
 //! - [`MediaState`] / [`AppleFnState`]: media bitmap and Apple function-row
 //!   packets
+//! - [`layout`]: multi-language target keyboard layouts (Qt-JSON-compatible
+//!   assets embedded in the binary + user directory overrides), logical key
+//!   and character → target HID usage/Shift/AltGr resolution
 //! - [`PasteJob`]: Host Paste queue that types clipboard text as keyboard HID
 //!   reports with hold/gap timing
 
 pub mod capture;
 pub mod keymap;
+pub mod layout;
 pub mod media;
 pub mod mouse;
 pub mod paste;
@@ -31,6 +35,10 @@ pub use capture::{
     PointerCapture, PointerCaptureState, RelativePointerPolicy,
 };
 pub use keymap::KeyboardState;
+pub use layout::{
+    load_layouts_from_dir, parse_layout_json, HostModifiers, KeyStep, KeyboardLayout,
+    LayoutCatalog, LayoutError, LayoutFileError, LayoutLoadReport, ResolvedStep, DEFAULT_LAYOUT_ID,
+};
 pub use media::{
     apple_fn_bits, apple_fn_packet, consumer_media_packet, media_packet, media_report,
     AppleFnState, MediaState,
