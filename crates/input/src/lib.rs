@@ -36,8 +36,9 @@ pub use capture::{
 };
 pub use keymap::KeyboardState;
 pub use layout::{
-    load_layouts_from_dir, parse_layout_json, HostModifiers, KeyStep, KeyboardLayout,
-    LayoutCatalog, LayoutError, LayoutFileError, LayoutLoadReport, ResolvedStep, DEFAULT_LAYOUT_ID,
+    builtin_default_layout, load_layouts_from_dir, parse_layout_json, HostModifiers, KeyStep,
+    KeyboardLayout, LayoutCatalog, LayoutError, LayoutFileError, LayoutLoadReport, ResolvedStep,
+    DEFAULT_LAYOUT_ID,
 };
 pub use media::{
     apple_fn_bits, apple_fn_packet, consumer_media_packet, media_packet, media_report,
@@ -49,4 +50,4 @@ pub use mouse::{
 };
 pub use paste::{PasteJob, PasteProgress, PASTE_KEY_GAP, PASTE_KEY_HOLD};
 pub use physical::{hid_usage, is_modifier, modifier_bit, PhysicalKey, MODIFIER_KEYS};
-pub use router::{InputPacket, InputRouter, InputStats, ModifierSnapshot};
+pub use router::{InputPacket, InputRouter, InputStats, LayoutKeyInput, ModifierSnapshot};

@@ -5,9 +5,17 @@
 //! down, so the window layer can feed events and forward the returned
 //! [`InputPacket`]s to the serial transport verbatim.
 //!
-//! Policies implemented here (plan Phase 5):
-//! - US layout physical key → HID usage; left/right modifiers; macOS Command
-//!   mapped to GUI (`MetaLeft`/`MetaRight` → `LGUI`/`RGUI`)
+//! Policies implemented here (plan Phase 5 + keyboard layout Phase 2):
+//! - target keyboard layout mapping: logical key / character first (Shift from
+//!   `need_shift_keys`, AltGr from `need_altgr_keys`/`RALT`), falling back to
+//!   the US physical key table when no logical information is available or the
+//!   character is not mapped by the active layout
+//! - auto-injected character modifiers (Shift/AltGr) are tracked per pressed
+//!   physical key and released precisely; host modifiers (Ctrl/Alt/GUI/Shift)
+//!   are tracked separately so host shortcuts use the layout `key_map` without
+//!   character modifiers
+//! - left/right modifiers; macOS Command mapped to GUI
+//!   (`MetaLeft`/`MetaRight` → `LGUI`/`RGUI`)
 //! - auto-repeat: a press is sent once, repeats/duplicate presses are dropped,
 //!   only a release clears the key
 //! - focus loss / device switch: [`InputRouter::release_all`] always produces
@@ -28,6 +36,7 @@ use openterface_core::CoreResult;
 
 use crate::capture::MouseMode;
 use crate::keymap::KeyboardState;
+use crate::layout::{builtin_default_layout, HostModifiers, KeyboardLayout, ResolvedStep};
 use crate::mouse::{
     MouseButton, MouseState, RelativeMotion, Viewport, DEFAULT_MAX_REL_PACKETS, REL_STEP,
 };
@@ -65,6 +74,71 @@ impl ModifierSnapshot {
         bits
     }
 }
+
+/// Layout-aware key event fed to [`InputRouter::handle_layout_key`].
+///
+/// `key` is always the physical position (used for press/release tracking);
+/// `logical_key` and `text` carry the host's logical key name and character
+/// when the window backend provides them. Missing or unresolvable logical
+/// information falls back to the physical US usage table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutKeyInput<'a> {
+    pub key: PhysicalKey,
+    /// Host logical key name (`Key_A`, `A`, `Key_Dead_Acute`, ...), if known.
+    pub logical_key: Option<&'a str>,
+    /// Character produced by the press (egui `Event::Text`), if any.
+    pub text: Option<char>,
+    pub pressed: bool,
+    pub repeat: bool,
+    /// Host modifier state at the time of the event (shortcut detection).
+    pub host_modifiers: HostModifiers,
+}
+
+impl<'a> LayoutKeyInput<'a> {
+    /// Physical-only key input (host shortcut detection sees no modifiers).
+    pub fn new(key: PhysicalKey, pressed: bool) -> Self {
+        Self {
+            key,
+            logical_key: None,
+            text: None,
+            pressed,
+            repeat: false,
+            host_modifiers: HostModifiers::NONE,
+        }
+    }
+
+    pub fn with_logical_key(mut self, logical_key: &'a str) -> Self {
+        self.logical_key = Some(logical_key);
+        self
+    }
+
+    pub fn with_text(mut self, text: char) -> Self {
+        self.text = Some(text);
+        self
+    }
+
+    pub fn with_host_modifiers(mut self, host_modifiers: HostModifiers) -> Self {
+        self.host_modifiers = host_modifiers;
+        self
+    }
+
+    pub fn with_repeat(mut self, repeat: bool) -> Self {
+        self.repeat = repeat;
+        self
+    }
+}
+
+/// A physical key currently held down, with the target report it produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PressedKey {
+    key: PhysicalKey,
+    usage: u8,
+    /// Character-level modifiers (Shift/AltGr) injected on behalf of this key.
+    auto_modifiers: u8,
+}
+
+/// Modifier bits the router may inject for character mapping.
+const AUTO_MODIFIER_MASK: u8 = modifiers::LSHIFT | modifiers::RALT;
 
 /// One complete packet ready to be sent as-is over the serial transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,8 +192,15 @@ pub struct InputRouter {
     keyboard: KeyboardState,
     mouse: MouseState,
     keyboard_flags: u8,
+    layout: KeyboardLayout,
     mode: MouseMode,
-    pressed_physical: Vec<PhysicalKey>,
+    pressed_keys: Vec<PressedKey>,
+    /// Host-synchronized modifier bits (from physical modifier keys or
+    /// [`InputRouter::sync_modifiers`]), without layout-injected modifiers.
+    host_modifier_bits: u8,
+    /// Layout-injected character modifiers currently held (OR of the pressed
+    /// keys' `auto_modifiers`).
+    auto_modifiers: u8,
     last_abs: (u16, u16),
     has_abs_position: bool,
     relative: RelativeMotion,
@@ -139,13 +220,24 @@ impl InputRouter {
             keyboard: KeyboardState::new(),
             mouse: MouseState::new(),
             keyboard_flags: keyboard_flags::NONE,
+            layout: builtin_default_layout().clone(),
             mode: MouseMode::Absolute,
-            pressed_physical: Vec::new(),
+            pressed_keys: Vec::new(),
+            host_modifier_bits: modifiers::NONE,
+            auto_modifiers: modifiers::NONE,
             last_abs: (0, 0),
             has_abs_position: false,
             relative: RelativeMotion::new(),
             max_relative_packets: DEFAULT_MAX_REL_PACKETS,
             stats: InputStats::default(),
+        }
+    }
+
+    /// Router initialized with a specific target keyboard layout.
+    pub fn with_layout(layout: KeyboardLayout) -> Self {
+        Self {
+            layout,
+            ..Self::new()
         }
     }
 
@@ -156,6 +248,22 @@ impl InputRouter {
             keyboard_flags: flags,
             ..Self::new()
         }
+    }
+
+    /// Active target keyboard layout.
+    pub fn layout(&self) -> &KeyboardLayout {
+        &self.layout
+    }
+
+    /// Switch the target keyboard layout, releasing every key/button first.
+    ///
+    /// Always emits the full release packets (see [`InputRouter::release_all`])
+    /// so held keys and auto-injected Shift/AltGr cannot stick on the target
+    /// under the old layout.
+    pub fn set_layout(&mut self, layout: KeyboardLayout) -> CoreResult<Vec<InputPacket>> {
+        let packets = self.release_all()?;
+        self.layout = layout;
+        Ok(packets)
     }
 
     pub fn keyboard(&self) -> &KeyboardState {
@@ -191,11 +299,15 @@ impl InputRouter {
     ///
     /// Callers that switch modes interactively should use
     /// [`InputRouter::switch_mode`] so pending buttons/keys are released
-    /// first.
+    /// first. Any layout-injected modifiers are dropped so they cannot stick.
     pub fn set_mode(&mut self, mode: MouseMode) {
         self.mode = mode;
         self.mouse.release_all();
         self.relative.clear();
+        if self.auto_modifiers != modifiers::NONE {
+            self.auto_modifiers = modifiers::NONE;
+            self.apply_modifiers();
+        }
     }
 
     /// Switch mouse mode, releasing keys and buttons in the old mode first.
@@ -208,7 +320,12 @@ impl InputRouter {
         Ok(packets)
     }
 
-    /// Apply a physical key press/release.
+    /// Apply a physical key press/release using the physical (US) table.
+    ///
+    /// Legacy entry point kept for callers/tests without logical key
+    /// information; equivalent to [`InputRouter::handle_layout_key`] with no
+    /// logical key, text or host modifiers, so the active layout never changes
+    /// its positional behavior.
     ///
     /// Returns `Ok(None)` for auto-repeat/duplicate presses, unmapped keys and
     /// state changes that produce no new report (e.g. the 6-key limit).
@@ -218,6 +335,35 @@ impl InputRouter {
         pressed: bool,
         repeat: bool,
     ) -> CoreResult<Option<InputPacket>> {
+        self.handle_layout_key(LayoutKeyInput::new(key, pressed).with_repeat(repeat))
+    }
+
+    /// Apply a layout-aware key press/release.
+    ///
+    /// Resolution order (plan K2/K3):
+    /// 1. `text` character through the target layout `char_mapping`/
+    ///    `unicode_map` (single-step mappings only; dead-key sequences are not
+    ///    typed as a single key press),
+    /// 2. `logical_key` through the target layout `key_map`/character table
+    ///    (host Ctrl/Alt/GUI held skips character modifiers: shortcut rule),
+    /// 3. physical US usage table fallback.
+    ///
+    /// Character-level Shift/AltGr bits are injected while the key is held and
+    /// cleared precisely when that key is released; host modifier bits set by
+    /// [`InputRouter::sync_modifiers`] are preserved.
+    pub fn handle_layout_key(
+        &mut self,
+        input: LayoutKeyInput<'_>,
+    ) -> CoreResult<Option<InputPacket>> {
+        let LayoutKeyInput {
+            key,
+            logical_key,
+            text,
+            pressed,
+            repeat,
+            host_modifiers,
+        } = input;
+
         if repeat {
             self.stats.repeats_ignored += 1;
             return Ok(None);
@@ -225,48 +371,69 @@ impl InputRouter {
 
         if let Some(mask) = modifier_bit(key) {
             if pressed {
-                if self.keyboard.modifiers() & mask != 0 {
+                if self.host_modifier_bits & mask != 0 {
                     self.stats.repeats_ignored += 1;
                     return Ok(None);
                 }
-                self.keyboard.set_modifier(mask, true);
+                self.host_modifier_bits |= mask;
             } else {
-                if self.keyboard.modifiers() & mask == 0 {
+                if self.host_modifier_bits & mask == 0 {
                     return Ok(None);
                 }
-                self.keyboard.set_modifier(mask, false);
+                self.host_modifier_bits &= !mask;
             }
+            self.apply_modifiers();
             return Ok(Some(self.emit_keyboard()?));
         }
 
-        let Some(usage) = key.hid_usage() else {
+        let Some(resolved) = self.resolve_layout_key(key, logical_key, text, host_modifiers) else {
             return Ok(None);
         };
+        if resolved.usage == 0 {
+            return Ok(None);
+        }
+        let usage = resolved.usage;
 
         if pressed {
-            if self.pressed_physical.contains(&key) {
+            if self.pressed_keys.iter().any(|entry| entry.key == key) {
                 self.stats.repeats_ignored += 1;
                 return Ok(None);
             }
-            self.pressed_physical.push(key);
-            let modifiers_before = self.keyboard.modifiers();
+            let auto_modifiers = resolved.modifiers & AUTO_MODIFIER_MASK;
             let keys_before = self.keyboard.pressed_keys().to_vec();
+            self.pressed_keys.push(PressedKey {
+                key,
+                usage,
+                auto_modifiers,
+            });
+            self.recompute_auto_modifiers();
+            self.apply_modifiers();
             self.keyboard.press_usage(usage);
-            if modifiers_before == self.keyboard.modifiers()
-                && keys_before.as_slice() == self.keyboard.pressed_keys()
-            {
-                // 6-key rollover limit reached (or usage already present).
+            if keys_before.as_slice() == self.keyboard.pressed_keys() {
+                // 6-key rollover limit reached (or usage already present):
+                // keep the key tracked so its release is a no-op, but drop the
+                // modifiers injected for a key that never reached the report.
+                if let Some(entry) = self.pressed_keys.last_mut() {
+                    entry.auto_modifiers = modifiers::NONE;
+                }
+                self.recompute_auto_modifiers();
+                self.apply_modifiers();
                 return Ok(None);
             }
             self.stats.keys_pressed += 1;
         } else {
-            let Some(index) = self.pressed_physical.iter().position(|down| *down == key) else {
+            let Some(index) = self.pressed_keys.iter().position(|entry| entry.key == key) else {
                 return Ok(None);
             };
-            self.pressed_physical.remove(index);
+            let entry = self.pressed_keys.remove(index);
+            let modifiers_before = self.keyboard.modifiers();
             let keys_before = self.keyboard.pressed_keys().to_vec();
-            self.keyboard.release_usage(usage);
-            if keys_before.as_slice() == self.keyboard.pressed_keys() {
+            self.keyboard.release_usage(entry.usage);
+            self.recompute_auto_modifiers();
+            self.apply_modifiers();
+            if modifiers_before == self.keyboard.modifiers()
+                && keys_before.as_slice() == self.keyboard.pressed_keys()
+            {
                 return Ok(None);
             }
         }
@@ -277,17 +444,73 @@ impl InputRouter {
     /// Synchronize modifier bits from a logical modifier snapshot.
     ///
     /// Intended for backends (egui) that report modifier state separately from
-    /// key events; emits a keyboard packet only when the bitmask changed.
+    /// key events; emits a keyboard packet only when the effective bitmask
+    /// changed. Layout-injected character modifiers are OR-ed on top of the
+    /// snapshot so host modifier sync never clears auto Shift/AltGr while the
+    /// corresponding key is still held.
     pub fn sync_modifiers(
         &mut self,
         snapshot: ModifierSnapshot,
     ) -> CoreResult<Option<InputPacket>> {
-        let desired = snapshot.bits();
-        if self.keyboard.modifiers() == desired {
+        self.host_modifier_bits = snapshot.bits();
+        let effective = self.host_modifier_bits | self.auto_modifiers;
+        if self.keyboard.modifiers() == effective {
             return Ok(None);
         }
-        self.keyboard.set_modifier_bits(desired);
+        self.keyboard.set_modifier_bits(effective);
         Ok(Some(self.emit_keyboard()?))
+    }
+
+    /// Resolve one key event to its target usage and injected modifiers.
+    fn resolve_layout_key(
+        &self,
+        key: PhysicalKey,
+        logical_key: Option<&str>,
+        text: Option<char>,
+        host_modifiers: HostModifiers,
+    ) -> Option<ResolvedStep> {
+        let host = self.effective_host_modifiers(host_modifiers);
+        if !host.is_shortcut() {
+            if let Some(ch) = text {
+                if let Some(steps) = self.layout.steps_for_char(ch) {
+                    if steps.len() == 1 {
+                        return Some(steps[0]);
+                    }
+                }
+            }
+        }
+        if let Some(name) = logical_key {
+            if let Some(step) = self.layout.usage_for_logical_key(name, host) {
+                return Some(step);
+            }
+        }
+        key.hid_usage().map(|usage| ResolvedStep {
+            usage,
+            modifiers: modifiers::NONE,
+        })
+    }
+
+    /// Host modifiers reported by the event unioned with the tracked host bits.
+    fn effective_host_modifiers(&self, input: HostModifiers) -> HostModifiers {
+        let bits = self.host_modifier_bits | input.bits();
+        HostModifiers {
+            ctrl: input.ctrl || bits & (modifiers::LCTRL | modifiers::RCTRL) != 0,
+            shift: input.shift || bits & (modifiers::LSHIFT | modifiers::RSHIFT) != 0,
+            alt: input.alt || bits & (modifiers::LALT | modifiers::RALT) != 0,
+            gui: input.gui || bits & (modifiers::LGUI | modifiers::RGUI) != 0,
+        }
+    }
+
+    fn recompute_auto_modifiers(&mut self) {
+        self.auto_modifiers = self
+            .pressed_keys
+            .iter()
+            .fold(modifiers::NONE, |bits, entry| bits | entry.auto_modifiers);
+    }
+
+    fn apply_modifiers(&mut self) {
+        self.keyboard
+            .set_modifier_bits(self.host_modifier_bits | self.auto_modifiers);
     }
 
     /// Move the absolute pointer to `viewport`'s mapped position.
@@ -411,7 +634,9 @@ impl InputRouter {
     /// already empty, so a missed release on the target is cleared.
     pub fn release_all(&mut self) -> CoreResult<Vec<InputPacket>> {
         self.keyboard.release_all();
-        self.pressed_physical.clear();
+        self.pressed_keys.clear();
+        self.host_modifier_bits = modifiers::NONE;
+        self.auto_modifiers = modifiers::NONE;
         self.mouse.release_all();
         self.relative.clear();
 
@@ -879,5 +1104,585 @@ mod tests {
             other => panic!("expected relative release, got {}", other.kind()),
         }
         assert_eq!(router.mode(), MouseMode::Absolute);
+    }
+
+    fn layout_router(id: &str) -> InputRouter {
+        let catalog = crate::layout::LayoutCatalog::builtin();
+        let layout = catalog
+            .get(id)
+            .unwrap_or_else(|| panic!("layout {id}"))
+            .clone();
+        InputRouter::with_layout(layout)
+    }
+
+    fn press_layout_bytes(id: &str, input: LayoutKeyInput<'_>) -> (u8, u8) {
+        let mut router = layout_router(id);
+        let packet = router
+            .handle_layout_key(input)
+            .unwrap()
+            .expect("mapped press packet");
+        let bytes = keyboard_bytes(&packet);
+        valid_packet(bytes);
+        (bytes[5], bytes[7])
+    }
+
+    #[test]
+    fn layout_key_resolution_maps_us_de_fr_uk_and_jp_keys() {
+        use crate::layout::HostModifiers;
+        let none = HostModifiers::NONE;
+        let cases: Vec<(&str, LayoutKeyInput<'_>, u8, u8)> = vec![
+            // US QWERTY: character first, then logical key table.
+            (
+                "qwerty_us",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('!'),
+                modifiers::LSHIFT,
+                0x1E,
+            ),
+            (
+                "qwerty_us",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_logical_key("Key_A"),
+                0,
+                0x04,
+            ),
+            (
+                "qwerty_us",
+                LayoutKeyInput::new(PhysicalKey::Enter, true).with_logical_key("Enter"),
+                0,
+                0x28,
+            ),
+            (
+                "qwerty_us",
+                LayoutKeyInput::new(PhysicalKey::Space, true).with_text(' '),
+                0,
+                0x2C,
+            ),
+            // German QWERTZ: Y/Z swap, umlauts, AltGr symbols and unicode_map.
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('y'),
+                0,
+                0x1D,
+            ),
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('z'),
+                0,
+                0x1C,
+            ),
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyZ, true).with_logical_key("Key_Y"),
+                0,
+                0x1D,
+            ),
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyY, true).with_logical_key("Key_Z"),
+                0,
+                0x1C,
+            ),
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true)
+                    .with_text('@')
+                    .with_host_modifiers(none),
+                modifiers::RALT,
+                0x14,
+            ),
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('ä'),
+                0,
+                0x34,
+            ),
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('Ä'),
+                modifiers::LSHIFT,
+                0x34,
+            ),
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('ß'),
+                0,
+                0x2D,
+            ),
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('€'),
+                modifiers::RALT,
+                0x08,
+            ),
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('µ'),
+                modifiers::RALT,
+                0x10,
+            ),
+            (
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('['),
+                modifiers::RALT,
+                0x25,
+            ),
+            // French AZERTY: A/Q swap, shifted digits, dead-key letters, €.
+            (
+                "azerty_fr",
+                LayoutKeyInput::new(PhysicalKey::KeyQ, true).with_logical_key("Key_A"),
+                0,
+                0x14,
+            ),
+            (
+                "azerty_fr",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_logical_key("Key_Q"),
+                0,
+                0x04,
+            ),
+            (
+                "azerty_fr",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('1'),
+                modifiers::LSHIFT,
+                0x1E,
+            ),
+            (
+                "azerty_fr",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('é'),
+                0,
+                0x1F,
+            ),
+            (
+                "azerty_fr",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('ç'),
+                0,
+                0x26,
+            ),
+            (
+                "azerty_fr",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('@'),
+                modifiers::RALT,
+                0x27,
+            ),
+            (
+                "azerty_fr",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('€'),
+                modifiers::RALT,
+                0x08,
+            ),
+            // UK: shifted @, AltGr €, backslash key.
+            (
+                "qwerty_uk",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('@'),
+                modifiers::LSHIFT,
+                0x34,
+            ),
+            (
+                "qwerty_uk",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('€'),
+                modifiers::RALT,
+                0x21,
+            ),
+            (
+                "qwerty_uk",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_logical_key("Key_Backslash"),
+                0,
+                0x64,
+            ),
+            (
+                "qwerty_uk",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('£'),
+                modifiers::LSHIFT,
+                0x20,
+            ),
+            // Japanese: JIS-specific keys.
+            (
+                "japanese",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_logical_key("Key_Yen"),
+                0,
+                0x89,
+            ),
+            (
+                "japanese",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('¥'),
+                0,
+                0x89,
+            ),
+            (
+                "japanese",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_logical_key("Key_Henkan"),
+                0,
+                0x8A,
+            ),
+            (
+                "japanese",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_logical_key("Key_Muhenkan"),
+                0,
+                0x8B,
+            ),
+            (
+                "japanese",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true)
+                    .with_logical_key("Key_KatakanaHiragana"),
+                0,
+                0x88,
+            ),
+        ];
+
+        for (id, input, expected_modifiers, expected_usage) in cases {
+            let (got_modifiers, got_usage) = press_layout_bytes(id, input);
+            assert_eq!(
+                (got_modifiers, got_usage),
+                (expected_modifiers, expected_usage),
+                "{id} logical/text {:?}/{:?}",
+                input.logical_key,
+                input.text
+            );
+        }
+    }
+
+    #[test]
+    fn layout_auto_modifiers_are_tracked_per_key_and_cleared_precisely() {
+        // Two AltGr keys held: releasing one keeps RALT until the other ends.
+        let mut router = layout_router("qwertz_de");
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('@'))
+            .unwrap()
+            .expect("press @");
+        assert_eq!(keyboard_bytes(&packet)[5], modifiers::RALT);
+        assert_eq!(&keyboard_bytes(&packet)[7..9], &[0x14, 0]);
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyB, true).with_text('€'))
+            .unwrap()
+            .expect("press € while @ held");
+        assert_eq!(keyboard_bytes(&packet)[5], modifiers::RALT);
+        assert_eq!(&keyboard_bytes(&packet)[7..9], &[0x14, 0x08]);
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, false))
+            .unwrap()
+            .expect("release @");
+        assert_eq!(keyboard_bytes(&packet)[5], modifiers::RALT);
+        assert_eq!(&keyboard_bytes(&packet)[7..9], &[0x08, 0]);
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyB, false))
+            .unwrap()
+            .expect("release €");
+        assert_eq!(keyboard_bytes(&packet)[5], 0);
+        assert_eq!(&keyboard_bytes(&packet)[7..13], &[0u8; 6]);
+
+        // Shift-injected character clears its own Shift only.
+        let mut router = layout_router("qwertz_de");
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('Ä'))
+            .unwrap()
+            .expect("press Ä");
+        assert_eq!(keyboard_bytes(&packet)[5], modifiers::LSHIFT);
+        assert_eq!(keyboard_bytes(&packet)[7], 0x34);
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, false))
+            .unwrap()
+            .expect("release Ä");
+        assert_eq!(keyboard_bytes(&packet)[5], 0);
+        assert_eq!(&keyboard_bytes(&packet)[7..13], &[0u8; 6]);
+
+        // Host Shift stays held after the auto-shifted key is released.
+        let mut router = layout_router("qwertz_de");
+        router
+            .sync_modifiers(ModifierSnapshot {
+                shift: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('Ä'))
+            .unwrap()
+            .expect("press Ä with host shift");
+        assert_eq!(keyboard_bytes(&packet)[5], modifiers::LSHIFT);
+        assert_eq!(keyboard_bytes(&packet)[5] & modifiers::RALT, 0);
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, false))
+            .unwrap()
+            .expect("release Ä with host shift");
+        assert_eq!(keyboard_bytes(&packet)[5], modifiers::LSHIFT);
+        assert_eq!(&keyboard_bytes(&packet)[7..13], &[0u8; 6]);
+        let packet = router
+            .sync_modifiers(ModifierSnapshot::default())
+            .unwrap()
+            .expect("release host shift");
+        assert_eq!(keyboard_bytes(&packet)[5], 0);
+
+        // Host modifier sync preserves auto-injected modifiers.
+        let mut router = layout_router("qwertz_de");
+        router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('@'))
+            .unwrap();
+        let packet = router
+            .sync_modifiers(ModifierSnapshot {
+                ctrl: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .expect("host ctrl while @ held");
+        assert_eq!(
+            keyboard_bytes(&packet)[5],
+            modifiers::LCTRL | modifiers::RALT
+        );
+        assert_eq!(keyboard_bytes(&packet)[7], 0x14);
+        // Same auto state with no host modifier change does not resend RALT.
+        assert!(router
+            .sync_modifiers(ModifierSnapshot::default())
+            .unwrap()
+            .is_some());
+        assert!(router
+            .sync_modifiers(ModifierSnapshot::default())
+            .unwrap()
+            .is_none());
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, false))
+            .unwrap()
+            .expect("release @");
+        assert_eq!(keyboard_bytes(&packet)[5], 0);
+        assert_eq!(&keyboard_bytes(&packet)[7..13], &[0u8; 6]);
+    }
+
+    #[test]
+    fn layout_shortcuts_use_key_map_without_character_modifiers() {
+        use crate::layout::HostModifiers;
+
+        // Ctrl+Z on a German target: key_map lookup, no character Shift/AltGr.
+        let mut router = layout_router("qwertz_de");
+        router
+            .sync_modifiers(ModifierSnapshot {
+                ctrl: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let packet = router
+            .handle_layout_key(
+                LayoutKeyInput::new(PhysicalKey::KeyZ, true)
+                    .with_logical_key("Key_Z")
+                    .with_host_modifiers(HostModifiers {
+                        ctrl: true,
+                        ..HostModifiers::NONE
+                    }),
+            )
+            .unwrap()
+            .expect("Ctrl+Z");
+        assert_eq!(keyboard_bytes(&packet)[5], modifiers::LCTRL);
+        assert_eq!(keyboard_bytes(&packet)[7], 0x1C);
+
+        // Ctrl+Shift+Z: host Shift comes from the snapshot only, no extra
+        // character modifiers are injected.
+        let mut router = layout_router("qwertz_de");
+        router
+            .sync_modifiers(ModifierSnapshot {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let packet = router
+            .handle_layout_key(
+                LayoutKeyInput::new(PhysicalKey::KeyZ, true)
+                    .with_logical_key("Key_Z")
+                    .with_host_modifiers(HostModifiers {
+                        ctrl: true,
+                        shift: true,
+                        ..HostModifiers::NONE
+                    }),
+            )
+            .unwrap()
+            .expect("Ctrl+Shift+Z");
+        assert_eq!(
+            keyboard_bytes(&packet)[5],
+            modifiers::LCTRL | modifiers::LSHIFT
+        );
+        assert_eq!(keyboard_bytes(&packet)[7], 0x1C);
+
+        // Alt held turns an otherwise AltGr character into a shortcut: text is
+        // ignored and key_map resolves the key without RALT.
+        let mut router = layout_router("qwertz_de");
+        let packet = router
+            .handle_layout_key(
+                LayoutKeyInput::new(PhysicalKey::KeyA, true)
+                    .with_logical_key("Key_Q")
+                    .with_text('@')
+                    .with_host_modifiers(HostModifiers {
+                        alt: true,
+                        ..HostModifiers::NONE
+                    }),
+            )
+            .unwrap()
+            .expect("Alt+Q");
+        assert_eq!(keyboard_bytes(&packet)[5], 0);
+        assert_eq!(keyboard_bytes(&packet)[7], 0x14);
+        assert!(router.keyboard().modifiers() & modifiers::RALT == 0);
+    }
+
+    #[test]
+    fn layout_missing_or_unresolvable_logical_info_falls_back_to_physical() {
+        // No logical key/text: US physical table even under a German layout.
+        let mut router = layout_router("qwertz_de");
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyY, true))
+            .unwrap()
+            .expect("physical Y fallback");
+        assert_eq!(keyboard_bytes(&packet)[5], 0);
+        assert_eq!(keyboard_bytes(&packet)[7], 0x1C);
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyY, false))
+            .unwrap()
+            .expect("release physical Y fallback");
+        assert!(keyboard_bytes(&packet)[7..13].iter().all(|byte| *byte == 0));
+
+        // Unknown logical key name and unmapped character also fall back.
+        assert_eq!(
+            press_layout_bytes(
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyY, true).with_logical_key("Key_NotAKey"),
+            ),
+            (0, 0x1C)
+        );
+        assert_eq!(
+            press_layout_bytes(
+                "qwertz_de",
+                LayoutKeyInput::new(PhysicalKey::KeyY, true).with_text('中'),
+            ),
+            (0, 0x1C)
+        );
+
+        // Multi-step dead-key characters are not typed by one key press; the
+        // logical key mapping is used when present, physical fallback otherwise.
+        assert_eq!(
+            press_layout_bytes(
+                "azerty_fr",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true)
+                    .with_logical_key("Key_A")
+                    .with_text('â'),
+            ),
+            (0, 0x14)
+        );
+        assert_eq!(
+            press_layout_bytes(
+                "azerty_fr",
+                LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('â'),
+            ),
+            (0, 0x04)
+        );
+    }
+
+    #[test]
+    fn set_layout_releases_everything_and_clears_auto_modifiers() {
+        let mut router = layout_router("qwertz_de");
+        let center = center_viewport();
+        router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('@'))
+            .unwrap()
+            .expect("press @");
+        router
+            .pointer_button(Some(&center), MouseButton::Left, true)
+            .unwrap()
+            .expect("left press");
+
+        let us = crate::layout::LayoutCatalog::builtin()
+            .get("qwerty_us")
+            .unwrap()
+            .clone();
+        let packets = router.set_layout(us).unwrap();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(
+            keyboard_bytes(&packets[0]),
+            &[0x57, 0xAB, 0x00, 0x02, 0x08, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0x0C]
+        );
+        assert_eq!(packets[1].kind(), "mouse_abs");
+        assert_eq!(router.layout().id, "qwerty_us");
+        assert_eq!(router.keyboard().modifiers(), 0);
+        assert!(router.keyboard().pressed_keys().is_empty());
+        assert_eq!(router.stats().release_all_count, 1);
+
+        // Old held key release is now a no-op; new keys use US mapping.
+        assert!(router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, false))
+            .unwrap()
+            .is_none());
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyY, true))
+            .unwrap()
+            .expect("US Y press");
+        assert_eq!(keyboard_bytes(&packet)[7], 0x1C);
+        assert_eq!(keyboard_bytes(&packet)[5], 0);
+    }
+
+    #[test]
+    fn layout_repeats_six_key_limit_and_release_all_clear_auto_modifiers() {
+        let mut router = layout_router("qwertz_de");
+        router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('@'))
+            .unwrap()
+            .expect("press @");
+        // Duplicate press and OS repeat are dropped.
+        assert!(router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('@'))
+            .unwrap()
+            .is_none());
+        assert!(router
+            .handle_layout_key(
+                LayoutKeyInput::new(PhysicalKey::KeyA, true)
+                    .with_text('@')
+                    .with_repeat(true)
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(router.stats().repeats_ignored, 2);
+
+        // Fill the remaining five slots; the seventh key (with AltGr) is
+        // dropped without leaving RALT stuck in the report.
+        let mut router = layout_router("qwertz_de");
+        let digits = [
+            (PhysicalKey::Digit1, '1'),
+            (PhysicalKey::Digit2, '2'),
+            (PhysicalKey::Digit3, '3'),
+            (PhysicalKey::Digit4, '4'),
+            (PhysicalKey::Digit5, '5'),
+            (PhysicalKey::Digit6, '6'),
+        ];
+        for (key, ch) in digits {
+            router
+                .handle_layout_key(LayoutKeyInput::new(key, true).with_text(ch))
+                .unwrap()
+                .expect("digit press");
+        }
+        assert!(router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('@'))
+            .unwrap()
+            .is_none());
+        assert_eq!(router.keyboard().modifiers(), 0);
+        assert_eq!(router.keyboard().pressed_keys().len(), 6);
+        // Releasing the dropped key is a no-op and does not clear anything.
+        assert!(router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, false))
+            .unwrap()
+            .is_none());
+        assert_eq!(router.keyboard().modifiers(), 0);
+        // Freeing a slot lets the AltGr key press succeed again.
+        router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::Digit1, false))
+            .unwrap()
+            .expect("release digit 1");
+        let packet = router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, true).with_text('@'))
+            .unwrap()
+            .expect("press @ after slot freed");
+        assert_eq!(keyboard_bytes(&packet)[5], modifiers::RALT);
+        assert_eq!(keyboard_bytes(&packet)[12], 0x14);
+
+        // release_all clears keys and auto modifiers.
+        let packets = router.release_all().unwrap();
+        assert_eq!(keyboard_bytes(&packets[0])[5], 0);
+        assert_eq!(&keyboard_bytes(&packets[0])[7..13], &[0u8; 6]);
+        assert_eq!(router.keyboard().modifiers(), 0);
+        assert!(router.keyboard().pressed_keys().is_empty());
+        assert!(router
+            .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, false))
+            .unwrap()
+            .is_none());
     }
 }

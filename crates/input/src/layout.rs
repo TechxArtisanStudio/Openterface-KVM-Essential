@@ -21,6 +21,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use openterface_core::input::modifiers;
 use serde_json::Value;
@@ -342,6 +343,18 @@ impl KeyboardLayout {
             modifiers: bits,
         })
     }
+}
+
+/// The built-in default (`qwerty_us`) layout, parsed once.
+pub fn builtin_default_layout() -> &'static KeyboardLayout {
+    static DEFAULT: OnceLock<KeyboardLayout> = OnceLock::new();
+    DEFAULT.get_or_init(|| {
+        parse_layout_json(
+            DEFAULT_LAYOUT_ID,
+            include_str!("../assets/keyboards/qwerty_us.json"),
+        )
+        .expect("built-in qwerty_us layout must parse")
+    })
 }
 
 /// Catalog of available target layouts keyed by id.
@@ -871,20 +884,22 @@ fn char_for_normalized_key(normalized: &str) -> Option<char> {
         "colon" => ':',
         "semicolon" => ';',
         "less" => '<',
-        "equal" => '=',
+        "equal" | "equals" => '=',
         "greater" => '>',
-        "question" => '?',
-        "at" => '@',
-        "bracketleft" => '[',
+        "question" | "questionmark" => '?',
+        "exclamationmark" => '!',
+        "at" | "at_sign" => '@',
+        "bracketleft" | "openbracket" => '[',
         "backslash" => '\\',
-        "bracketright" => ']',
-        "asciicircum" => '^',
+        "bracketright" | "closebracket" => ']',
+        "asciicircum" | "circumflex" => '^',
         "underscore" => '_',
-        "quoteleft" => '`',
-        "braceleft" => '{',
-        "bar" => '|',
-        "braceright" => '}',
-        "asciitilde" => '~',
+        "quoteleft" | "backtick" | "backquote" | "grave" => '`',
+        "quote" => '\'',
+        "braceleft" | "opencurlybracket" => '{',
+        "bar" | "pipe" => '|',
+        "braceright" | "closecurlybracket" => '}',
+        "asciitilde" | "tilde" => '~',
         "space" => ' ',
         "adiaeresis" => 'ä',
         "odiaeresis" => 'ö',

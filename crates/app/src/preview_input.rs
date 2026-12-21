@@ -24,8 +24,9 @@ use eframe::egui;
 use openterface_core::input::{build_keyboard, keyboard_flags};
 use openterface_core::{SerialChipKind, SerialTransport, UsbMode};
 use openterface_input::{
-    GrabMode, HostPlatform, InputPacket, InputRouter, InputStats, ModifierSnapshot, MouseButton,
-    MouseMode, PasteJob, PasteProgress, PhysicalKey, PointerCapture, PointerCaptureState, Viewport,
+    GrabMode, HostModifiers, HostPlatform, InputPacket, InputRouter, InputStats, KeyboardLayout,
+    LayoutCatalog, LayoutKeyInput, ModifierSnapshot, MouseButton, MouseMode, PasteJob,
+    PasteProgress, PhysicalKey, PointerCapture, PointerCaptureState, Viewport,
 };
 use openterface_kvm::serial::{SerialSession, CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
 
@@ -158,6 +159,30 @@ pub fn physical_key_from_egui(key: egui::Key) -> Option<PhysicalKey> {
         | Key::Paste
         | Key::BrowserBack => return None,
     })
+}
+
+/// Host modifier flags at the time of a key event (shortcut detection).
+///
+/// Uses the same platform mapping as [`modifier_snapshot`] (macOS Command →
+/// GUI) so host shortcuts match the synchronised modifier byte.
+pub fn host_modifiers(modifiers: egui::Modifiers) -> HostModifiers {
+    let snapshot = modifier_snapshot(modifiers);
+    HostModifiers {
+        ctrl: snapshot.ctrl,
+        shift: snapshot.shift,
+        alt: snapshot.alt,
+        gui: snapshot.gui,
+    }
+}
+
+/// Single character of an `Event::Text` payload (`None` for empty or
+/// multi-character text such as IME commits).
+fn single_text_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch),
+        _ => None,
+    }
 }
 
 /// Convert egui modifier flags into a router modifier snapshot.
@@ -310,6 +335,7 @@ pub struct InputSnapshot {
 /// Input session for the preview window: capture state + router + serial link.
 pub struct HostInput {
     router: InputRouter,
+    layouts: LayoutCatalog,
     capture: PointerCapture,
     serial: Option<SerialSession>,
     serial_error: Option<String>,
@@ -336,6 +362,7 @@ impl HostInput {
     pub fn detached(platform: HostPlatform) -> Self {
         Self {
             router: InputRouter::with_keyboard_flags(keyboard_flags::NONE),
+            layouts: LayoutCatalog::builtin(),
             capture: PointerCapture::new(platform),
             serial: None,
             serial_error: None,
@@ -424,6 +451,42 @@ impl HostInput {
         self.serial.is_some()
     }
 
+    /// Active target keyboard layout.
+    #[allow(dead_code)]
+    pub fn keyboard_layout(&self) -> &KeyboardLayout {
+        self.router.layout()
+    }
+
+    /// Id of the active target keyboard layout (`qwerty_us`, `qwertz_de`, ...).
+    pub fn keyboard_layout_id(&self) -> &str {
+        &self.router.layout().id
+    }
+
+    /// Available target layouts (built-in + loaded user files).
+    #[allow(dead_code)]
+    pub fn layout_catalog(&self) -> &LayoutCatalog {
+        &self.layouts
+    }
+
+    /// Switch the target keyboard layout by id.
+    ///
+    /// Cancels an in-flight Host Paste and sends full release packets before
+    /// the new layout takes effect so held keys and auto-injected Shift/AltGr
+    /// cannot stick on the target.
+    #[allow(dead_code)]
+    pub fn set_keyboard_layout(&mut self, id: &str) -> Result<Vec<InputPacket>, String> {
+        let Some(layout) = self.layouts.get(id).cloned() else {
+            return Err(format!("unknown keyboard layout '{id}'"));
+        };
+        let mut packets = self.take_cancelled_paste_packets().unwrap_or_default();
+        packets.extend(
+            self.router
+                .set_layout(layout)
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(self.emit(packets))
+    }
+
     /// Configured baudrate of the open serial link, if any.
     pub fn serial_baudrate(&self) -> Option<u32> {
         self.serial.as_ref().map(|session| session.baudrate())
@@ -506,14 +569,24 @@ impl HostInput {
 
     /// Stop an active Host Paste job and release any held keys.
     pub fn cancel_paste(&mut self) -> bool {
-        let Some(job) = self.paste.take() else {
-            return false;
-        };
-        let _ = job;
-        if let Ok(packet) = build_keyboard(0, &[], self.router.keyboard_flags()) {
-            let _ = self.emit(vec![InputPacket::Keyboard(packet)]);
+        match self.take_cancelled_paste_packets() {
+            Some(packets) => {
+                let _ = self.emit(packets);
+                true
+            }
+            None => false,
         }
-        true
+    }
+
+    /// Build the zero keyboard report for an active paste and drop the job;
+    /// returns `Some` packets when a job was active, without writing them.
+    fn take_cancelled_paste_packets(&mut self) -> Option<Vec<InputPacket>> {
+        self.paste.take()?;
+        let packets = match build_keyboard(0, &[], self.router.keyboard_flags()) {
+            Ok(packet) => vec![InputPacket::Keyboard(packet)],
+            Err(_) => Vec::new(),
+        };
+        Some(packets)
     }
 
     /// Advance the active Host Paste job; returns true when a keyboard report
@@ -658,8 +731,25 @@ impl HostInput {
         packets
     }
 
-    fn route_key(&mut self, key: PhysicalKey, pressed: bool, repeat: bool) -> Vec<InputPacket> {
-        match self.router.handle_key(key, pressed, repeat) {
+    #[allow(clippy::too_many_arguments)]
+    fn route_key(
+        &mut self,
+        key: PhysicalKey,
+        logical_key: Option<&str>,
+        text: Option<char>,
+        pressed: bool,
+        repeat: bool,
+        host_modifiers: HostModifiers,
+    ) -> Vec<InputPacket> {
+        let input = LayoutKeyInput {
+            key,
+            logical_key,
+            text,
+            pressed,
+            repeat,
+            host_modifiers,
+        };
+        match self.router.handle_layout_key(input) {
             Ok(Some(packet)) => self.emit(vec![packet]),
             Ok(None) => Vec::new(),
             Err(_) => Vec::new(),
@@ -707,7 +797,10 @@ impl HostInput {
             }
         }
 
-        for event in events {
+        let mut index = 0usize;
+        while index < events.len() {
+            let event = &events[index];
+            index += 1;
             if suppress_pointer
                 && matches!(
                     event,
@@ -725,7 +818,7 @@ impl HostInput {
                     physical_key,
                     pressed,
                     repeat,
-                    ..
+                    modifiers: event_modifiers,
                 } => {
                     if matches!(key, egui::Key::F10 | egui::Key::F11) {
                         continue;
@@ -749,9 +842,33 @@ impl HostInput {
                         .and_then(physical_key_from_egui)
                         .or_else(|| physical_key_from_egui(*key));
                     if let Some(physical) = mapped {
-                        produced.extend(self.route_key(physical, *pressed, *repeat));
+                        // egui-winit emits `Event::Key` (press) immediately
+                        // followed by `Event::Text` for printable characters.
+                        // Pair the character with this press so the target
+                        // layout can resolve non-ASCII/dead-key/AltGr input;
+                        // the paired `Event::Text` is consumed here.
+                        let mut text = None;
+                        if *pressed && !*repeat {
+                            if let Some(egui::Event::Text(raw)) = events.get(index) {
+                                text = single_text_char(raw);
+                                index += 1;
+                            }
+                        }
+                        let host = host_modifiers(*event_modifiers);
+                        produced.extend(self.route_key(
+                            physical,
+                            Some(key.name()),
+                            text,
+                            *pressed,
+                            *repeat,
+                            host,
+                        ));
                     }
                 }
+                // Paired `Event::Text` events were consumed alongside their
+                // key press above; unpaired text (IME commits, multi-character
+                // graphemes) is not forwarded as target key reports.
+                egui::Event::Text(_) => {}
                 egui::Event::PointerMoved(pos) => {
                     self.pointer = Some(*pos);
                     if self.router.mode() == MouseMode::Absolute {
@@ -852,20 +969,55 @@ impl HostInput {
                 // egui-winit converts Cmd/Ctrl+C/X/V into Copy/Cut/Paste
                 // events instead of `Event::Key`; forward the physical key so
                 // the target still receives the shortcut. The matching release
-                // still arrives as `Event::Key` and clears the key.
+                // still arrives as `Event::Key` and clears the key. These
+                // events are always shortcuts, so the target layout `key_map`
+                // resolves them without character Shift/AltGr.
                 egui::Event::Copy => {
                     if !pasting {
-                        produced.extend(self.route_key(PhysicalKey::KeyC, true, false));
+                        let shortcut = HostModifiers {
+                            ctrl: true,
+                            ..host_modifiers(modifiers)
+                        };
+                        produced.extend(self.route_key(
+                            PhysicalKey::KeyC,
+                            Some("Key_C"),
+                            None,
+                            true,
+                            false,
+                            shortcut,
+                        ));
                     }
                 }
                 egui::Event::Cut => {
                     if !pasting {
-                        produced.extend(self.route_key(PhysicalKey::KeyX, true, false));
+                        let shortcut = HostModifiers {
+                            ctrl: true,
+                            ..host_modifiers(modifiers)
+                        };
+                        produced.extend(self.route_key(
+                            PhysicalKey::KeyX,
+                            Some("Key_X"),
+                            None,
+                            true,
+                            false,
+                            shortcut,
+                        ));
                     }
                 }
                 egui::Event::Paste(_) => {
                     if !pasting {
-                        produced.extend(self.route_key(PhysicalKey::KeyV, true, false));
+                        let shortcut = HostModifiers {
+                            ctrl: true,
+                            ..host_modifiers(modifiers)
+                        };
+                        produced.extend(self.route_key(
+                            PhysicalKey::KeyV,
+                            Some("Key_V"),
+                            None,
+                            true,
+                            false,
+                            shortcut,
+                        ));
                     }
                 }
                 egui::Event::WindowFocused(false) if self.was_focused => {
@@ -918,7 +1070,7 @@ impl HostInput {
     pub fn summary(&self) -> String {
         let state = self.capture.state();
         format!(
-            "connected={} serial_baudrate={} capture={} want_relative={} mouse_mode={} grab={} fallback={} focused={} sent_packets={} serial_error={} send_error={}",
+            "connected={} serial_baudrate={} capture={} want_relative={} mouse_mode={} grab={} fallback={} focused={} sent_packets={} serial_error={} send_error={} keyboard_layout={}",
             self.connected(),
             self.serial_baudrate()
                 .map(|baudrate| baudrate.to_string())
@@ -932,6 +1084,7 @@ impl HostInput {
             self.sent_packets,
             self.serial_error.as_deref().unwrap_or("-"),
             self.send_error.as_deref().unwrap_or("-"),
+            self.keyboard_layout_id(),
         )
     }
 
@@ -941,7 +1094,7 @@ impl HostInput {
         let state = self.capture.state();
         let paste = self.paste_progress();
         format!(
-            "input_connected={} input_serial_baudrate={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_pasting={} input_paste_total={} input_paste_typed={} input_paste_skipped={} input_error={}",
+            "input_connected={} input_serial_baudrate={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_pasting={} input_paste_total={} input_paste_typed={} input_paste_skipped={} input_error={} keyboard_layout={}",
             self.connected(),
             self.serial_baudrate()
                 .map(|baudrate| baudrate.to_string())
@@ -969,7 +1122,8 @@ impl HostInput {
                 "true"
             } else {
                 "false"
-            }
+            },
+            self.keyboard_layout_id(),
         )
     }
 }
@@ -1375,6 +1529,137 @@ mod tests {
             None,
         );
         assert!(packets.is_empty());
+    }
+
+    #[test]
+    fn layout_text_pairing_and_logical_names_route_through_target_layout() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        assert_eq!(host.keyboard_layout_id(), "qwerty_us");
+        assert!(host
+            .set_keyboard_layout("does_not_exist")
+            .unwrap_err()
+            .contains("unknown keyboard layout"));
+        assert_eq!(host.keyboard_layout_id(), "qwerty_us");
+
+        // Switching starts with a full release (keyboard + mouse).
+        let packets = host
+            .set_keyboard_layout("qwertz_de")
+            .expect("switch to German layout");
+        assert_eq!(packets.len(), 2);
+        assert_eq!(keyboard_bytes(&packets[0])[5], 0);
+        assert!(keyboard_bytes(&packets[0])[7..13]
+            .iter()
+            .all(|byte| *byte == 0));
+        assert_eq!(packets[1].kind(), "mouse_abs");
+        assert_eq!(host.keyboard_layout_id(), "qwertz_de");
+
+        // Event::Key press paired with the immediately following Event::Text:
+        // '@' on a German target is Key_Q (0x14) + AltGr (RALT), one packet.
+        let q_press = egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: Some(egui::Key::Q),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let packets = frame(
+            &mut host,
+            &[q_press, egui::Event::Text("@".to_string())],
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(keyboard_bytes(&packets[0])[5], modifiers::RALT);
+        assert_eq!(keyboard_bytes(&packets[0])[7], 0x14);
+        // Release arrives without a Text event and clears RALT + the key.
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::Q, Some(egui::Key::Q), false)],
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(keyboard_bytes(&packets[0])[5], 0);
+        assert!(keyboard_bytes(&packets[0])[7..13]
+            .iter()
+            .all(|byte| *byte == 0));
+
+        // Multiple presses in one frame each consume their own Text event.
+        let packets = frame(
+            &mut host,
+            &[
+                key_event(egui::Key::A, Some(egui::Key::A), true),
+                egui::Event::Text("ä".to_string()),
+                key_event(egui::Key::B, Some(egui::Key::B), true),
+                egui::Event::Text("ß".to_string()),
+            ],
+            None,
+        );
+        assert_eq!(packets.len(), 2);
+        assert_eq!(&keyboard_bytes(&packets[0])[5..8], &[0, 0, 0x34]);
+        assert_eq!(&keyboard_bytes(&packets[1])[7..9], &[0x34, 0x2D]);
+        let packets = frame(
+            &mut host,
+            &[
+                key_event(egui::Key::A, Some(egui::Key::A), false),
+                key_event(egui::Key::B, Some(egui::Key::B), false),
+            ],
+            None,
+        );
+        assert_eq!(packets.len(), 2);
+        assert_eq!(keyboard_bytes(&packets[0])[7], 0x2D);
+        assert!(keyboard_bytes(&packets[1])[7..13]
+            .iter()
+            .all(|byte| *byte == 0));
+
+        // Logical key name alone (no Text) also maps through the layout:
+        // logical Y on a German target lives on the US Z position (usage 0x1D).
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::Y, Some(egui::Key::Y), true)],
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(keyboard_bytes(&packets[0])[7], 0x1D);
+        frame(
+            &mut host,
+            &[key_event(egui::Key::Y, Some(egui::Key::Y), false)],
+            None,
+        );
+
+        // Unpaired Text events (IME commit / control text) are ignored.
+        let packets = frame(&mut host, &[egui::Event::Text("中".to_string())], None);
+        assert!(packets.is_empty());
+
+        // UI hotkeys stay consumed under a non-US layout.
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::F9, Some(egui::Key::F9), true)],
+            None,
+        );
+        assert!(host.capture_state().active);
+        assert_eq!(packets.len(), 2);
+        assert!(packets.iter().all(|packet| packet.kind() != "keyboard"
+            || keyboard_bytes(packet)[7..13].iter().all(|byte| *byte == 0)));
+        let packets = frame(
+            &mut host,
+            &[
+                key_event(egui::Key::F10, Some(egui::Key::F10), true),
+                key_event(egui::Key::F11, Some(egui::Key::F11), true),
+            ],
+            None,
+        );
+        assert!(packets.is_empty());
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::Escape, Some(egui::Key::Escape), true)],
+            None,
+        );
+        assert!(!host.capture_state().active);
+        assert_eq!(packets.len(), 2);
+        assert!(packets.iter().all(|packet| packet.kind() != "keyboard"
+            || keyboard_bytes(packet)[7..13].iter().all(|byte| *byte == 0)));
+
+        assert!(host.summary().contains("keyboard_layout=qwertz_de"));
+        assert!(host.log_fields().contains("keyboard_layout=qwertz_de"));
     }
 
     #[test]
@@ -1881,6 +2166,92 @@ mod tests {
         assert_eq!(&parsed[1].data[..], &[0u8; 8]);
         assert_eq!(parsed[2].data[2], 0x28); // Enter
         assert_eq!(&parsed[3].data[..], &[0u8; 8]);
+
+        // Keyboard layout switching: the switch writes a full release, '@'
+        // maps to Key_Q + AltGr on the German target, and switching layouts
+        // during Host Paste cancels the paste and releases everything.
+        let session = SerialSession::open(&device).expect("reopen mock serial for layout");
+        let mut layout_host = HostInput::detached(HostPlatform::MacOs);
+        layout_host.serial = Some(session);
+        let layout_start = state.lock().unwrap().written.len();
+        assert_eq!(layout_host.keyboard_layout_id(), "qwerty_us");
+
+        let packets = layout_host
+            .set_keyboard_layout("qwertz_de")
+            .expect("switch to German layout");
+        assert_eq!(packets.len(), 2);
+        assert_eq!(keyboard_bytes(&packets[0])[5], 0);
+        assert_eq!(packets[1].kind(), "mouse_abs");
+        assert_eq!(packets[1].as_bytes().len(), 13);
+        assert_eq!(layout_host.keyboard_layout_id(), "qwertz_de");
+
+        let packets = frame(
+            &mut layout_host,
+            &[
+                egui::Event::Key {
+                    key: egui::Key::Q,
+                    physical_key: Some(egui::Key::Q),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("@".to_string()),
+            ],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(keyboard_bytes(&packets[0])[5], modifiers::RALT);
+        assert_eq!(keyboard_bytes(&packets[0])[7], 0x14);
+        let packets = frame(
+            &mut layout_host,
+            &[key_event(egui::Key::Q, Some(egui::Key::Q), false)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert!(keyboard_bytes(&packets[0])[7..13]
+            .iter()
+            .all(|byte| *byte == 0));
+
+        // Start a paste (its start emits a full release), then switch layout:
+        // cancel_paste + set_layout must clear the job and write release packets.
+        let t0 = Instant::now();
+        layout_host
+            .start_paste("abc", t0)
+            .expect("start paste before layout switch");
+        assert!(layout_host.paste_progress().is_some());
+        let packets = layout_host
+            .set_keyboard_layout("qwerty_us")
+            .expect("switch back to US");
+        assert!(layout_host.paste_progress().is_none());
+        assert_eq!(packets.len(), 3); // cancel_paste + set_layout release_all
+        assert_eq!(layout_host.keyboard_layout_id(), "qwerty_us");
+
+        let written = state.lock().unwrap().written.clone();
+        let layout_frames = split_serial_frames(&written[layout_start..]);
+        let parsed: Vec<_> = layout_frames
+            .iter()
+            .map(|frame| {
+                openterface_core::protocol::parse_ch9329_packet(frame)
+                    .unwrap_or_else(|error| panic!("invalid layout frame: {error}"))
+            })
+            .collect();
+        assert_eq!(parsed.len(), 9);
+        // switch to DE: keyboard all-release + absolute mouse release
+        assert_eq!(&parsed[0].data[..], &[0u8; 8]);
+        assert_eq!(parsed[1].data.len(), 7);
+        // '@' press: RALT + Key_Q, then all-release on release
+        assert_eq!(parsed[2].header[3], 0x02);
+        assert_eq!(parsed[2].data[0], modifiers::RALT);
+        assert_eq!(parsed[2].data[2], 0x14);
+        assert_eq!(&parsed[3].data[..], &[0u8; 8]);
+        // start_paste release (2 frames) + cancel_paste (1) + set_layout (2)
+        for frame in &parsed[4..] {
+            if frame.header[3] == 0x02 {
+                assert_eq!(&frame.data[..], &[0u8; 8]);
+            }
+        }
+        assert_eq!(parsed[6].header[3], 0x02);
+        assert_eq!(parsed[7].header[3], 0x02);
     }
 
     fn split_serial_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
