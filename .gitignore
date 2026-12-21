@@ -21,3 +21,6 @@ Thumbs.db
 *.so
 *.dylib
 *.app
+
+# WorkBuddy workspace data
+.workbuddy-ai/

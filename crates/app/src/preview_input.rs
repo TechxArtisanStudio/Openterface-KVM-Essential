@@ -397,6 +397,11 @@ impl HostInput {
         self.serial.is_some()
     }
 
+    /// Configured baudrate of the open serial link, if any.
+    pub fn serial_baudrate(&self) -> Option<u32> {
+        self.serial.as_ref().map(|session| session.baudrate())
+    }
+
     pub fn serial_error(&self) -> Option<&str> {
         self.serial_error.as_deref()
     }

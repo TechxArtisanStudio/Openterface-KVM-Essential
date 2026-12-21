@@ -415,6 +415,16 @@ impl PreviewBackend {
         &self.selection_reason
     }
 
+    /// Serial callout device currently held by the input session, if open.
+    pub fn serial_port(&self) -> Option<&str> {
+        self.serial_port.as_deref()
+    }
+
+    /// Baudrate of the open serial link, if any.
+    pub fn serial_baudrate(&self) -> Option<u32> {
+        self.input.serial_baudrate()
+    }
+
     pub fn device_name(&self) -> &str {
         if self.target_name.is_empty() {
             &self.device_unique_id

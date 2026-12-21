@@ -14,6 +14,7 @@
 # Output:
 #   target/Openterface.app
 #   target/Openterface.app/Contents/MacOS/openterface
+#   target/Openterface.app/Contents/Resources/AppIcon.icns
 #
 # Run the bundled diagnostics:
 #   target/Openterface.app/Contents/MacOS/openterface --video
@@ -54,6 +55,15 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN" "$MACOS_DIR/openterface"
 chmod +x "$MACOS_DIR/openterface"
 
+# App icon shared with the macOS (SwiftUI) app: AppIcon.icns is generated with
+# `iconutil -c icns` from Openterface_MacOS's AppIcon.appiconset PNGs.
+ICON_SRC="$ROOT/crates/app/assets/AppIcon.icns"
+if [ ! -f "$ICON_SRC" ]; then
+    echo "missing app icon: $ICON_SRC" >&2
+    exit 1
+fi
+cp "$ICON_SRC" "$RESOURCES_DIR/AppIcon.icns"
+
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)"
 if [ -z "$VERSION" ]; then
     VERSION="0.1.0"
@@ -72,6 +82,10 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <string>openterface</string>
     <key>CFBundleIdentifier</key>
     <string>studio.techxartisan.openterface.rust</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -103,6 +117,7 @@ fi
 
 echo "Built $APP"
 echo "  binary: $MACOS_DIR/openterface"
+echo "  icon:   $RESOURCES_DIR/AppIcon.icns"
 echo "  run:    \"$MACOS_DIR/openterface\" --video"
 echo "  audio:  \"$MACOS_DIR/openterface\" --audio"
 echo "  preview: open \"$APP\" --args --preview"

@@ -287,6 +287,32 @@ Core mock 与 `kvm::serial::SerialSession`：
 - 视频区背景 `BG_DEEP`；有画面时给视频矩形加 1px 边框；无画面时居中显示圆角卡片（标题 + 分状态副标题：Ready/Discovering/Reconnecting/Disconnected/Opening）；错误横幅改为圆角深红卡片 + 左侧 3px 红色强调条；指针捕获时底部居中显示半透明胶囊提示 `Pointer captured · press F9 or Esc to release`。
 - 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿；`cargo test --workspace` **330 passed / 0 failed**（较上轮 +2：`preview_theme` 的 `tint` 与调色板单测）；`scripts/macos-bundle.sh debug` 重建 `target/Openterface.app`（11:06，13,246,096 B）。真机窗口观感仍待已授权摄像头权限的 `.app` 由用户确认。
 
+### 3.15 预览窗口按 Openterface_MacOS 布局重构（2026-12-21，macOS）
+
+- 参考 `Openterface_MacOS`（`ContentView.swift`、`Views/ToolBar/ToolbarContentView.swift`、`ToolBarComponents.swift`）重写 `preview_theme.rs` 与 `preview.rs` 的绘制层：
+  - 调色板由琥珀强调改为 macOS 风格中性灰 + 系统蓝：`BG_DEEP(10,10,11)`、`BG_PANEL(30,30,32)`、`BG_PANEL_ALT(23,23,25)`、`BG_ELEVATED(48,48,52)`、`BG_HOVER(64,64,68)`、`BORDER(58,58,62)`、`BORDER_STRONG(92,92,96)`、`TEXT(242,242,245)`、`TEXT_MUTED(168,168,174)`、`TEXT_FAINT(112,112,118)`、`ACCENT(10,132,255)`、`ACCENT_BRIGHT(74,158,255)`、`ON_ACCENT`、`SUCCESS(124,205,124)`、`WARNING(255,159,10)`、`DANGER(255,69,58)`；`install()` 圆角 6、`item_spacing (6,4)`、`button_padding (9,4)`、`interact_size (32,24)`、Body 12.5 / Button 12 / Small 10.5 / Monospace 10.5。
+  - 矢量图标 `IconKind { Display, DisplayWarning, Keyboard, Mouse, Speaker { muted }, Fullscreen, Info, Cable, Warning }` + `paint_icon(painter, rect, kind, color)`；新增 `icon()`、`icon_button()`、`two_line_info()`、`toggle_switch()`（30×16 药丸轨道，on 灰 / off 橙）、`truncate_mid()`；`brand()` 改为 22px 蓝色圆角块 + `Openterface`。
+  - `draw_status_bar` 改为单行工具栏：左侧 → 品牌、会话状态胶囊（hover 含设备/profile/selection/错误）、错误类别警告胶囊、Disconnected 时 `Retry`、多设备下拉（宽 176，捕获时禁用）、`Capture` 主按钮（捕获中为危险色胶囊 `Captured · F9 / Esc`）、鼠标模式 chip（Relative/Absolute）、fallback 警告胶囊；右侧（`Layout::right_to_left`，按 `right_space = ui.available_width()` 渐进显示）→ USB `toggle_switch`（Target/Host/USB，Host↔Target 切换）、音频喇叭 `icon_button`（开启绿 / 静音红）、全屏、诊断信息按钮；`>=305` 键盘/鼠标连接指示图标（连接绿 / 断开灰 / 缺相对模式橙）；`>=520` 串口两行块（端口基名 + `baud bps` / `closed`）；`>=370` 分辨率两行块（`WxH` + `Hz` / `no signal` + `HDMI`）。
+  - 音频弹出面板：`egui::Area`（Foreground，锚在喇叭按钮右下 +6px，宽 220，圆角 10 `BG_PANEL`），含标题 + 状态胶囊、Volume 滑块、Mute/Unmute、音量百分比、peak/underruns/reconnects 与音频错误；点面板外或 Esc 关闭，进入鼠标捕获时自动关闭。
+  - 原常显的两行诊断状态栏移入 `diagnostics_open` 可折叠栏（默认关闭），由工具栏 `Info` 按钮切换；字段与顺序保持（HDMI/串口/chip/firmware/video/audio/profile + frame/frames/format/input/device/selection/错误）。
+  - 视频区去掉 1px 边框；无画面时改为无卡片居中覆盖层（48px 图标 + 16pt 标题 + 12pt 副标题）；`Disconnected` 显示 `Device Disconnected` / `Reconnect your Openterface KVM device` + 居中蓝色 `Retry` 按钮（92×28）；`Reconnecting` 副标题带 `attempt n/max`。错误横幅与捕获提示胶囊配色随新调色板调整。
+  - 窗口标题改为 `Openterface KVM - <版本>`（`env!("CARGO_PKG_VERSION")`，与 macOS 应用一致）；新增 `PreviewInput::serial_baudrate()`、`PreviewSession::serial_port()/serial_baudrate()` 供工具栏串口块读取。
+- 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿；`cargo test --workspace` **331 passed / 0 failed**（新增 `truncate_mid_keeps_ends_within_limit`，`tint` 断言改为 ACCENT 40 alpha）；`scripts/macos-bundle.sh debug` 重建 `target/Openterface.app`（11:20，13,378,800 B）。非交互终端 TCC 摄像头权限仍为 `not-determined`（`--preview` 退出码 3），窗口观感与交互待用户以已授权 `.app` 执行 `open target/Openterface.app --args --preview` 确认。
+
+### 3.16 应用图标换成 macOS 版 AppIcon（2026-12-21，macOS）
+
+- 来源：`Openterface_MacOS/openterface/Assets.xcassets/AppIcon.appiconset`（`icon_v2_{16,32,64,128,256,512,1024}.png`，深青圆角方块 + 橙色狐猴与笔记本）。用 `iconutil -c icns` 从 10 项 `.iconset`（16/32/128/256/512 的 1x/2x，32/256/512 1x 与 2x 尺寸相同复用同图）打包为 `crates/app/assets/AppIcon.icns`（180,543 B），并保留 1024 源图 `crates/app/assets/AppIcon.png`（58,876 B）。
+- `scripts/macos-bundle.sh`：新增 `ICON_SRC="$ROOT/crates/app/assets/AppIcon.icns"`（缺失即报错退出），复制到 `target/Openterface.app/Contents/Resources/AppIcon.icns`；`Info.plist` 新增 `CFBundleIconFile = AppIcon` 与 `CFBundleIconName = AppIcon`；输出提示与脚本头注释补充 icon 行。
+- 验证：`bash -n scripts/macos-bundle.sh`、`scripts/macos-bundle.sh debug` 成功；`Contents/Resources/AppIcon.icns` 与源文件 sha1 一致（`da32d733…`）；`iconutil -c iconset` 往返解包含全部尺寸（16x16–512x512@2x，1024×1024 校验通过），提取图与 macOS 版一致；`plutil -p Info.plist` 显示两个 icon 键；`codesign --verify --deep --strict` 通过（ad-hoc 重签）。
+- 说明：图标只随 `.app` 生效（Finder/Dock/⌘Tab 由 bundle 图标决定）；直接 `cargo run -- --preview` 或运行裸二进制时 Dock 仍为默认可执行图标，这是 macOS 正常行为。若此前系统图标缓存未刷新，可 `touch target/Openterface.app` 或重新拷贝 `.app`。
+
+### 3.17 工具栏右侧两行信息块错位修复（2026-12-21，macOS）
+
+- 现象（用户实机截图）：分辨率块竖向逐字换行（`2/0/x/1/0/8/0/…`）并撑高工具栏盖住视频区；串口块折行并叠在左侧 `Relative` 芯片上，右侧图标与左侧之间出现大片空白。
+- 根因：`two_line_info()` 内部使用 `ui.horizontal` + `ui.vertical` + `ui.label`；该函数被放在 `Layout::right_to_left` 的工具栏右区中，egui 的 `horizontal_with_main_wrap_dyn` 在 `placer.prefer_right_to_left()` 时继承右到左布局并取 `available_size_before_wrap().x` 作为初始宽度，导致子区域宽度异常且标签被压到极窄后逐字折行；`allocate_exact_size` 的控件（`toggle_switch`、`icon_button`、`icon`、`divider`）不受影响。
+- 修复：`preview_theme::two_line_info()` 改为纯绘制实现——`painter().layout_no_wrap()` 生成 11pt 标题与 9.5pt 次行 galley（`Title`/副标题不再依赖 `RichText::strong`，原实现 `strong()` 只影响颜色，显式 `.color()` 后原本也不加粗），按 `icon 15 + gap 5 + max(标题, 次行宽度)` 计算精确尺寸并 `allocate_exact_size`，左侧居中绘制图标，右侧按 `(标题高 + 1 + 次行高)` 垂直居中绘制两行；无嵌套布局，在右到左布局中按精确宽度参与排布。
+- 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿；`cargo test --workspace` **331 passed / 0 failed**；`scripts/macos-bundle.sh debug` 重建 `target/Openterface.app`（11:25，含 `AppIcon.icns`）。仍需用户以已授权 `.app` 目视确认工具栏恢复单行、右侧分辨率/串口完整显示。
+
 ## 4. Spike 结论清单（P0 相关项）
 
 | 编号 | 待验证项 | 当前状态 | 结论 / 风险 / 替代方案 |

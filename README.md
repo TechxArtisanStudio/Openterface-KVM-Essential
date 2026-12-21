@@ -39,14 +39,14 @@ cargo run -p openterface-app -- --preview
 cargo run -p openterface-app -- --audio --duration-ms 1500
 cargo run -p openterface-app -- --audio --json --volume 50 --mute
 cargo run -p openterface-app -- --audio --device <audio-input-uid> --log /tmp/op_audio.log
-# 需要授权提示/系统设置授权时，构建 ad-hoc 签名 .app（Info.plist 含 NSCameraUsageDescription + NSMicrophoneUsageDescription）
+# 需要授权提示/系统设置授权时，构建 ad-hoc 签名 .app（Info.plist 含 NSCameraUsageDescription + NSMicrophoneUsageDescription，图标使用 macOS 版 AppIcon）
 scripts/macos-bundle.sh debug
 open target/Openterface.app --args --preview
 # 排查卡帧/无信号：把 AVFoundation 事件、每秒采集/上屏统计与帧指纹写入日志
 open target/Openterface.app --args --preview --log /tmp/op_preview.log
 # 预览窗口键鼠控制 target：F9 捕获/释放鼠标（相对模式锁定光标），Esc 释放捕获，F10/F11 全屏
-# 工具栏：会话状态/Retry、多设备选择、USB Host/Target 切换、全屏、鼠标捕获与 Relative/Absolute、音量/静音
-# 状态栏：HDMI 连接/分辨率、芯片/固件、串口/视频/音频状态、帧与输入统计；错误以横幅提示
+# 工具栏（单行，macOS 风格）：会话状态/Retry、多设备选择、Capture、鼠标模式；右侧音频弹出面板、全屏、诊断栏开关、Host/Target 开关、键鼠/串口/分辨率指示
+# 诊断栏默认折叠，点工具栏信息图标展开：HDMI、芯片/固件、串口/视频/音频、帧与输入统计；错误以横幅提示
 # 运行中拔插 USB/HDMI 由统一 1s 热插拔轮询 + 去抖自动重连并恢复视频/音频/控制
 # 多设备限制：按匹配设备列表 + AVFoundation 摄像头选择，未实现完整 Windows 端口链/多户唯一配对
 ```
