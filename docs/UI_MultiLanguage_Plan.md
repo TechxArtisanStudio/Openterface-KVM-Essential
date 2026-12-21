@@ -1,0 +1,201 @@
+# Openterface_Rust 界面多语言（UI i18n）方案计划
+
+> 目标：像 Openterface_QT 一样支持界面多语言——运行时切换语言、跟随系统语言、选择持久化，覆盖 `--preview` 全部用户可见文案，并提供中日韩/西里尔等字体回退。
+> 日期：2026-12-21　状态：方案定稿，待确认待决项后开始 Phase 0
+> 相关计划：[多语言键盘布局与粘贴适配计划](./Keyboard_Layout_Plan.md)（独立实施，可并行）
+
+---
+
+## 1. 现状与参考实现
+
+### 1.1 Rust 侧现状
+
+- UI 文案全部硬编码英文：集中在 [crates/app/src/preview.rs](../crates/app/src/preview.rs)（约 216 个字符串字面量：工具栏、状态栏、popover、提示、错误横幅、粘贴浮层），以及 [crates/app/src/preview_theme.rs](../crates/app/src/preview_theme.rs)、[crates/app/src/preview_input.rs](../crates/app/src/preview_input.rs)、[crates/app/src/preview_session.rs](../crates/app/src/preview_session.rs) 的错误/摘要字符串。
+- 状态枚举的 `label()`（`PipelineStatus`、`SessionState`、`ErrorClass`、`Generation`、`UsbMode`、`LoopbackStatus` 等）直接显示英文，日志/CLI/JSON 也复用同一 `label()`。
+- 仓库无任何 i18n 基础设施；设置 [crates/app/src/preview_settings.rs](../crates/app/src/preview_settings.rs) 仅有 `ch9329_baudrate`。
+- 字体：eframe 仅启用 `default_fonts`（Ubuntu-Light / emoji），**不含中日韩字形**，中文/日文/韩文 UI 会显示豆腐块。
+- CLI：[crates/app/src/main.rs](../crates/app/src/main.rs) 的 `HELP`、`--preview` 参数解析与 [crates/app/tests/cli.rs](../crates/app/tests/cli.rs)。
+
+### 1.2 Openterface_QT 参考模型
+
+- `../Openterface_QT/config/languages/openterface_*.ts/.qm`：13 种语言 —— `en/fr/de/da/ja/se/zh/es/it/ko/pt/ro/ru`。
+- 语言菜单用本族语显示名（English、Français、Deutsch、中文、日本語…），见 `ui/coordinator/menucoordinator.cpp`。
+- 运行时 `QTranslator` 热切换、`emit languageChanged()` 立即刷新界面，选择持久化到 `GlobalSetting`（`ui/languagemanager.cpp`）。
+- 工作流：`lupdate` 抽取 → 译者编辑 `.ts` → `lrelease` 编译 → qrc 打包（`docs/multi_language.md`）。
+- **许可证注意**：`Openterface_QT` 为 AGPL v3，本仓库为 MIT；`.ts` 译文不默认直接复制，Qt `.ts` 仅作术语参考重新翻译（除非项目所有者确认可重新授权）。
+
+### 1.3 技术约束
+
+- egui 是立即模式 UI，没有内置翻译框架；但运行时切换语言只需更换当前目录并在下一帧 `t()` 取值，天然即时生效。
+- epaint 不做复杂文字整形（阿拉伯/希伯来连写、印度语系），Qt 语言列表也不含这些界面语言；`ru` 等西里尔与 `zh/ja/ko` CJK 为点阵字形渲染可行。
+- Windows/macOS 系统字体可覆盖全部目标语言，无需把字体打进二进制（TTC 加载可行性在 Spike 验证）。
+
+---
+
+## 2. 范围与决策
+
+### 2.1 范围内
+
+1. 应用内 i18n 模块：嵌入式语言目录、运行时切换、逐键回退英文、占位符替换、系统语言探测。
+2. 全部 `--preview` 用户可见文案外置：静态标签/按钮/工具提示/popover/错误横幅/粘贴浮层/状态与错误类别的本地化显示。
+3. 多语言字体回退（CJK/西里尔）与长文案布局适配。
+4. 语言选择 UI、设置持久化、CLI `--language`、诊断日志记录当前语言。
+
+### 2.2 非目标
+
+- CLI 诊断输出、`--json`、`--log` 字段、`--help` 保持英文稳定接口（仅新增字段与参数说明）。
+- 底层错误原文（系统/后端返回的英文错误详情）不翻译，仅翻译外层模板/前缀。
+- 复杂文字整形/RTL 界面；安装器多语言；移动端。
+- 图形化翻译编辑工具（译者直接编辑 `locales/*.json`，配一致性测试与 README 说明）。
+
+### 2.3 关键设计决策
+
+| 编号 | 决策 | 说明 |
+|---|---|---|
+| I1 | 应用内轻量 i18n 模块，不加翻译框架依赖 | 新 `crates/app/src/i18n.rs` + `crates/app/locales/<lang>.json`（`include_str!` 嵌入），API `t(key)` / `tf(key, &[("name", value)])`；复用已有 `serde_json`。 |
+| I2 | 英文为 key 基线，逐键回退 | `en.json` 为全部 key 的唯一来源；其他语言缺键或空值回退英文，避免局部翻译出现空白。 |
+| I3 | 语言代码对齐 Qt，规范化 BCP-47 | 支持 13 种：`en, zh, ja, ko, de, fr, es, it, pt, ru, da, sv, ro`；Qt 的 `se` 接受为 `sv` 别名并在内部归一化。 |
+| I4 | 状态枚举 `label()` 保持英文 | 在应用层新增本地化映射函数（如 `session_state_text(i18n, state)`），不改各 crate 的 `.label()`，保证日志/测试/JSON 稳定。 |
+| I5 | 字体从系统加载回退 | 新 `crates/app/src/preview_fonts.rs` 在 `FontDefinitions` 比例字族末尾追加平台候选（Windows：`msyh.ttc`、`YuGothM.ttc`、`malgun.ttf`；macOS：`PingFang.ttc`、`Hiragino Sans GB.ttc`、`AppleSDGothicNeo.ttc`），缺失跳过并写诊断日志；不打包字体进二进制。 |
+| I6 | 设置与 CLI 优先级 | `PreviewSettings` 新增 `ui_language: Option<String>`（旧设置文件兼容）；优先级：CLI `--language` > 设置文件 > 系统语言 > `en`；非法值 sanitize 回默认并告警。`--language auto` 表示跟随系统并持久化为自动。 |
+| I7 | key 命名分层 | `toolbar.*`、`popup.audio.*`、`popup.serial.*`、`popup.language.*`、`status.*`、`state.session.*`、`error.*`、`paste.*`、`layout.*` 等，便于检索与扫描校验。 |
+
+---
+
+## 3. 文件改动清单
+
+### 3.1 新增
+
+- `crates/app/src/i18n.rs`：`Language` 列表与显示名、嵌入目录加载、`Catalog`/`t`/`tf`、回退、系统语言探测、key 扫描与一致性测试。
+- `crates/app/locales/en.json`、`zh.json`（Phase 1）；后续按阶段补齐其余 11 个 JSON。
+- `crates/app/src/preview_fonts.rs`：平台字体回退加载与诊断。
+
+### 3.2 修改
+
+- `crates/app/src/preview_settings.rs`：新增 `ui_language`、sanitize、测试。
+- `crates/app/src/preview.rs`：`PreviewApp` 持有 `i18n`；全部静态/动态 UI 文案替换为 `t`/`tf`；新增语言选择 UI；`summary()`/`log_fields()` 追加 `ui_language=<code>`。
+- `crates/app/src/preview_theme.rs`、`preview_input.rs`、`preview_session.rs`、`clipboard.rs`：用户可见文案外置（错误前缀/摘要保留底层英文详情）。
+- `crates/app/src/main.rs`：`--language <auto|code>` 解析/校验/帮助与模块注册。
+- `crates/app/tests/cli.rs`：新参数帮助与用法错误用例。
+- `README.md`：语言列表、贡献翻译说明、限制；`docs/Openterface_Rust_Plan.md` 进度备注。
+
+---
+
+## 4. 分阶段计划
+
+### Phase 0 — 预研 Spike
+
+**目标**：消除字体加载与系统语言探测两个不确定性。
+
+- [ ] **0A 字体渲染 Spike**：在 egui 中加载系统字体回退，在 Windows 与 macOS 截图验证中文/日文/韩文/俄文/德文/法文渲染与工具栏不溢出；确认 `PingFang.ttc` / `msyh.ttc` / `YuGothM.ttc` / `malgun.ttf` 路径与 egui 加载 TTC 是否可行（不可行则改用 TTF 候选或内置 Noto Sans SC 子集方案并评估体积）。
+- [ ] **0B 系统语言探测选型**：验证小依赖 `sys-locale`（推荐）或现有 `windows` crate + macOS 环境变量/原生的取值方式；覆盖 Windows GUI 启动、macOS Finder 启动、环境变量覆盖（`LANG`/`LC_ALL`）与 `en-US`→`en`、`zh-CN`/`zh-Hans`→`zh`、`sv-SE`→`sv` 归一化规则。
+- [ ] **0C 文案清点**：列出 `preview.rs` 及周边所有用户可见字符串、动态格式串与状态枚举显示点，确定 key 清单（同时识别哪些属于诊断/日志保持英文）。
+
+**验收标准**：字体方案与依赖选择确定并写入本文档「调研结论」；双平台渲染截图归档；key 清单初稿完成。
+
+---
+
+### Phase 1 — i18n 基础设施、字体与 en/zh 全量迁移
+
+**目标**：建立 i18n 机制与字体回退，完成全部 `--preview` 静态文案外置，先用英文 + 简体中文验证链路与长文案布局。
+
+**代码改动**
+- [ ] `i18n.rs`：13 种 `Language { code, native_name }`；`se`→`sv` 别名；嵌入加载 `locales/<code>.json`；`t(key)`、`tf(key, args)`（`{name}` 占位符）；缺键回退 `en`；系统语言探测与归一化。
+- [ ] `preview_fonts.rs`：按 Phase 0A 结论接入 `PreviewApp::new`，失败/缺失降级默认字体并写日志。
+- [ ] `preview_settings.rs`：新增 `ui_language: Option<String>`；非法代码/未知值 sanitize；旧文件兼容。
+- [ ] `main.rs`：`--language <auto|code>`（仅 `--preview` 有效；非法/缺值退出码 2 并列出支持代码）；`HELP` 更新。
+- [ ] `preview.rs`：工具栏、串口/音频 popover、状态栏标签、按钮、工具提示、粘贴浮层等**静态文案**全部改 `self.t(...)`/`tf(...)`；新增语言选择 UI（本族语显示名，切换即时重绘并保存设置）；`summary()`/`log_fields()` 追加 `ui_language=`。
+- [ ] `locales/en.json`（key 基线）与 `locales/zh.json`（完整覆盖）。
+
+**测试**
+- [ ] 单元：加载、缺键回退、占位符替换、`se`→`sv`、未知语言回退、系统语言字符串归一化。
+- [ ] 目录一致性：所有 locale key ⊆ `en.json`；非英文可缺（回退），但 `zh.json` 必须完整；无空值；占位符集合与英文一致。
+- [ ] 源码扫描：读取 `crates/app/src/*.rs` 中 `t("...")`/`tf("...")` 字面量，断言全部存在于 `en.json`（防止漏 key / 拼写错误）。
+- [ ] 设置单测：`ui_language` 往返、旧 JSON 兼容、非法值 sanitize。
+- [ ] CLI 测试：`--help` 包含 `--language`；非法/缺值/与非 `--preview` 组合退出码 2。
+- [ ] 手动：Windows/macOS 下 en/zh 全界面走查（工具栏、各 popover、错误横幅、粘贴浮层），无豆腐块、无截断，切换即时生效且重启保持。
+
+**验收标准**：`--preview` 不再存在硬编码用户可见英文（日志/诊断除外）；en/zh 显示完整；`cargo test --workspace`、fmt、clippy 全绿。
+
+---
+
+### Phase 2 — 动态文案与状态标签本地化
+
+**目标**：随状态变化的文案与跨 crate 枚举 `label()` 纳入本地化，日志/CLI 输出不变。
+
+**代码改动**
+- [ ] `preview.rs`：格式化文案改 `tf`（连接状态、`error_banner_lines`、HDMI/分辨率/帧率/视频/音频/输入统计提示、粘贴进度与跳过提示、USB Host/Target 切换提示、popover 标题与提示、重试/错误分类提示）。
+- [ ] 枚举显示映射：应用层新增 `session_state_text`、`error_class_text`、`pipeline_status_text`、`generation_text`、`usb_mode_text`、`loopback_status_text` 等函数，key 如 `state.session.ready`、`state.error.transient`；各 crate `.label()` 保持英文。
+- [ ] `clipboard.rs`/`preview_input.rs`/`preview_session.rs`：面向用户的错误前缀/摘要改 key 模板，底层英文错误原文作为 `{detail}` 保留。
+- [ ] 确认 `--log` 行字段与 `--json` 输出保持英文与既有字段顺序（新字段追加末尾）。
+
+**测试**
+- [ ] 枚举穷举 key 覆盖：每个状态/错误类取值在 `en.json` 有 key、`zh.json` 有译文（穷举状态转换表）。
+- [ ] 渲染单测：用测试 `Catalog` 断言错误横幅、粘贴进度、输入摘要的本地化输出与占位符替换结果。
+- [ ] 回归：现有 `preview.rs`/`preview_input.rs`/`tests/cli.rs` 对日志字段与错误前缀的断言不因翻译改动失败。
+
+**验收标准**：切换语言后状态栏/错误横幅/提示/粘贴浮层全部随语言变化；日志/JSON 无变化。
+
+---
+
+### Phase 3 — 补齐其余 11 种语言与总验收
+
+**目标**：交付与 Qt 对齐的 13 种语言，完成长文案适配、双平台走查与文档。
+
+**代码改动**
+- [ ] 补齐 `de/fr/es/it/pt/ru/ja/ko/da/sv/ro` 目录（以 Qt `.ts` 为术语参考重新翻译，除非许可确认可直接复用）；相关 key（如键盘布局与语言显示名）同步补齐。
+- [ ] 长文案适配：德语/俄语长标签在窄工具栏与 220px popover 内的截断/换行处理（精简译文、tooltip 承载长文本或布局微调，不改既定交互）。
+- [ ] `README.md` 增加语言列表与新增语言步骤；`docs/Openterface_Rust_Plan.md` 更新多语言 UI 状态与限制。
+
+**测试与验收**
+- [ ] 全部语言目录一致性与源码 key 扫描通过。
+- [ ] `cargo test --workspace`、`cargo fmt --check`、`cargo clippy` 全绿。
+- [ ] 手动截图矩阵：13 种语言 × Windows/macOS 关键界面（工具栏、音频/串口/语言/布局 popover、错误横幅、粘贴浮层）。
+- [ ] 完成标准：13 语言无重启切换并持久化；跟随系统语言生效；旧设置文件兼容；英文日志/CLI/JSON 无回归。
+
+---
+
+## 5. 测试矩阵（累计）
+
+| 层级 | 对象 | 关键用例 | 执行环境 |
+|---|---|---|---|
+| 单元 | `i18n.rs` | 加载、回退、占位符、别名、系统探测、一致性、源码 key 扫描 | 所有平台 |
+| 单元 | `preview_settings.rs` | `ui_language` 往返、旧文件兼容、非法值 sanitize | 所有平台 |
+| 集成 | `tests/cli.rs` | `--language` 帮助、非法/缺值/组合退出码 2 | macOS/Windows |
+| 单元 | `preview.rs` 辅助 | 枚举状态穷举 key、错误横幅/粘贴进度本地化渲染 | macOS/Windows |
+| 手动 | UI 走查 | 13 语言截图、字体渲染、长文案溢出、运行时切换持久化 | Windows/macOS |
+
+---
+
+## 6. 风险与缓解
+
+| 风险 | 影响 | 缓解 |
+|---|---|---|
+| 系统字体路径/格式差异（TTC、缺字体） | CJK 显示豆腐块 | Phase 0A 双平台验证；候选列表逐个尝试；失败日志；必要时内置 Noto Sans SC 子集（评估体积） |
+| 译文漂移/漏 key/占位符不一致 | 缺文案或格式错乱 | 源码 key 扫描 + key/占位符一致性测试作为 CI 门禁 |
+| 长译文撑破工具栏/popover | 截断、重叠 | 译文精简、tooltip 承载长文本、Phase 3 截图走查 |
+| Qt `.ts` 许可证（AGPL vs MIT） | 合规风险 | 默认参考重译，不直接复制；待确认项确认后可调整 |
+| 误翻日志/CLI/状态 `label()` | 破坏测试与机器可读接口 | `label()` 与日志保持英文，仅应用层增加本地化映射并加回归断言 |
+| 复杂文字（阿拉伯/印地语） | epaint 不整形 | 明确列为非目标；语言清单对齐 Qt（不含这些语言） |
+
+---
+
+## 7. 进展与调研结论
+
+### 调研结论（Phase 0 回填）
+
+- 0A 字体渲染：_待填写_
+- 0B 系统语言探测：_待填写_
+- 0C 文案清单：_待填写_
+
+### 进展记录
+
+- 2026-12-21：方案从合并版拆分为独立计划（界面多语言）。
+
+---
+
+## 8. 待确认事项
+
+1. **DT1 译文许可**：Qt `.ts` 译文是否可重新授权进 MIT 仓库，还是仅作参考重新翻译（默认后者）？
+2. **DT2 语言范围**：是否按「先 en + zh，再补 11 种」推进；是否需要区分繁体中文（Qt 仅 `zh`）？
+3. **DT3 依赖**：系统语言探测是否接受小依赖 `sys-locale`，还是仅用现有 `windows` crate + macOS 原生/环境变量实现？
