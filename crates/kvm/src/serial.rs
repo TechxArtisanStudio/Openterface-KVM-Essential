@@ -31,6 +31,8 @@ const RESP_GET_INFO: u8 = 0x81;
 const RESP_GET_PARA_CFG: u8 = 0x88;
 const RESP_SET_PARA_CFG: u8 = 0x89;
 const RESP_USB_SWITCH: u8 = 0x97;
+/// CH9329 `CMD_RESET` acknowledgement (`0x0F | 0x80`).
+pub const RESP_RESET: u8 = 0x8F;
 
 const BAUDRATE_LOW: u32 = 9600;
 const BAUDRATE_HIGH: u32 = 115200;
@@ -52,6 +54,11 @@ const USB_SWITCH_RESPONSE_SIZE: usize = 7;
 const SET_PARA_CFG_FLASH_DELAY: Duration = Duration::from_millis(50);
 /// Let the 6-byte `CMD_RESET` frame leave the UART before closing the port.
 const RESET_TX_SETTLE_DELAY: Duration = Duration::from_millis(20);
+/// Time for the CH9329 to reboot after a standalone `CMD_RESET`.
+const RESET_SETTLE_DELAY: Duration = Duration::from_millis(150);
+/// `GET_INFO` verification poll attempts after a standalone reset.
+const RESET_VERIFY_ATTEMPTS: usize = 4;
+const RESET_VERIFY_DELAY: Duration = Duration::from_millis(150);
 const SET_PARA_ATTEMPTS: usize = 2;
 const REOPEN_ATTEMPTS: usize = 10;
 const REOPEN_RETRY_DELAY: Duration = Duration::from_millis(80);
@@ -559,6 +566,49 @@ impl SerialSession {
         })
     }
 
+    /// Send the CH9329 software reset (`CMD_RESET`, `0x0F`) and wait until
+    /// the chip answers `GET_INFO` again.
+    ///
+    /// This recovers a CH9329 whose HID output has stopped responding. The
+    /// reset acknowledgement (`0x8F`) is not required because a wedged chip
+    /// may not reply to it; the post-reset `GET_INFO` poll is authoritative.
+    /// CH32V208 uses the firmware `0x31` system reset during transport open
+    /// instead, so this command is rejected for it.
+    pub fn reset(&mut self) -> Result<(), SerialError> {
+        if self.chip != SerialChipKind::Ch9329 {
+            return Err(SerialError::Unsupported(format!(
+                "serial reset requires CH9329 (detected {})",
+                self.chip.label()
+            )));
+        }
+        if !self.is_open() {
+            return Err(SerialError::NotOpen);
+        }
+        self.parser = StreamParser::new();
+        self.write(&CMD_RESET)?;
+        // Let the chip reboot; any `0x8F` reply is skipped by the GET_INFO
+        // waiter below.
+        std::thread::sleep(RESET_SETTLE_DELAY);
+        let mut last_error = SerialError::Timeout;
+        for attempt in 0..RESET_VERIFY_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(RESET_VERIFY_DELAY);
+            }
+            self.parser = StreamParser::new();
+            match self.get_info() {
+                Ok(info) => {
+                    self.info = Some(info);
+                    return Ok(());
+                }
+                Err(error @ (SerialError::Timeout | SerialError::Protocol(_))) => {
+                    last_error = error;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error)
+    }
+
     /// Switch the CH9329 baudrate via `SET_PARA_CFG` + `CMD_RESET`, then
     /// reopen the transport at `target` and verify with `GET_PARA_CFG`.
     ///
@@ -750,6 +800,7 @@ mod tests {
         assert_eq!(CMD_GET_INFO[3], 0x01);
         assert_eq!(CMD_GET_PARA_CFG[3], 0x08);
         assert_eq!(CMD_RESET[3], 0x0F);
+        assert_eq!(RESP_RESET, 0x0F | 0x80);
     }
 
     #[test]

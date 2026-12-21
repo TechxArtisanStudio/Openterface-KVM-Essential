@@ -534,6 +534,36 @@ impl HostInput {
         Ok(baudrate)
     }
 
+    /// Send the CH9329 software reset (`CMD_RESET`) and resynchronize target
+    /// input state.
+    ///
+    /// Recovers a CH9329 whose HID output stopped responding: the session
+    /// writes `CMD_RESET` and verifies the chip answers `GET_INFO` again. All
+    /// keys/buttons are released afterwards because the chip reboot drops its
+    /// previous HID report state.
+    pub fn reset_serial(&mut self) -> Result<(), String> {
+        self.cancel_paste();
+        {
+            let session = self
+                .serial
+                .as_mut()
+                .ok_or_else(|| "serial session is not open".to_string())?;
+            if session.chip() != SerialChipKind::Ch9329 {
+                return Err("serial reset is only supported on CH9329".to_string());
+            }
+            session.reset().map_err(|error| error.to_string())?;
+        }
+        self.serial_error = None;
+        self.send_error = None;
+        if let Ok(packets) = self.router.release_all() {
+            let _ = self.emit(packets);
+        }
+        self.router.set_mode(self.capture.state().mouse_mode);
+        self.wheel.reset();
+        self.last_viewport = None;
+        Ok(())
+    }
+
     /// Progress of an active Host Paste job, if any.
     pub fn paste_progress(&self) -> Option<PasteProgress> {
         self.paste.as_ref().map(PasteJob::progress)
@@ -1144,6 +1174,13 @@ mod tests {
 
     use openterface_core::input::modifiers;
     use openterface_input::{InputPacket, MouseMode};
+
+    /// Serializes tests that replace the process-wide Core mock backends.
+    static BACKEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_backends() -> std::sync::MutexGuard<'static, ()> {
+        BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn key_event(key: egui::Key, physical: Option<egui::Key>, pressed: bool) -> egui::Event {
         egui::Event::Key {
@@ -2039,6 +2076,7 @@ mod tests {
         use openterface_core::mock::{MockHidBackend, MockSerialBackend};
         use openterface_core::DeviceInfo;
 
+        let _backends = lock_backends();
         let serial = MockSerialBackend::new();
         let state = serial.state();
         state.lock().unwrap().device_baudrate = Some(115200);
@@ -2641,5 +2679,94 @@ mod tests {
         assert!(keyboard_bytes(&packets[0])[7..13].iter().all(|b| *b == 0));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_serial_recovers_wedged_ch9329() {
+        use openterface_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_core::DeviceInfo;
+
+        let _backends = lock_backends();
+        let serial = MockSerialBackend::new();
+        let state = serial.state();
+        {
+            let mut state = state.lock().unwrap();
+            state.device_baudrate = Some(115200);
+            state.target_connected = true;
+        }
+        let _registration = openterface_core::register_backends(MockHidBackend::new(), serial)
+            .expect("register mock backends");
+        let mut device = DeviceInfo::new();
+        device
+            .set_vendor_product(0x1A86, 0x7523)
+            .set_serial_path("mock://serial")
+            .set_profile_id("mock")
+            .set_interface_flags(openterface_core::interface::SERIAL)
+            .set_default_baudrate(115200);
+
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        assert_eq!(
+            host.reset_serial(),
+            Err("serial session is not open".to_string())
+        );
+
+        let session = SerialSession::open(&device).expect("open mock ch9329 session");
+        host.serial = Some(session);
+        {
+            let mut state = state.lock().unwrap();
+            state.pending_response.clear();
+            state.unresponsive = true;
+        }
+        let writes_before = state.lock().unwrap().writes.len();
+        let bytes_before = state.lock().unwrap().written.len();
+
+        host.reset_serial().expect("reset recovers wedged ch9329");
+        assert!(host.connected());
+        {
+            let state = state.lock().unwrap();
+            assert!(!state.unresponsive, "CMD_RESET un-wedges the chip");
+            assert!(state.writes[writes_before..]
+                .iter()
+                .any(|write| write == &openterface_kvm::serial::CMD_RESET.to_vec()));
+        }
+        // Reset resynchronizes target input with a full release.
+        let written = state.lock().unwrap().written.clone();
+        let frames = split_serial_frames(&written[bytes_before..]);
+        assert!(frames
+            .iter()
+            .any(|frame| frame.len() >= 4 && frame[3] == 0x0F));
+        assert!(
+            frames.iter().any(|frame| frame[3] == 0x02),
+            "keyboard release"
+        );
+        assert!(host.reset_serial().is_ok(), "link stays usable after reset");
+    }
+
+    #[test]
+    fn reset_serial_rejects_ch32v208() {
+        use openterface_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_core::DeviceInfo;
+
+        let _backends = lock_backends();
+        let serial = MockSerialBackend::new();
+        let state = serial.state();
+        state.lock().unwrap().device_baudrate = Some(115200);
+        let _registration = openterface_core::register_backends(MockHidBackend::new(), serial)
+            .expect("register mock backends");
+        let mut device = DeviceInfo::new();
+        device
+            .set_vendor_product(0x1A86, 0xFE0C)
+            .set_serial_path("mock://serial")
+            .set_profile_id("mock")
+            .set_interface_flags(openterface_core::interface::SERIAL)
+            .set_default_baudrate(9600);
+
+        let session = SerialSession::open(&device).expect("open mock ch32v208 session");
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        host.serial = Some(session);
+        assert_eq!(
+            host.reset_serial(),
+            Err("serial reset is only supported on CH9329".to_string())
+        );
     }
 }

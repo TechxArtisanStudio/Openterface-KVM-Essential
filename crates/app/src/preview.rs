@@ -267,6 +267,7 @@ fn localize_error(catalog: &Catalog, error: &str) -> String {
         "clipboard is empty" => Some("error.clipboard_empty"),
         "clipboard text is empty" => Some("error.clipboard_text_empty"),
         "baudrate selection is only supported on CH9329" => Some("error.baudrate_ch9329_only"),
+        "serial reset is only supported on CH9329" => Some("error.serial_reset_ch9329_only"),
         "no matched Openterface serial device" => Some("error.no_serial_device"),
         "no serial port device found" => Some("error.no_serial_port"),
         "matched device has no serial node" => Some("error.no_serial_node"),
@@ -498,6 +499,7 @@ struct PreviewApp {
     serial_popup_anchor: Option<egui::Pos2>,
     settings: PreviewSettings,
     serial_baud_error: Option<String>,
+    serial_reset_error: Option<String>,
     paste_error: Option<String>,
     notice: Option<(String, Instant)>,
     paste_overlay_rect: Option<egui::Rect>,
@@ -654,6 +656,7 @@ impl PreviewApp {
             serial_popup_anchor: None,
             settings,
             serial_baud_error: None,
+            serial_reset_error: None,
             paste_error: None,
             notice: None,
             paste_overlay_rect: None,
@@ -1109,6 +1112,10 @@ impl PreviewApp {
             let detail = localize_error(&self.i18n, error);
             lines.push(self.tf("banner.serial_baudrate", &[("error", &detail)]));
         }
+        if let Some(error) = &self.serial_reset_error {
+            let detail = localize_error(&self.i18n, error);
+            lines.push(self.tf("banner.serial_reset", &[("error", &detail)]));
+        }
         if let Some(error) = &self.paste_error {
             let detail = localize_error(&self.i18n, error);
             lines.push(self.tf("banner.paste", &[("error", &detail)]));
@@ -1125,6 +1132,7 @@ impl PreviewApp {
         self.usb_mode_polled = false;
         self.device_select_error = None;
         self.serial_baud_error = None;
+        self.serial_reset_error = None;
         self.paste_error = None;
         self.notice = None;
         self.audio_stats = None;
@@ -1135,6 +1143,7 @@ impl PreviewApp {
         self.usb_mode_polled = false;
         self.device_select_error = None;
         self.serial_baud_error = None;
+        self.serial_reset_error = None;
         self.paste_error = None;
         self.notice = None;
         self.texture = None;
@@ -1207,6 +1216,7 @@ impl PreviewApp {
             self.session.backend().serial_port().map(str::to_string);
         let serial_baudrate: Option<u32> = self.session.backend().serial_baudrate();
         let serial_baud_error = self.serial_baud_error.clone();
+        let serial_reset_error = self.serial_reset_error.clone();
         let is_ch9329 = self.session.backend().is_ch9329();
         let paste_progress = self.session.backend().input().paste_progress();
         let pasting = paste_progress.is_some();
@@ -1312,6 +1322,7 @@ impl PreviewApp {
         let mut request_retry = false;
         let mut requested_device: Option<String> = None;
         let mut requested_baudrate: Option<u32> = None;
+        let mut request_reset_serial = false;
         let mut requested_usb_mode: Option<UsbMode> = None;
         let mut request_toggle_diagnostics = false;
         let mut request_paste = false;
@@ -2145,7 +2156,38 @@ impl PreviewApp {
                                         }
                                     }
                                 });
+                                ui.add_space(8.0);
+                                ui.add_enabled_ui(
+                                    serial_open && serial_baudrate.is_some() && !capturing,
+                                    |ui| {
+                                        let width = ui.available_width();
+                                        let button = egui::Button::new(
+                                            egui::RichText::new(self.t("popup.serial.reset"))
+                                                .size(11.5)
+                                                .color(palette::TEXT),
+                                        )
+                                        .fill(palette::BG_ELEVATED)
+                                        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_STRONG))
+                                        .corner_radius(6);
+                                        let response = ui
+                                            .add_sized([width, 26.0], button)
+                                            .on_hover_text(self.t("popup.serial.reset_tip"));
+                                        if response.clicked() {
+                                            request_reset_serial = true;
+                                        }
+                                    },
+                                );
                                 if let Some(error) = &serial_baud_error {
+                                    ui.add_space(4.0);
+                                    let detail = localize_error(&self.i18n, error);
+                                    let text = self.tf("popup.serial.error", &[("error", &detail)]);
+                                    ui.label(
+                                        egui::RichText::new(text)
+                                            .size(10.5)
+                                            .color(palette::WARNING),
+                                    );
+                                }
+                                if let Some(error) = &serial_reset_error {
                                     ui.add_space(4.0);
                                     let detail = localize_error(&self.i18n, error);
                                     let text = self.tf("popup.serial.error", &[("error", &detail)]);
@@ -2599,6 +2641,7 @@ impl PreviewApp {
             match self.session.backend_mut().set_serial_baudrate(baudrate) {
                 Ok(actual) => {
                     self.serial_baud_error = None;
+                    self.serial_reset_error = None;
                     self.settings.ch9329_baudrate = Some(actual);
                     if let Err(error) = self.settings.save() {
                         self.log
@@ -2613,6 +2656,28 @@ impl PreviewApp {
                     self.log.line(&format!(
                         "serial baudrate change failed target={baudrate} error={error}"
                     ));
+                }
+            }
+        }
+        if request_reset_serial {
+            self.session
+                .backend_mut()
+                .input_mut()
+                .suppress_next_pointer_frame();
+            match self.session.backend_mut().reset_serial() {
+                Ok(()) => {
+                    self.serial_reset_error = None;
+                    self.serial_baud_error = None;
+                    self.notice = Some((
+                        self.t("serial.reset_done").to_string(),
+                        Instant::now() + Duration::from_millis(1800),
+                    ));
+                    self.log.line("serial reset chip=CH9329 ok");
+                }
+                Err(error) => {
+                    self.serial_reset_error = Some(error.clone());
+                    self.log
+                        .line(&format!("serial reset failed chip=CH9329 error={error}"));
                 }
             }
         }

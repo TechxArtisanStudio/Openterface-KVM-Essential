@@ -196,6 +196,9 @@ pub struct MockSerialState {
     pub indicators: u8,
     /// Firmware version byte reported by `GET_INFO`.
     pub info_version: u8,
+    /// When true, frames other than `CMD_RESET` are ignored with no reply,
+    /// simulating a wedged CH9329 whose HID output stopped responding.
+    pub unresponsive: bool,
 }
 
 impl Default for MockSerialState {
@@ -216,6 +219,7 @@ impl Default for MockSerialState {
             target_connected: false,
             indicators: 0,
             info_version: 0x01,
+            unresponsive: false,
         }
     }
 }
@@ -262,6 +266,9 @@ fn mock_push_frame(state: &mut MockSerialState, cmd: u8, payload: &[u8]) {
 
 fn mock_handle_frame(state: &mut MockSerialState, frame: &[u8]) {
     let cmd = frame[3];
+    if state.unresponsive && cmd != CMD_RESET {
+        return;
+    }
     let payload_len = frame[4] as usize;
     let payload = &frame[5..5 + payload_len];
     match cmd {
@@ -301,6 +308,9 @@ fn mock_handle_frame(state: &mut MockSerialState, frame: &[u8]) {
             }
         }
         CMD_RESET => {
+            // A wedged chip still accepts `CMD_RESET` and resumes replying.
+            state.unresponsive = false;
+            state.pending_response.clear();
             mock_push_frame(state, RESP_RESET, &[0x00]);
             if let Some(baudrate) = state.configured_baudrate.take() {
                 state.device_baudrate = Some(baudrate);

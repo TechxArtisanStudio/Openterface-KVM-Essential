@@ -413,3 +413,79 @@ fn ch32v208_usb_switch_skips_input_ack_frames() {
     );
     session.close().expect("close");
 }
+
+#[test]
+fn ch9329_reset_recovers_unresponsive_chip() {
+    let _guard = lock_registry();
+
+    let serial = MockSerialBackend::new();
+    let state = serial.state();
+    {
+        let mut state = state.lock().unwrap();
+        state.device_baudrate = Some(CH9329_BAUDRATE_HIGH);
+        state.target_connected = true;
+    }
+    let _registration =
+        register_backends(MockHidBackend::new(), serial.clone()).expect("register backends");
+
+    let device = serial_device(0x1A86, 0x7523, CH9329_BAUDRATE_HIGH);
+    let mut session = SerialSession::open(&device).expect("open ch9329");
+    assert_eq!(session.chip(), SerialChipKind::Ch9329);
+
+    // Simulate a wedged CH9329: commands except CMD_RESET are ignored.
+    {
+        let mut state = state.lock().unwrap();
+        state.pending_response.clear();
+        state.unresponsive = true;
+    }
+    assert!(matches!(session.get_info(), Err(SerialError::Timeout)));
+    let writes_before = state.lock().unwrap().writes.len();
+
+    session.reset().expect("CMD_RESET recovers the chip");
+    {
+        let state = state.lock().unwrap();
+        assert!(!state.unresponsive);
+        assert!(state.writes[writes_before..]
+            .iter()
+            .any(|write| write == &CMD_RESET.to_vec()));
+    }
+    assert!(session.is_open());
+    assert!(session.info().is_some(), "reset refreshes GET_INFO state");
+    let info = session.get_info().expect("chip answers after reset");
+    assert!(info.target_connected);
+
+    session.close().expect("close");
+    assert_eq!(session.reset(), Err(SerialError::NotOpen));
+}
+
+#[test]
+fn reset_is_rejected_for_ch32v208_and_times_out_when_silent() {
+    let _guard = lock_registry();
+
+    let serial = MockSerialBackend::new();
+    let state = serial.state();
+    state.lock().unwrap().device_baudrate = Some(CH9329_BAUDRATE_HIGH);
+    let _registration =
+        register_backends(MockHidBackend::new(), serial.clone()).expect("register backends");
+
+    let device = serial_device(0x1A86, 0x7523, CH9329_BAUDRATE_HIGH);
+    let mut session = SerialSession::open(&device).expect("open ch9329");
+    // Line-rate mismatch makes the mock ignore every frame, so the post-reset
+    // GET_INFO verification exhausts its retries.
+    state.lock().unwrap().device_baudrate = Some(CH9329_BAUDRATE_LOW);
+    assert_eq!(session.reset(), Err(SerialError::Timeout));
+    session.close().expect("close");
+    drop(_registration);
+
+    let ch32_serial = MockSerialBackend::new();
+    ch32_serial.state().lock().unwrap().device_baudrate = Some(115200);
+    let _registration =
+        register_backends(MockHidBackend::new(), ch32_serial).expect("register backends");
+    let ch32 = serial_device(0x1A86, 0xFE0C, 9600);
+    let mut ch32_session = SerialSession::open(&ch32).expect("open ch32v208");
+    assert!(matches!(
+        ch32_session.reset(),
+        Err(SerialError::Unsupported(_))
+    ));
+    ch32_session.close().expect("close");
+}

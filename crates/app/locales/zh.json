@@ -89,6 +89,8 @@
   "popup.serial.baud_rate": "波特率",
   "popup.serial.baud_recommended": "{baudrate} bps（推荐）",
   "popup.serial.error": "串口：{error}",
+  "popup.serial.reset": "重置 CH9329",
+  "popup.serial.reset_tip": "向 CH9329 发送 CMD_RESET 并验证其重新应答（用于恢复无响应状态）",
   "popup.language.title": "语言",
   "popup.language.follow_system": "跟随系统（{language}）",
   "diagnostics.hdmi": "HDMI {width}x{height} · {fps} fps",
@@ -133,6 +135,7 @@
   "banner.input": "输入：{error}",
   "banner.device": "设备：{error}",
   "banner.serial_baudrate": "串口波特率：{error}",
+  "banner.serial_reset": "串口重置：{error}",
   "banner.paste": "粘贴：{error}",
   "error.device_disconnected": "设备已断开",
   "error.session_stopped": "会话已停止",
@@ -151,6 +154,7 @@
   "error.clipboard_no_ascii": "剪贴板中没有可键入的 ASCII 字符（已跳过 {skipped} 个）",
   "error.unsupported_baudrate": "不支持的 CH9329 波特率 {baudrate}",
   "error.baudrate_ch9329_only": "仅 CH9329 支持波特率选择",
+  "error.serial_reset_ch9329_only": "仅 CH9329 支持串口重置",
   "error.send_failed": "输入发送失败：{error}",
   "error.no_serial_device": "未找到匹配的 Openterface 串口设备",
   "error.no_serial_port": "未找到串口设备",
@@ -177,5 +181,6 @@
   "popup.serial.layout": "布局",
   "diagnostics.layout": "布局",
   "paste.layout": "布局：{name}（{id}）",
-  "layout.switched": "键盘布局：{name}（{id}）"
+  "layout.switched": "键盘布局：{name}（{id}）",
+  "serial.reset_done": "CH9329 已重置"
 }

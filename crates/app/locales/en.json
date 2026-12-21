@@ -89,6 +89,8 @@
   "popup.serial.baud_rate": "Baud rate",
   "popup.serial.baud_recommended": "{baudrate} bps (recommended)",
   "popup.serial.error": "serial: {error}",
+  "popup.serial.reset": "Reset CH9329",
+  "popup.serial.reset_tip": "Send CMD_RESET to the CH9329 and verify it answers again (recovers an unresponsive chip)",
   "popup.language.title": "Language",
   "popup.language.follow_system": "Follow system ({language})",
   "diagnostics.hdmi": "HDMI {width}x{height} · {fps} fps",
@@ -133,6 +135,7 @@
   "banner.input": "Input: {error}",
   "banner.device": "Device: {error}",
   "banner.serial_baudrate": "Serial baudrate: {error}",
+  "banner.serial_reset": "Serial reset: {error}",
   "banner.paste": "Paste: {error}",
   "error.device_disconnected": "device disconnected",
   "error.session_stopped": "session stopped",
@@ -151,6 +154,7 @@
   "error.clipboard_no_ascii": "clipboard has no typeable ASCII characters ({skipped} skipped)",
   "error.unsupported_baudrate": "unsupported CH9329 baudrate {baudrate}",
   "error.baudrate_ch9329_only": "baudrate selection is only supported on CH9329",
+  "error.serial_reset_ch9329_only": "serial reset is only supported on CH9329",
   "error.send_failed": "input send failed: {error}",
   "error.no_serial_device": "no matched Openterface serial device",
   "error.no_serial_port": "no serial port device found",
@@ -177,5 +181,6 @@
   "popup.serial.layout": "layout",
   "diagnostics.layout": "layout",
   "paste.layout": "Layout: {name} ({id})",
-  "layout.switched": "Keyboard layout: {name} ({id})"
+  "layout.switched": "Keyboard layout: {name} ({id})",
+  "serial.reset_done": "CH9329 reset"
 }

@@ -159,6 +159,7 @@ pub struct SerialSessionView {
     pub indicators: Option<u8>,
     pub usb_mode: Option<String>,
     pub input_write: bool,
+    pub reset: bool,
     pub error: Option<String>,
 }
 
@@ -945,6 +946,7 @@ fn run_serial_session_checks(
         indicators: None,
         usb_mode: None,
         input_write: false,
+        reset: false,
         error: None,
     };
 
@@ -1021,6 +1023,28 @@ fn run_serial_session_checks(
             }
         },
         Err(error) => recorder.fail("serial.session_input_write", error.to_string()),
+    }
+
+    // Software reset probe: CH9329 recovers an unresponsive chip via
+    // `CMD_RESET` (0x0F). CH32V208 uses the firmware 0x31 system reset during
+    // transport open instead, so the standalone command is skipped there.
+    if session.chip() == SerialChipKind::Ch9329 {
+        match session.reset() {
+            Ok(()) => {
+                view.reset = true;
+                let version = session
+                    .info()
+                    .map(|info| format!("version=0x{:02x}", info.version))
+                    .unwrap_or_else(|| "GET_INFO verified".to_string());
+                recorder.pass("serial.session_reset", format!("CMD_RESET ok ({version})"));
+            }
+            Err(error) => recorder.fail("serial.session_reset", error.to_string()),
+        }
+    } else {
+        recorder.pass(
+            "serial.session_reset",
+            "skipped: CH32V208 uses firmware 0x31 reset during open",
+        );
     }
 
     match session.close() {
@@ -1177,7 +1201,7 @@ pub fn render_text(report: &HardwareReport) -> String {
     }
     if let Some(session) = &report.serial_session {
         out.push_str(&format!(
-            "  serial session: chip={} baudrate={} version={} target_connected={} indicators={} usb_mode={} input_write={}{}\n",
+            "  serial session: chip={} baudrate={} version={} target_connected={} indicators={} usb_mode={} input_write={} reset={}{}\n",
             session.chip,
             session.baudrate,
             session
@@ -1194,6 +1218,7 @@ pub fn render_text(report: &HardwareReport) -> String {
                 .unwrap_or_else(|| "-".to_string()),
             session.usb_mode.as_deref().unwrap_or("-"),
             session.input_write,
+            session.reset,
             session
                 .error
                 .as_ref()
@@ -1320,6 +1345,7 @@ mod tests {
                 indicators: Some(0x00),
                 usb_mode: Some("host".into()),
                 input_write: true,
+                reset: true,
                 error: None,
             }),
             checks,
@@ -1372,7 +1398,7 @@ mod tests {
         assert!(text.contains("1920x1080 @ 60.000 fps"));
         assert!(text.contains("serial usb switch: tx=["));
         assert!(text.contains(
-            "serial session: chip=CH32V208 baudrate=115200 version=0x01 target_connected=true indicators=0x00 usb_mode=host input_write=true"
+            "serial session: chip=CH32V208 baudrate=115200 version=0x01 target_connected=true indicators=0x00 usb_mode=host input_write=true reset=true"
         ));
         assert!(text.contains("result: 2 passed, 0 failed (PASS)"));
     }
@@ -1388,6 +1414,7 @@ mod tests {
         assert_eq!(value["serial_session"]["chip"], "CH32V208");
         assert_eq!(value["serial_session"]["baudrate"], 115200);
         assert_eq!(value["serial_session"]["input_write"], true);
+        assert_eq!(value["serial_session"]["reset"], true);
         assert_eq!(value["checks"].as_array().unwrap().len(), 2);
     }
 

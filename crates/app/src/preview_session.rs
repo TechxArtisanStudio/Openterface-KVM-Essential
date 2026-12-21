@@ -508,6 +508,11 @@ impl PreviewBackend {
         Ok(baudrate)
     }
 
+    /// Reset the CH9329 chip to recover an unresponsive serial/HID link.
+    pub fn reset_serial(&mut self) -> Result<(), String> {
+        self.input.reset_serial()
+    }
+
     pub fn device_name(&self) -> &str {
         if self.target_name.is_empty() {
             &self.device_unique_id
