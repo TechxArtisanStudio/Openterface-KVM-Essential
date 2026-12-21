@@ -243,7 +243,23 @@ fn video_json_report_is_machine_readable_and_exit_code_matches() {
     // permission/capture step, so they should be present on a camera host.
     if !value["avf_devices"].as_array().unwrap().is_empty() {
         assert!(value["selected_device"].is_string());
-        assert_eq!(value["negotiated_format"], "1920x1080@60.000 YUY2");
+        let negotiated = value["negotiated_format"]
+            .as_str()
+            .expect("negotiated format string");
+        let formats: Vec<&str> = value["formats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|format| format.as_str())
+            .collect();
+        assert!(
+            formats.contains(&negotiated),
+            "negotiated format {negotiated} should be one of the advertised formats"
+        );
+        assert!(
+            negotiated.starts_with("1920x1080@60.000 "),
+            "expected preferred 1080p60 format, got {negotiated}"
+        );
     }
 }
 

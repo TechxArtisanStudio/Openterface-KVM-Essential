@@ -196,6 +196,33 @@ fn find_device<'a>(matched: &'a [MatchedDevice], device_id: &str) -> Option<&'a 
         })
 }
 
+/// Pick the preferred video-capable matched device when the previously
+/// selected target has disappeared (for example when switching hardware from
+/// a Mini-KVM to a KVM-GO while the preview window stays open).
+fn preferred_video_device(matched: &[MatchedDevice]) -> Option<MatchedDevice> {
+    let mut seen_ids: Vec<String> = Vec::new();
+    let mut candidates: Vec<MatchedDevice> = Vec::new();
+    for device in matched {
+        if device.video_node.is_none() && device.camera_path.is_none() {
+            continue;
+        }
+        if seen_ids.iter().any(|id| id == &device.device_id) {
+            continue;
+        }
+        seen_ids.push(device.device_id.clone());
+        if let Some(best) = find_device(matched, &device.device_id) {
+            candidates.push(best.clone());
+        }
+    }
+    candidates.sort_by_key(|device| {
+        (
+            u8::from(device.generation != Generation::KvmGoGen3),
+            device.device_id.clone(),
+        )
+    });
+    candidates.into_iter().next()
+}
+
 /// Collapse matched entries into sorted, selectable video-capable devices.
 pub fn device_entries(matched: &[MatchedDevice]) -> Vec<PreviewDeviceInfo> {
     let mut entries: Vec<PreviewDeviceInfo> = Vec::new();
@@ -283,6 +310,7 @@ pub struct PreviewBackend {
     last_hdmi: Option<VideoInputStatus>,
     usb_mode: Option<UsbMode>,
     usb_error: Option<String>,
+    auto_selected_target: Option<String>,
 }
 
 impl PreviewBackend {
@@ -320,6 +348,7 @@ impl PreviewBackend {
             last_hdmi: None,
             usb_mode: None,
             usb_error: None,
+            auto_selected_target: None,
         }
     }
 
@@ -332,6 +361,7 @@ impl PreviewBackend {
     }
 
     fn refresh_target(&mut self) {
+        self.auto_selected_target = None;
         let mut found: Option<MatchedDevice> = None;
         if let Some(device_id) = self.target_device_id.clone() {
             found = find_device(&self.matched_all, &device_id).cloned();
@@ -355,6 +385,24 @@ impl PreviewBackend {
                 self.target_device_id = Some(device.device_id.clone());
             }
         }
+        if found.is_none() && self.target_device_id.is_some() {
+            // The previously selected target is gone. If another Openterface
+            // device is now present (hardware swap), switch to it and reopen
+            // its own video source instead of staying stuck on the old id.
+            if let Some(device) = preferred_video_device(&self.matched_all) {
+                let device_id = device.device_id.clone();
+                self.target_device_id = Some(device_id.clone());
+                self.device_unique_id = device.camera_path.clone().unwrap_or_default();
+                self.pending_source = None;
+                self.video_format = None;
+                self.selection_reason = format!("auto:{device_id}");
+                self.last_hdmi = None;
+                self.usb_mode = None;
+                self.usb_error = None;
+                self.auto_selected_target = Some(device_id);
+                found = Some(device);
+            }
+        }
         self.matched_current = found.clone();
         if let Some(device) = found {
             if let Some(camera) = &device.camera_path {
@@ -364,6 +412,13 @@ impl PreviewBackend {
             }
             self.apply_display(&device);
         }
+    }
+
+    /// Consume the id of a device that was auto-selected because the previous
+    /// target disappeared. The caller should restart the session so the new
+    /// device is opened cleanly.
+    pub fn take_auto_selected_target(&mut self) -> Option<String> {
+        self.auto_selected_target.take()
     }
 
     fn apply_display(&mut self, device: &MatchedDevice) {
@@ -977,6 +1032,51 @@ mod tests {
         assert!(!backend.has_current_device());
         assert_eq!(backend.target_device_id(), Some("534d:2109@00110000"));
         assert_eq!(backend.generation(), Generation::MiniKvm);
+    }
+
+    #[test]
+    fn backend_auto_switches_to_replacement_device_after_hardware_swap() {
+        let mut mini = matched_device("534d:2109@03110000", Some("0x3110000534d2109"), None, None);
+        mini.generation = Generation::MiniKvm;
+        mini.profile = "mini-kvm".to_string();
+        mini.video_chip = VideoChipKind::Ms2109;
+        mini.video_node = Some(usb_node(0x534D, 0x2109, "USB Camera", "03110000"));
+
+        let mut backend = PreviewBackend::new(test_source("0x3110000534d2109"));
+        backend.update_discovery(&RawSnapshot {
+            matched: vec![mini],
+            audio_keys: Vec::new(),
+            collected_at: Instant::now(),
+        });
+        assert_eq!(backend.target_device_id(), Some("534d:2109@03110000"));
+        assert_eq!(backend.take_auto_selected_target(), None);
+
+        // Hardware swapped: Mini-KVM unplugged, KVM-GO (MS2130S) attached.
+        let go = matched_device(
+            "345f:2132@03140000",
+            Some("0x3140000345f2132"),
+            Some("/dev/cu.usbmodem02615C0D11011"),
+            Some("345f:2132@03140000"),
+        );
+        backend.update_discovery(&RawSnapshot {
+            matched: vec![go],
+            audio_keys: vec!["usb-audio".to_string()],
+            collected_at: Instant::now(),
+        });
+        assert_eq!(
+            backend.take_auto_selected_target().as_deref(),
+            Some("345f:2132@03140000")
+        );
+        assert_eq!(backend.target_device_id(), Some("345f:2132@03140000"));
+        assert_eq!(backend.device_unique_id(), "0x3140000345f2132");
+        assert_eq!(backend.selection_reason(), "auto:345f:2132@03140000");
+        assert_eq!(backend.generation(), Generation::KvmGoGen3);
+        assert!(backend.has_current_device());
+        assert!(backend.presence().has(Subsystem::Serial));
+        assert!(backend.presence().has(Subsystem::Camera));
+        assert!(backend.pending_source.is_none());
+        // Flag is consumed once.
+        assert_eq!(backend.take_auto_selected_target(), None);
     }
 
     #[test]

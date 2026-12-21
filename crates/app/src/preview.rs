@@ -1131,6 +1131,24 @@ impl PreviewApp {
         self.log.line("session restart requested (retry)");
     }
 
+    fn reset_device_view_state(&mut self) {
+        self.usb_mode_polled = false;
+        self.device_select_error = None;
+        self.serial_baud_error = None;
+        self.paste_error = None;
+        self.notice = None;
+        self.texture = None;
+        self.frame_size = None;
+        self.frame_format = None;
+        self.stats = PreviewStats::default();
+        self.last_frame_hash = None;
+        self.identical_frames_total = 0;
+        self.identical_streak = 0;
+        self.last_sequence = 0;
+        self.last_frame_at = None;
+        self.audio_stats = None;
+    }
+
     fn switch_device(&mut self, device_id: &str) {
         match self.session.backend_mut().select_device(device_id) {
             Ok(()) => {
@@ -1140,21 +1158,7 @@ impl PreviewApp {
                     let presence = self.session.backend().presence();
                     self.session.poll(Instant::now(), presence);
                 }
-                self.usb_mode_polled = false;
-                self.device_select_error = None;
-                self.serial_baud_error = None;
-                self.paste_error = None;
-                self.notice = None;
-                self.texture = None;
-                self.frame_size = None;
-                self.frame_format = None;
-                self.stats = PreviewStats::default();
-                self.last_frame_hash = None;
-                self.identical_frames_total = 0;
-                self.identical_streak = 0;
-                self.last_sequence = 0;
-                self.last_frame_at = None;
-                self.audio_stats = None;
+                self.reset_device_view_state();
                 self.log.line(&format!(
                     "device selected id={device_id} device={} format=pending",
                     self.session.backend().device_unique_id()
@@ -3109,6 +3113,15 @@ impl eframe::App for PreviewApp {
         if got_snapshot {
             if let Some(raw) = self.latest_snapshot.clone() {
                 self.session.backend_mut().update_discovery(&raw);
+                if let Some(device_id) = self.session.backend_mut().take_auto_selected_target() {
+                    self.session.restart();
+                    self.reset_device_view_state();
+                    let log_line = format!(
+                        "device auto-selected id={device_id} device={} format=pending",
+                        self.session.backend().device_unique_id()
+                    );
+                    self.log.line(&log_line);
+                }
                 let presence = self.session.backend().presence();
                 let flags = (
                     presence.has(Subsystem::Hid),
