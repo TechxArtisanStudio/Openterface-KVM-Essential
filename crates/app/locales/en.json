@@ -171,5 +171,11 @@
   "input.policy.windows_locked": "Windows supports CursorGrabMode::Locked",
   "input.policy.x11_confined": "X11 uses CursorGrabMode::Confined (winit 0.30 rejects Locked)",
   "input.policy.wayland_unavailable": "Wayland pointer lock is unavailable; using absolute mode",
-  "input.policy.unsupported": "relative pointer capture is unsupported on this platform"
+  "input.policy.unsupported": "relative pointer capture is unsupported on this platform",
+  "toolbar.keyboard_layout_tip": "Keyboard layout: {layout} ({id}) — click to change\nKeyboard: {state}\nInput packets sent: {count}",
+  "popup.layout.title": "Keyboard layout",
+  "popup.serial.layout": "layout",
+  "diagnostics.layout": "layout",
+  "paste.layout": "Layout: {name} ({id})",
+  "layout.switched": "Keyboard layout: {name} ({id})"
 }

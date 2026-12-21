@@ -1,13 +1,15 @@
 //! Persistent preview preferences shared by the macOS/Windows GUI.
 //!
-//! The CH9329 serial baudrate selection and the UI language preference are
-//! stored. The file is intentionally small JSON so it can be edited or removed
-//! safely; invalid or unsupported values are ignored on load.
+//! The CH9329 serial baudrate selection, the UI language preference and the
+//! target keyboard layout id are stored. The file is intentionally small JSON
+//! so it can be edited or removed safely; invalid or unsupported values are
+//! ignored on load.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use openterface_input::LayoutCatalog;
 use openterface_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
 
 use crate::i18n::Language;
@@ -20,6 +22,11 @@ pub struct PreviewSettings {
     /// language; `"auto"` is also accepted on load and normalized to `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_language: Option<String>,
+    /// Explicit target keyboard layout id (`qwerty_us`, `qwertz_de`, ... or a
+    /// user layout from `<config>/keyboards/*.json`). `None` uses the default
+    /// layout (`qwerty_us`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_layout: Option<String>,
 }
 
 impl PreviewSettings {
@@ -38,7 +45,8 @@ impl PreviewSettings {
     fn load_from(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
         let mut settings: Self = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-        settings.sanitize();
+        let catalog = layout_catalog_for_settings(path);
+        settings.sanitize(&catalog);
         Ok(settings)
     }
 
@@ -56,7 +64,12 @@ impl PreviewSettings {
         self.ui_language.as_deref().and_then(Language::parse)
     }
 
-    fn sanitize(&mut self) {
+    /// Saved target keyboard layout id, if one was explicitly chosen.
+    pub fn keyboard_layout_setting(&self) -> Option<&str> {
+        self.keyboard_layout.as_deref()
+    }
+
+    fn sanitize(&mut self, catalog: &LayoutCatalog) {
         if let Some(baudrate) = self.ch9329_baudrate {
             if baudrate != CH9329_BAUDRATE_LOW && baudrate != CH9329_BAUDRATE_HIGH {
                 self.ch9329_baudrate = None;
@@ -75,15 +88,35 @@ impl PreviewSettings {
                 self.ui_language = None;
             }
         }
+        if let Some(raw) = self.keyboard_layout.take() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                self.keyboard_layout = None;
+            } else if catalog.contains(trimmed) {
+                self.keyboard_layout = Some(trimmed.to_string());
+            } else {
+                eprintln!("warning: ignoring unknown keyboard_layout '{raw}' in preview settings");
+                self.keyboard_layout = None;
+            }
+        }
+    }
+
+    /// Directory scanned for user keyboard layouts (`<config>/keyboards`).
+    pub fn keyboards_dir() -> Option<PathBuf> {
+        Self::config_dir().map(|dir| dir.join("keyboards"))
     }
 
     fn config_path() -> Option<PathBuf> {
+        Self::config_dir().map(|dir| dir.join("settings.json"))
+    }
+
+    fn config_dir() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         {
             let base = std::env::var_os("APPDATA")
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))?;
-            Some(base.join("Openterface").join("settings.json"))
+            Some(base.join("Openterface"))
         }
         #[cfg(target_os = "macos")]
         {
@@ -91,8 +124,7 @@ impl PreviewSettings {
             Some(
                 home.join("Library")
                     .join("Application Support")
-                    .join("Openterface")
-                    .join("settings.json"),
+                    .join("Openterface"),
             )
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -102,25 +134,39 @@ impl PreviewSettings {
     }
 }
 
+/// Built-in layouts plus user layouts from `<settings_dir>/keyboards/*.json`
+/// (used to validate a saved `keyboard_layout` id).
+fn layout_catalog_for_settings(path: &Path) -> LayoutCatalog {
+    let mut catalog = LayoutCatalog::builtin();
+    if let Some(dir) = path.parent() {
+        catalog.load_from_dir(&dir.join("keyboards"));
+    }
+    catalog
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "openterface-settings-{}-{name}.json",
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openterface-settings-{}-{name}",
             std::process::id()
-        ))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp settings dir");
+        dir
     }
 
     #[test]
     fn round_trips_ch9329_baudrate_and_sanitizes_invalid_values() {
-        let path = temp_path("roundtrip");
-        let _ = std::fs::remove_file(&path);
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("settings.json");
 
         let settings = PreviewSettings {
             ch9329_baudrate: Some(CH9329_BAUDRATE_LOW),
             ui_language: None,
+            keyboard_layout: None,
         };
         settings.save_to(&path).expect("save settings");
         assert_eq!(
@@ -135,26 +181,29 @@ mod tests {
         std::fs::write(&path, "not json").expect("write malformed");
         assert!(PreviewSettings::load_from(&path).is_err());
 
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn missing_settings_file_defaults_to_no_override() {
-        let path = temp_path("missing");
-        let _ = std::fs::remove_file(&path);
+        let dir = temp_dir("missing");
+        let path = dir.join("settings.json");
         assert!(PreviewSettings::load_from(&path).is_err());
         assert_eq!(PreviewSettings::default().ch9329_baudrate, None);
         assert_eq!(PreviewSettings::default().ui_language, None);
+        assert_eq!(PreviewSettings::default().keyboard_layout, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn round_trips_ui_language_and_keeps_old_settings_compatible() {
-        let path = temp_path("ui-language");
-        let _ = std::fs::remove_file(&path);
+        let dir = temp_dir("ui-language");
+        let path = dir.join("settings.json");
 
         let settings = PreviewSettings {
             ch9329_baudrate: Some(CH9329_BAUDRATE_HIGH),
             ui_language: Some("zh".to_string()),
+            keyboard_layout: None,
         };
         settings.save_to(&path).expect("save settings");
         let loaded = PreviewSettings::load_from(&path).expect("load settings");
@@ -168,13 +217,13 @@ mod tests {
         assert_eq!(old.ui_language, None);
         assert_eq!(old.language_setting(), None);
 
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn sanitizes_ui_language_values() {
-        let path = temp_path("ui-language-sanitize");
-        let _ = std::fs::remove_file(&path);
+        let dir = temp_dir("ui-language-sanitize");
+        let path = dir.join("settings.json");
 
         for (raw, expected) in [
             (r#"{ "ui_language": "zh-CN" }"#, Some("zh")),
@@ -196,6 +245,106 @@ mod tests {
         std::fs::write(&path, r#"{ "ui_language": 42 }"#).expect("write wrong type");
         assert!(PreviewSettings::load_from(&path).is_err());
 
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trips_keyboard_layout_and_keeps_old_settings_compatible() {
+        let dir = temp_dir("keyboard-layout");
+        let path = dir.join("settings.json");
+
+        let settings = PreviewSettings {
+            ch9329_baudrate: Some(CH9329_BAUDRATE_HIGH),
+            ui_language: Some("zh".to_string()),
+            keyboard_layout: Some("qwertz_de".to_string()),
+        };
+        settings.save_to(&path).expect("save settings");
+        let loaded = PreviewSettings::load_from(&path).expect("load settings");
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.keyboard_layout_setting(), Some("qwertz_de"));
+        assert_eq!(loaded.language_setting(), Some(Language::Zh));
+
+        // Settings written before keyboard_layout existed still load.
+        std::fs::write(
+            &path,
+            r#"{ "ch9329_baudrate": 115200, "ui_language": "zh" }"#,
+        )
+        .expect("write old settings");
+        let old = PreviewSettings::load_from(&path).expect("load old settings");
+        assert_eq!(old.ch9329_baudrate, Some(CH9329_BAUDRATE_HIGH));
+        assert_eq!(old.ui_language.as_deref(), Some("zh"));
+        assert_eq!(old.keyboard_layout, None);
+        assert_eq!(old.keyboard_layout_setting(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_keyboard_layout_values_and_accepts_user_layouts() {
+        let dir = temp_dir("keyboard-layout-sanitize");
+        let path = dir.join("settings.json");
+
+        for (raw, expected) in [
+            (r#"{ "keyboard_layout": "qwertz_de" }"#, Some("qwertz_de")),
+            (
+                r#"{ "keyboard_layout": "  qwerty_uk  " }"#,
+                Some("qwerty_uk"),
+            ),
+            (r#"{ "keyboard_layout": "" }"#, None),
+            (r#"{ "keyboard_layout": "   " }"#, None),
+            (r#"{ "keyboard_layout": "unknown_layout" }"#, None),
+            (r#"{ "keyboard_layout": "QWERTZ_DE" }"#, None),
+        ] {
+            std::fs::write(&path, raw).expect("write settings");
+            let loaded = PreviewSettings::load_from(&path).unwrap_or_default();
+            assert_eq!(
+                loaded.keyboard_layout.as_deref(),
+                expected,
+                "unexpected sanitize result for {raw}"
+            );
+        }
+        // Wrong JSON type fails to deserialize and falls back to default.
+        std::fs::write(&path, r#"{ "keyboard_layout": 42 }"#).expect("write wrong type");
+        assert!(PreviewSettings::load_from(&path).is_err());
+
+        // A user layout in `<config>/keyboards/*.json` is a valid saved id,
+        // and removing the file makes the stale preference fall back to None.
+        let keyboards = dir.join("keyboards");
+        std::fs::create_dir_all(&keyboards).expect("create keyboards dir");
+        let custom = keyboards.join("custom_test.json");
+        std::fs::write(
+            &custom,
+            r#"{
+                "name": "Custom Test",
+                "key_map": { "Key_A": "0x05" },
+                "char_mapping": { "a": "Key_A" },
+                "need_shift_keys": [],
+                "need_altgr_keys": []
+            }"#,
+        )
+        .expect("write custom layout");
+        std::fs::write(&path, r#"{ "keyboard_layout": "custom_test" }"#)
+            .expect("write custom settings");
+        let loaded = PreviewSettings::load_from(&path).expect("load custom settings");
+        assert_eq!(loaded.keyboard_layout.as_deref(), Some("custom_test"));
+
+        std::fs::remove_file(&custom).expect("remove custom layout");
+        let loaded = PreviewSettings::load_from(&path).expect("load stale settings");
+        assert_eq!(loaded.keyboard_layout, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_layout_files_in_keyboards_dir_do_not_break_settings() {
+        let dir = temp_dir("keyboard-layout-broken");
+        let path = dir.join("settings.json");
+        let keyboards = dir.join("keyboards");
+        std::fs::create_dir_all(&keyboards).expect("create keyboards dir");
+        std::fs::write(keyboards.join("broken.json"), "not json").expect("write broken layout");
+        std::fs::write(&path, r#"{ "keyboard_layout": "broken" }"#).expect("write settings");
+        let loaded = PreviewSettings::load_from(&path).expect("load settings with broken layout");
+        assert_eq!(loaded.keyboard_layout, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -44,6 +44,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use openterface_core::{core_native_version, core_version, core_version_string};
+use openterface_input::LayoutCatalog;
 use openterface_platform::{
     enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
 };
@@ -63,7 +64,7 @@ USAGE:
     openterface --audio [--json] [--device <input-uid>] [--duration-ms <n>]
                         [--volume <0-100>] [--mute] [--log <path>]
     openterface --preview [--device <unique-id>] [--log <path>]
-                        [--language <auto|code>]
+                        [--language <auto|code>] [--keyboard-layout <id>]
     openterface --version
     openterface --help
 
@@ -97,6 +98,15 @@ OPTIONS:
                        the system language (default: saved preference, then
                        system language, then en). Runtime switching is also
                        available from the toolbar language button
+    --keyboard-layout  Target keyboard layout for --preview: one of the
+                       built-in layout ids (azerty_be, azerty_ch_fr, azerty_fr,
+                       japanese, qwerty_dk, qwerty_es, qwerty_fi, qwerty_it,
+                       qwerty_no, qwerty_se, qwerty_uk, qwerty_us, qwertz_ch,
+                       qwertz_de) or a user layout from
+                       <config>/keyboards/<id>.json. Overrides the saved
+                       preference (default: saved preference, then qwerty_us).
+                       Runtime switching is also available from the toolbar
+                       keyboard layout button
     --device           Video device unique id / camera path for --video/--preview,
                        or audio input unique id for --audio (default: the matched
                        Openterface device; audio never falls back to the default
@@ -175,6 +185,27 @@ fn parse_u64_arg(flag: &str, value: Option<&String>) -> Result<u64, ()> {
     }
 }
 
+/// Layout catalog available to the CLI: built-in layouts plus user layouts in
+/// `<config>/keyboards/*.json` (same-id files override built-in layouts).
+fn available_layout_catalog() -> LayoutCatalog {
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows")),
+        allow(unused_mut)
+    )]
+    let mut catalog = LayoutCatalog::builtin();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if let Some(dir) = preview_settings::PreviewSettings::keyboards_dir() {
+            catalog.load_from_dir(&dir);
+        }
+    }
+    catalog
+}
+
+fn layout_ids(catalog: &LayoutCatalog) -> String {
+    catalog.ids().collect::<Vec<_>>().join(", ")
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -201,6 +232,7 @@ fn main() -> ExitCode {
     let mut mute = false;
     let mut log_path: Option<String> = None;
     let mut language: Option<LanguagePreference> = None;
+    let mut keyboard_layout: Option<String> = None;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -296,6 +328,36 @@ fn main() -> ExitCode {
                     return ExitCode::from(EXIT_USAGE);
                 }
             },
+            "--keyboard-layout" => match iter.next() {
+                Some(value) => {
+                    let catalog = available_layout_catalog();
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        eprintln!(
+                            "--keyboard-layout requires a layout id (one of: {})",
+                            layout_ids(&catalog)
+                        );
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                    if catalog.contains(trimmed) {
+                        keyboard_layout = Some(trimmed.to_string());
+                    } else {
+                        eprintln!(
+                            "--keyboard-layout expects one of: {} (got '{value}')",
+                            layout_ids(&catalog)
+                        );
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                }
+                None => {
+                    let catalog = available_layout_catalog();
+                    eprintln!(
+                        "--keyboard-layout requires a layout id (one of: {})",
+                        layout_ids(&catalog)
+                    );
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            },
             "-h" | "--help" => {
                 println!("{HELP}");
                 return ExitCode::SUCCESS;
@@ -332,6 +394,11 @@ fn main() -> ExitCode {
 
     if !preview_mode && language.is_some() {
         eprintln!("--language only applies to --preview");
+        return ExitCode::from(EXIT_USAGE);
+    }
+
+    if !preview_mode && keyboard_layout.is_some() {
+        eprintln!("--keyboard-layout only applies to --preview");
         return ExitCode::from(EXIT_USAGE);
     }
 
@@ -477,7 +544,7 @@ fn main() -> ExitCode {
         video::set_diagnostic_log_path(Some(Path::new(path)));
     }
     match video::prepare_preview(device.as_deref()) {
-        Ok(prepared) => run_preview(prepared, log_path.as_deref(), language),
+        Ok(prepared) => run_preview(prepared, log_path.as_deref(), language, keyboard_layout),
         Err(error) => {
             eprintln!("preview unavailable: {}", error.message);
             if let Some(path) = log_path.as_deref() {
@@ -521,10 +588,11 @@ fn run_preview(
     prepared: video::PreviewSource,
     log_path: Option<&str>,
     language: Option<LanguagePreference>,
+    keyboard_layout: Option<String>,
 ) -> ExitCode {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        match preview::run(prepared, log_path.map(Path::new), language) {
+        match preview::run(prepared, log_path.map(Path::new), language, keyboard_layout) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("preview failed: {error}");
@@ -534,7 +602,7 @@ fn run_preview(
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (prepared, log_path, language);
+        let _ = (prepared, log_path, language, keyboard_layout);
         eprintln!("--preview is only implemented on macOS and Windows in this phase");
         ExitCode::from(EXIT_VIDEO_UNSUPPORTED)
     }

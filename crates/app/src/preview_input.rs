@@ -19,6 +19,7 @@
 //! still updates its state but writes are skipped, and the session UI reports
 //! the reconnect state.
 
+use std::path::Path;
 use std::time::Instant;
 
 use eframe::egui;
@@ -26,8 +27,8 @@ use openterface_core::input::{build_keyboard, keyboard_flags};
 use openterface_core::{SerialChipKind, SerialTransport, UsbMode};
 use openterface_input::{
     GrabMode, HostModifiers, HostPlatform, InputPacket, InputRouter, InputStats, KeyboardLayout,
-    LayoutCatalog, LayoutKeyInput, ModifierSnapshot, MouseButton, MouseMode, PasteJob,
-    PasteProgress, PhysicalKey, PointerCapture, PointerCaptureState, Viewport,
+    LayoutCatalog, LayoutKeyInput, LayoutLoadReport, ModifierSnapshot, MouseButton, MouseMode,
+    PasteJob, PasteProgress, PhysicalKey, PointerCapture, PointerCaptureState, Viewport,
 };
 use openterface_kvm::serial::{SerialSession, CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
 
@@ -453,7 +454,6 @@ impl HostInput {
     }
 
     /// Active target keyboard layout.
-    #[allow(dead_code)]
     pub fn keyboard_layout(&self) -> &KeyboardLayout {
         self.router.layout()
     }
@@ -464,9 +464,15 @@ impl HostInput {
     }
 
     /// Available target layouts (built-in + loaded user files).
-    #[allow(dead_code)]
     pub fn layout_catalog(&self) -> &LayoutCatalog {
         &self.layouts
+    }
+
+    /// Merge user layouts from `dir` (`*.json`) into the catalog; files with
+    /// the same stem/id override built-in layouts. Bad files are reported in
+    /// the returned [`LayoutLoadReport`] and skipped instead of failing.
+    pub fn load_custom_layouts(&mut self, dir: &Path) -> LayoutLoadReport {
+        self.layouts.load_from_dir(dir)
     }
 
     /// Switch the target keyboard layout by id.
@@ -474,7 +480,6 @@ impl HostInput {
     /// Cancels an in-flight Host Paste and sends full release packets before
     /// the new layout takes effect so held keys and auto-injected Shift/AltGr
     /// cannot stick on the target.
-    #[allow(dead_code)]
     pub fn set_keyboard_layout(&mut self, id: &str) -> Result<Vec<InputPacket>, String> {
         let Some(layout) = self.layouts.get(id).cloned() else {
             return Err(format!("unknown keyboard layout '{id}'"));
@@ -2568,5 +2573,73 @@ mod tests {
         let log = host.log_fields();
         assert!(log.contains("input_motion_events=1"));
         assert!(log.contains("input_button_events=2"));
+    }
+
+    #[test]
+    fn custom_layout_directory_overrides_builtin_and_routes_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "openterface-custom-layouts-{}-override",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keyboards = dir.join("keyboards");
+        std::fs::create_dir_all(&keyboards).expect("create keyboards dir");
+        // Same file stem as the built-in default layout overrides it; invalid
+        // files are reported but do not prevent loading the rest.
+        std::fs::write(
+            keyboards.join("qwerty_us.json"),
+            r#"{
+                "name": "Custom US",
+                "key_map": { "Key_A": "0x05" },
+                "char_mapping": { "a": "Key_A" },
+                "need_shift_keys": [],
+                "need_altgr_keys": []
+            }"#,
+        )
+        .expect("write custom layout");
+        std::fs::write(keyboards.join("broken.json"), "not json").expect("write broken layout");
+
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        assert_eq!(host.keyboard_layout().name, "US QWERTY");
+        assert_eq!(host.layout_catalog().len(), 14);
+
+        let report = host.load_custom_layouts(&keyboards);
+        assert_eq!(report.loaded_ids, vec!["qwerty_us".to_string()]);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(host.keyboard_layout_id(), "qwerty_us");
+        assert_eq!(host.keyboard_layout().name, "US QWERTY");
+
+        // Re-applying the active id picks up the user override and emits a
+        // full release first (keyboard + mouse).
+        let packets = host
+            .set_keyboard_layout("qwerty_us")
+            .expect("apply custom override");
+        assert_eq!(packets.len(), 2);
+        assert_eq!(keyboard_bytes(&packets[0])[5], 0);
+        assert!(keyboard_bytes(&packets[0])[7..13].iter().all(|b| *b == 0));
+        assert_eq!(packets[1].kind(), "mouse_abs");
+        assert_eq!(host.keyboard_layout().name, "Custom US");
+
+        // 'a' now maps through the custom key_map to usage 0x05 (Key_B).
+        let packets = frame(
+            &mut host,
+            &[
+                key_event(egui::Key::A, Some(egui::Key::A), true),
+                egui::Event::Text("a".to_string()),
+            ],
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(keyboard_bytes(&packets[0])[5], 0);
+        assert_eq!(keyboard_bytes(&packets[0])[7], 0x05);
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::A, Some(egui::Key::A), false)],
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert!(keyboard_bytes(&packets[0])[7..13].iter().all(|b| *b == 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

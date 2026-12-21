@@ -36,6 +36,7 @@ cargo run -p openterface-app -- --hardware --serial-path /dev/cu.usbmodem02615C0
 # Phase 3 macOS 视频诊断与预览（AVFoundation；摄像头需要 TCC 授权）
 cargo run -p openterface-app -- --video --json --frames 30 --timeout-ms 5000 --save-frame /tmp/frame.ppm
 cargo run -p openterface-app -- --preview
+cargo run -p openterface-app -- --preview --keyboard-layout qwertz_de
 # Phase 4 macOS 音频回环诊断（CoreAudio；输入自动匹配 Openterface USB 音频，输出走系统默认扬声器）
 cargo run -p openterface-app -- --audio --duration-ms 1500
 cargo run -p openterface-app -- --audio --json --volume 50 --mute
@@ -67,6 +68,17 @@ open target/Openterface.app --args --preview --log /tmp/op_preview.log
 - 字体：启动时从系统加载 CJK/西里尔回退字体（macOS：PingFang/Hiragino Sans GB/STHeiti/AppleSDGothicNeo/Arial Unicode；Windows：Microsoft YaHei/Yu Gothic/Malgun Gothic/Segoe UI/Arial），追加到比例/等宽字族末尾，不打包进二进制；缺失或加载失败会跳过并写入 `--log` 的 `fonts loaded=[...] missing=[...] failed=[...]` 行。
 - 限制：CLI/JSON/`--log`/`--help` 保持英文稳定接口；底层错误原文（系统/后端详情）不翻译，仅翻译外层模板；不做 RTL/复杂文字整形。
 - 贡献翻译：复制 `crates/app/locales/en.json` 为 `crates/app/locales/<code>.json` 并逐键翻译（`{name}` 占位符必须保留），在 `crates/app/src/i18n.rs` 的 `raw_catalog()` 增加 `include_str!` 分支；`Language::available()` 只列出完整覆盖英文 key 的语言，`cargo test -p openterface-app` 会校验 key/占位符一致性与源码 `t()/tf()` key 扫描。
+
+## 目标键盘布局与多语言输入
+
+`--preview` 支持把本机键盘事件按目标系统的键盘布局翻译成 HID 报告，并支持 Host Paste（将剪贴板文本通过目标布局逐字符输入）（详见 [多键盘布局方案计划](docs/Keyboard_Layout_Plan.md)）：
+
+- 内置 14 个布局：`qwerty_us`（默认）、`qwerty_uk`、`qwertz_de`、`qwertz_ch`、`azerty_fr`、`azerty_be`、`azerty_ch_fr`、`qwerty_dk`、`qwerty_es`、`qwerty_fi`、`qwerty_it`、`qwerty_no`、`qwerty_se`、`japanese`；布局 JSON 位于 `crates/input/assets/keyboards/*.json`（编译时嵌入）。
+- 自定义布局：在配置目录的 `keyboards/` 下放置 `<id>.json`（macOS `~/Library/Application Support/Openterface/keyboards/`，Windows `%APPDATA%/Openterface/keyboards/`）。同 `id` 覆盖内置布局；损坏/非法 JSON 文件会跳过并向 `--log` 输出告警，不影响启动。
+- 工具栏键盘图标可运行时切换布局（立即生效，快捷键/修饰键自动处理）；当前布局同时显示在串口弹出面板、诊断栏与粘贴浮层中。切换会先发送全释放包，正在进行的粘贴会被取消。
+- 命令行：`--preview --keyboard-layout <id>`（仅 `--preview` 有效；缺值/非法/与其他模式组合退出码 2 并列出可用 id）。优先级：`--keyboard-layout` > 设置文件（`keyboard_layout` 字段，旧设置文件自动兼容）> `qwerty_us`。
+- 布局感知按键路由：逻辑键/`Event::Text` 字符优先，解析不到回退物理 US 键表；目标 Shift/AltGr 修饰由布局的 `need_shift_keys`/`need_altgr_keys` 推导并按物理按下追踪，最多 6 键同时按下，失焦/切布局/释放捕获会清空自动修饰。
+- Host Paste：粘贴文本按当前布局拆解为步骤序列（支持死键组合，如法语 `â`/`ü`、西语重音、日语 `¥`/`|`），`\n`/`\r\n` → Enter、`\t` → Tab；无法映射的字符跳过并计入 `skipped_chars`，进度与步数写入状态浮层与 `--log`。
 
 ## Windows 开发与测试环境
 

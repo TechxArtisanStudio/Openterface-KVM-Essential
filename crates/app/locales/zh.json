@@ -171,5 +171,11 @@
   "input.policy.windows_locked": "Windows 支持 CursorGrabMode::Locked",
   "input.policy.x11_confined": "X11 使用 CursorGrabMode::Confined（winit 0.30 不接受 Locked）",
   "input.policy.wayland_unavailable": "Wayland 指针锁定不可用，改用绝对模式",
-  "input.policy.unsupported": "当前平台不支持相对指针捕获"
+  "input.policy.unsupported": "当前平台不支持相对指针捕获",
+  "toolbar.keyboard_layout_tip": "键盘布局：{layout}（{id}） — 点击切换\n键盘：{state}\n已发送输入包：{count}",
+  "popup.layout.title": "键盘布局",
+  "popup.serial.layout": "布局",
+  "diagnostics.layout": "布局",
+  "paste.layout": "布局：{name}（{id}）",
+  "layout.switched": "键盘布局：{name}（{id}）"
 }

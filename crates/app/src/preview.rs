@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use openterface_audio::{LoopbackStats, LoopbackStatus};
 use openterface_core::{UsbMode, VideoInputStatus};
+use openterface_input::{LayoutCatalog, DEFAULT_LAYOUT_ID};
 use openterface_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
 use openterface_kvm::{ErrorClass, SessionConfig, SessionOrchestrator, SessionState, Subsystem};
 use openterface_platform::Generation;
@@ -353,10 +354,37 @@ fn pointer_policy_text(catalog: &Catalog, reason: &str) -> String {
     catalog.t(key).to_string()
 }
 
+/// Resolve the target keyboard layout at startup.
+///
+/// Priority: explicit CLI id > saved preference > built-in default. Unknown
+/// ids are skipped (settings are sanitized on load and the CLI validates
+/// before the window opens), so a stale setting never leaves the session
+/// without a layout.
+fn resolve_keyboard_layout(
+    cli: Option<&str>,
+    saved: Option<&str>,
+    catalog: &LayoutCatalog,
+) -> (String, &'static str) {
+    for (candidate, source) in [(cli, "cli"), (saved, "settings")] {
+        if let Some(id) = candidate.map(str::trim).filter(|id| !id.is_empty()) {
+            if catalog.contains(id) {
+                return (id.to_string(), source);
+            }
+        }
+    }
+    let default = if catalog.contains(DEFAULT_LAYOUT_ID) {
+        DEFAULT_LAYOUT_ID
+    } else {
+        catalog.default_layout().id.as_str()
+    };
+    (default.to_string(), "default")
+}
+
 pub fn run(
     prepared: PreviewSource,
     log_path: Option<&Path>,
     language: Option<LanguagePreference>,
+    keyboard_layout: Option<String>,
 ) -> Result<(), String> {
     let log_path: Option<PathBuf> = log_path.map(Path::to_path_buf);
     let title = format!("Openterface KVM - {}", env!("CARGO_PKG_VERSION"));
@@ -380,6 +408,7 @@ pub fn run(
                 prepared,
                 log_path.as_deref(),
                 language,
+                keyboard_layout,
             )))
         }),
     )
@@ -470,7 +499,7 @@ struct PreviewApp {
     settings: PreviewSettings,
     serial_baud_error: Option<String>,
     paste_error: Option<String>,
-    paste_notice: Option<(String, Instant)>,
+    notice: Option<(String, Instant)>,
     paste_overlay_rect: Option<egui::Rect>,
     i18n: Catalog,
     system_language: Option<Language>,
@@ -479,6 +508,8 @@ struct PreviewApp {
     language_explicit: bool,
     language_popup_open: bool,
     language_popup_anchor: Option<egui::Pos2>,
+    keyboard_layout_popup_open: bool,
+    keyboard_layout_popup_anchor: Option<egui::Pos2>,
 }
 
 impl PreviewApp {
@@ -487,6 +518,7 @@ impl PreviewApp {
         prepared: PreviewSource,
         log_path: Option<&Path>,
         language: Option<LanguagePreference>,
+        keyboard_layout: Option<String>,
     ) -> Self {
         preview_theme::install(&cc.egui_ctx);
         let mut log = DiagLog::open(log_path);
@@ -516,12 +548,59 @@ impl PreviewApp {
         let i18n = Catalog::new(effective_language);
         let mut backend = PreviewBackend::new(prepared);
         backend.set_ch9329_baudrate_preference(settings.ch9329_baudrate);
-        let session = SessionOrchestrator::new(config, backend);
+        let mut session = SessionOrchestrator::new(config, backend);
+
+        // Load user layouts from `<config>/keyboards/*.json` before resolving
+        // the active layout; bad files are logged and skipped.
+        if let Some(dir) = PreviewSettings::keyboards_dir() {
+            let report = session.backend_mut().input_mut().load_custom_layouts(&dir);
+            for warning in &report.warnings {
+                log.line(&format!("keyboard layout warning {warning}"));
+            }
+            for error in &report.errors {
+                log.line(&format!(
+                    "keyboard layout error path={} error={}",
+                    error.path.display(),
+                    error.error
+                ));
+            }
+            let loaded_ids = if report.loaded_ids.is_empty() {
+                "-".to_string()
+            } else {
+                report.loaded_ids.join(",")
+            };
+            log.line(&format!(
+                "keyboard layouts dir={} loaded={} errors={} warnings={}",
+                dir.display(),
+                loaded_ids,
+                report.errors.len(),
+                report.warnings.len()
+            ));
+        }
+        let (initial_layout, layout_source) = resolve_keyboard_layout(
+            keyboard_layout.as_deref(),
+            settings.keyboard_layout_setting(),
+            session.backend().input().layout_catalog(),
+        );
+        if let Err(error) = session
+            .backend_mut()
+            .input_mut()
+            .set_keyboard_layout(&initial_layout)
+        {
+            log.line(&format!(
+                "keyboard layout init failed id={initial_layout} error={error}"
+            ));
+        }
+        let active_layout_id = session.backend().input().keyboard_layout_id().to_string();
+        log.line(&format!(
+            "keyboard layout resolved id={active_layout_id} source={layout_source}"
+        ));
+
         let poller = spawn_discovery_poll(config.hotplug_poll_ms);
         let now = Instant::now();
         log.line(&format!("input {}", session.backend().input().summary()));
         log.line(&format!(
-            "start version={} device={} selection={} format={} log=enabled session_poll_ms={} debounce_ms={} reconnect_interval_ms={} max_reconnect_attempts={} ui_language={}",
+            "start version={} device={} selection={} format={} log=enabled session_poll_ms={} debounce_ms={} reconnect_interval_ms={} max_reconnect_attempts={} ui_language={} keyboard_layout={} layout_source={}",
             env!("CARGO_PKG_VERSION"),
             device_unique_id,
             selection_reason,
@@ -531,6 +610,8 @@ impl PreviewApp {
             config.reconnect_interval_ms,
             config.max_reconnect_attempts,
             effective_language.code(),
+            active_layout_id,
+            layout_source,
         ));
         Self {
             session,
@@ -574,13 +655,15 @@ impl PreviewApp {
             settings,
             serial_baud_error: None,
             paste_error: None,
-            paste_notice: None,
+            notice: None,
             paste_overlay_rect: None,
             i18n,
             system_language,
             language_explicit,
             language_popup_open: false,
             language_popup_anchor: None,
+            keyboard_layout_popup_open: false,
+            keyboard_layout_popup_anchor: None,
         }
     }
 
@@ -619,6 +702,56 @@ impl PreviewApp {
         }
     }
 
+    /// Switch the target keyboard layout at runtime, persist the explicit
+    /// choice and log it. The router releases held keys/buttons first, and an
+    /// in-flight Host Paste is cancelled.
+    fn change_keyboard_layout(&mut self, id: &str) {
+        let was_pasting = self.session.backend().input().paste_progress().is_some();
+        self.session
+            .backend_mut()
+            .input_mut()
+            .suppress_next_pointer_frame();
+        match self
+            .session
+            .backend_mut()
+            .input_mut()
+            .set_keyboard_layout(id)
+        {
+            Ok(packets) => {
+                let (actual_id, name) = {
+                    let input = self.session.backend().input();
+                    (
+                        input.keyboard_layout_id().to_string(),
+                        input.keyboard_layout().name.clone(),
+                    )
+                };
+                self.settings.keyboard_layout = Some(actual_id.clone());
+                let save_result = self.settings.save();
+                if was_pasting {
+                    self.paste_error = None;
+                    self.log.line(&format!(
+                        "paste cancelled by keyboard layout change id={actual_id}"
+                    ));
+                }
+                self.log.line(&format!(
+                    "keyboard layout changed id={actual_id} name={name:?} packets={} source=ui",
+                    packets.len()
+                ));
+                if let Err(error) = save_result {
+                    self.log
+                        .line(&format!("settings save failed error={error}"));
+                }
+                let notice = self.tf("layout.switched", &[("name", &name), ("id", &actual_id)]);
+                self.notice = Some((notice, Instant::now() + Duration::from_millis(1500)));
+            }
+            Err(error) => {
+                self.log.line(&format!(
+                    "keyboard layout change failed id={id} error={error}"
+                ));
+            }
+        }
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
         self.fullscreen_toolbar.reset(self.fullscreen);
@@ -626,6 +759,7 @@ impl PreviewApp {
             self.audio_popup_open = false;
             self.serial_popup_open = false;
             self.language_popup_open = false;
+            self.keyboard_layout_popup_open = false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
@@ -992,7 +1126,7 @@ impl PreviewApp {
         self.device_select_error = None;
         self.serial_baud_error = None;
         self.paste_error = None;
-        self.paste_notice = None;
+        self.notice = None;
         self.audio_stats = None;
         self.log.line("session restart requested (retry)");
     }
@@ -1010,7 +1144,7 @@ impl PreviewApp {
                 self.device_select_error = None;
                 self.serial_baud_error = None;
                 self.paste_error = None;
-                self.paste_notice = None;
+                self.notice = None;
                 self.texture = None;
                 self.frame_size = None;
                 self.frame_format = None;
@@ -1072,6 +1206,28 @@ impl PreviewApp {
         let is_ch9329 = self.session.backend().is_ch9329();
         let paste_progress = self.session.backend().input().paste_progress();
         let pasting = paste_progress.is_some();
+        let active_layout_id = self
+            .session
+            .backend()
+            .input()
+            .keyboard_layout_id()
+            .to_string();
+        let active_layout_name = self
+            .session
+            .backend()
+            .input()
+            .keyboard_layout()
+            .name
+            .clone();
+        let layout_options: Vec<(String, String)> = self
+            .session
+            .backend()
+            .input()
+            .layout_catalog()
+            .layouts()
+            .map(|layout| (layout.id.clone(), layout.name.clone()))
+            .collect();
+        let layout_summary = format!("{active_layout_name} ({active_layout_id})");
         let pipeline_status_label =
             pipeline_status_text(&self.i18n, &self.stats.status).to_string();
         let selected_device_id = self
@@ -1126,6 +1282,7 @@ impl PreviewApp {
         let audio_popup_open = self.audio_popup_open;
         let serial_popup_open = self.serial_popup_open;
         let language_popup_open = self.language_popup_open;
+        let layout_popup_open = self.keyboard_layout_popup_open;
         let current_language = self.i18n.language();
         let diagnostics_open = self.diagnostics_open;
         let frames_shown = self.frames_shown;
@@ -1136,6 +1293,11 @@ impl PreviewApp {
         let last_sequence = self.stats.last_sequence;
         let identical_streak = self.stats.identical_streak;
         let input_ready = state == SessionState::Ready && input.connected;
+        let connected_label = if input.connected {
+            self.t("status.connected").to_string()
+        } else {
+            self.t("status.offline").to_string()
+        };
 
         let mut volume = self.audio_volume_percent;
         let mut muted = self.audio_muted;
@@ -1158,6 +1320,9 @@ impl PreviewApp {
         let mut language_anchor: Option<egui::Pos2> = None;
         // Outer `Some` = a language choice was made; inner `None` = follow system.
         let mut requested_language: Option<Option<Language>> = None;
+        let mut layout_popup_toggle = false;
+        let mut layout_anchor: Option<egui::Pos2> = None;
+        let mut requested_layout: Option<String> = None;
 
         {
             let mut draw_toolbar = |ui: &mut egui::Ui| {
@@ -1478,7 +1643,41 @@ impl PreviewApp {
                                 Some(language_button.rect.right_bottom() + egui::vec2(0.0, 6.0));
                         }
 
-                        // Keyboard / mouse link indicators (dropped when the
+                        // Keyboard layout picker: shows the active target layout
+                        // name/id and opens the list of built-in + user layouts.
+                        preview_theme::divider(ui);
+                        let layout_color = if layout_popup_open {
+                            palette::ACCENT_BRIGHT
+                        } else if input.connected {
+                            palette::TEXT
+                        } else {
+                            palette::TEXT_MUTED
+                        };
+                        let sent_packets_tip = input.sent_packets.to_string();
+                        let layout_tip = self.tf(
+                            "toolbar.keyboard_layout_tip",
+                            &[
+                                ("layout", active_layout_name.as_str()),
+                                ("id", active_layout_id.as_str()),
+                                ("state", connected_label.as_str()),
+                                ("count", sent_packets_tip.as_str()),
+                            ],
+                        );
+                        let layout_button = preview_theme::icon_button(
+                            ui,
+                            IconKind::Keyboard,
+                            layout_color,
+                            layout_popup_open,
+                            !capturing,
+                        )
+                        .on_hover_text(layout_tip);
+                        if layout_button.clicked() {
+                            layout_popup_toggle = true;
+                            layout_anchor =
+                                Some(layout_button.rect.right_bottom() + egui::vec2(0.0, 6.0));
+                        }
+
+                        // Mouse link indicator (dropped when the
                         // toolbar is very tight, e.g. multi-device + error).
                         if right_space >= 305.0 {
                             preview_theme::divider(ui);
@@ -1495,11 +1694,6 @@ impl PreviewApp {
                             } else {
                                 input_color
                             };
-                            let mouse_state = if input.connected {
-                                self.t("status.connected")
-                            } else {
-                                self.t("status.offline")
-                            };
                             let capture_state = if input.capture.active {
                                 self.t("status.capture_active")
                             } else {
@@ -1509,17 +1703,10 @@ impl PreviewApp {
                                 self.tf(
                                     "toolbar.mouse_tip",
                                     &[
-                                        ("state", mouse_state),
+                                        ("state", connected_label.as_str()),
                                         ("mode", mode_label),
                                         ("capture", capture_state),
                                     ],
-                                ),
-                            );
-                            let sent_packets = input.sent_packets.to_string();
-                            preview_theme::icon(ui, IconKind::Keyboard, input_color).on_hover_text(
-                                self.tf(
-                                    "toolbar.keyboard_tip",
-                                    &[("state", mouse_state), ("count", &sent_packets)],
                                 ),
                             );
                         }
@@ -1722,6 +1909,7 @@ impl PreviewApp {
             if self.audio_popup_open {
                 self.serial_popup_open = false;
                 self.language_popup_open = false;
+                self.keyboard_layout_popup_open = false;
             }
         }
         if serial_popup_toggle {
@@ -1730,6 +1918,7 @@ impl PreviewApp {
             if self.serial_popup_open {
                 self.audio_popup_open = false;
                 self.language_popup_open = false;
+                self.keyboard_layout_popup_open = false;
             }
         }
         if language_popup_toggle {
@@ -1738,6 +1927,16 @@ impl PreviewApp {
             if self.language_popup_open {
                 self.audio_popup_open = false;
                 self.serial_popup_open = false;
+                self.keyboard_layout_popup_open = false;
+            }
+        }
+        if layout_popup_toggle {
+            self.keyboard_layout_popup_open = !self.keyboard_layout_popup_open;
+            self.keyboard_layout_popup_anchor = layout_anchor;
+            if self.keyboard_layout_popup_open {
+                self.audio_popup_open = false;
+                self.serial_popup_open = false;
+                self.language_popup_open = false;
             }
         }
         if request_toggle_diagnostics {
@@ -1909,6 +2108,13 @@ impl PreviewApp {
                                     palette::TEXT_MUTED,
                                 );
                                 ui.add_space(4.0);
+                                preview_theme::meta(
+                                    ui,
+                                    self.t("popup.serial.layout"),
+                                    &layout_summary,
+                                    palette::TEXT_MUTED,
+                                );
+                                ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(self.t("popup.serial.baud_rate"))
                                         .size(11.0)
@@ -2057,6 +2263,84 @@ impl PreviewApp {
         }
         if let Some(choice) = requested_language {
             self.set_ui_language(choice);
+        }
+
+        if self.keyboard_layout_popup_open {
+            if let Some(anchor) = self.keyboard_layout_popup_anchor {
+                let mut close_layout_popup = false;
+                let popup = egui::Area::new(egui::Id::new("openterface-layout-popup"))
+                    .order(egui::Order::Foreground)
+                    .pivot(egui::Align2::RIGHT_TOP)
+                    .fixed_pos(anchor)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(palette::BG_PANEL)
+                            .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_STRONG))
+                            .corner_radius(10)
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(250.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(self.t("popup.layout.title"))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(palette::TEXT),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            preview_theme::pill(
+                                                ui,
+                                                palette::TEXT_MUTED,
+                                                &active_layout_name,
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                egui::ScrollArea::vertical()
+                                    .max_height(320.0)
+                                    .show(ui, |ui| {
+                                        for (id, name) in &layout_options {
+                                            let selected = *id == active_layout_id;
+                                            let label = format!("{name} ({id})");
+                                            if ui
+                                                .selectable_label(selected, label)
+                                                .on_hover_text(id)
+                                                .clicked()
+                                                && !selected
+                                            {
+                                                requested_layout = Some(id.clone());
+                                                close_layout_popup = true;
+                                            }
+                                        }
+                                    });
+                            });
+                    });
+                let popup_rect = popup.response.rect;
+                if close_layout_popup {
+                    self.keyboard_layout_popup_open = false;
+                }
+                let clicked_outside = ctx.input(|input| {
+                    input.pointer.any_click()
+                        && input
+                            .pointer
+                            .interact_pos()
+                            .is_some_and(|pos| !popup_rect.contains(pos))
+                });
+                if clicked_outside && !layout_popup_toggle {
+                    self.keyboard_layout_popup_open = false;
+                }
+                if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    self.keyboard_layout_popup_open = false;
+                }
+            } else {
+                self.keyboard_layout_popup_open = false;
+            }
+        }
+        if let Some(layout_id) = requested_layout {
+            self.change_keyboard_layout(&layout_id);
         }
 
         if self.diagnostics_open {
@@ -2232,6 +2516,14 @@ impl PreviewApp {
                             },
                         );
                         ui.separator();
+                        ui.separator();
+                        preview_theme::meta(
+                            ui,
+                            self.t("diagnostics.layout"),
+                            &layout_summary,
+                            palette::TEXT_MUTED,
+                        );
+                        ui.separator();
                         preview_theme::meta(
                             ui,
                             self.t("diagnostics.device"),
@@ -2268,6 +2560,7 @@ impl PreviewApp {
             // The click that enabled capture belongs to the toolbar; do not
             // forward it (or any motion from this frame) to the target.
             self.audio_popup_open = false;
+            self.keyboard_layout_popup_open = false;
             self.session
                 .backend_mut()
                 .input_mut()
@@ -2335,13 +2628,22 @@ impl PreviewApp {
                         .start_paste(&text, now)
                     {
                         Ok(()) => {
-                            let progress = self.session.backend().input().paste_progress();
-                            let (total, skipped) = progress
-                                .map(|progress| (progress.total_chars, progress.skipped_chars))
-                                .unwrap_or((0, 0));
-                            self.paste_notice = None;
-                            self.log
-                                .line(&format!("paste started total={total} skipped={skipped}"));
+                            let input = self.session.backend().input();
+                            let progress = input.paste_progress();
+                            let (total, skipped, steps) = progress
+                                .map(|progress| {
+                                    (
+                                        progress.total_chars,
+                                        progress.skipped_chars,
+                                        progress.total_steps,
+                                    )
+                                })
+                                .unwrap_or((0, 0, 0));
+                            let layout = input.keyboard_layout_id().to_string();
+                            self.notice = None;
+                            self.log.line(&format!(
+                                "paste started total={total} skipped={skipped} steps={steps} layout={layout}"
+                            ));
                         }
                         Err(error) => {
                             self.paste_error = Some(error.clone());
@@ -2362,7 +2664,7 @@ impl PreviewApp {
                 .input_mut()
                 .suppress_next_pointer_frame();
             if self.session.backend_mut().input_mut().cancel_paste() {
-                self.paste_notice = Some((
+                self.notice = Some((
                     self.t("paste.stopped").to_string(),
                     Instant::now() + Duration::from_millis(1500),
                 ));
@@ -2387,12 +2689,12 @@ impl PreviewApp {
 
     fn draw_paste_overlay(&mut self, ctx: &egui::Context) -> bool {
         let progress = self.session.backend().input().paste_progress();
-        if let Some((_, until)) = &self.paste_notice {
+        if let Some((_, until)) = &self.notice {
             if Instant::now() >= *until {
-                self.paste_notice = None;
+                self.notice = None;
             }
         }
-        let notice = self.paste_notice.as_ref().map(|(text, _)| text.clone());
+        let notice = self.notice.as_ref().map(|(text, _)| text.clone());
         self.paste_overlay_rect = None;
         let mut cancel_clicked = false;
         let top_offset = if self.fullscreen && self.fullscreen_toolbar.visible {
@@ -2402,6 +2704,11 @@ impl PreviewApp {
         } else {
             64.0
         };
+
+        let paste_layout = progress.as_ref().map(|_| {
+            let layout = self.session.backend().input().keyboard_layout();
+            (layout.name.clone(), layout.id.clone())
+        });
 
         if let Some(progress) = progress {
             let response = egui::Area::new(egui::Id::new("openterface-paste-overlay"))
@@ -2446,6 +2753,17 @@ impl PreviewApp {
                                     .size(10.5)
                                     .color(palette::TEXT_MUTED),
                             );
+                            if let Some((name, id)) = &paste_layout {
+                                let text = self.tf(
+                                    "paste.layout",
+                                    &[("name", name.as_str()), ("id", id.as_str())],
+                                );
+                                ui.label(
+                                    egui::RichText::new(text)
+                                        .size(10.0)
+                                        .color(palette::TEXT_FAINT),
+                                );
+                            }
                             if preview_theme::soft_button(
                                 ui,
                                 self.t("paste.stop"),
@@ -2772,7 +3090,7 @@ impl eframe::App for PreviewApp {
             && ctx.input(|input| input.key_pressed(egui::Key::Escape))
             && self.session.backend_mut().input_mut().cancel_paste()
         {
-            self.paste_notice = Some((
+            self.notice = Some((
                 self.t("paste.stopped").to_string(),
                 Instant::now() + Duration::from_millis(1500),
             ));
@@ -2912,10 +3230,14 @@ impl eframe::App for PreviewApp {
                 } else {
                     self.tf("paste.complete", &[("count", count.as_str())])
                 };
-                self.paste_notice = Some((notice, now + Duration::from_millis(1800)));
+                self.notice = Some((notice, now + Duration::from_millis(1800)));
                 self.log.line(&format!(
-                    "paste complete total={} skipped={}",
-                    progress.total_chars, progress.skipped_chars
+                    "paste complete total={} skipped={} total_steps={} steps_sent={} layout={}",
+                    progress.total_chars,
+                    progress.skipped_chars,
+                    progress.total_steps,
+                    progress.steps_sent,
+                    self.session.backend().input().keyboard_layout_id(),
                 ));
             }
         }
@@ -2925,6 +3247,7 @@ impl eframe::App for PreviewApp {
         let popup_open = self.audio_popup_open
             || self.serial_popup_open
             || self.language_popup_open
+            || self.keyboard_layout_popup_open
             || egui::Popup::is_any_open(ctx);
         let became_hidden = self.fullscreen_toolbar.update(
             self.fullscreen,
@@ -2937,6 +3260,7 @@ impl eframe::App for PreviewApp {
             self.audio_popup_open = false;
             self.serial_popup_open = false;
             self.language_popup_open = false;
+            self.keyboard_layout_popup_open = false;
         }
         self.draw_status_bar(ctx);
 
@@ -3486,5 +3810,48 @@ mod tests {
 
         // Different sizes never collide.
         assert_ne!(frame_hash(&frame[..8]), frame_hash(&frame[..4]));
+    }
+
+    #[test]
+    fn keyboard_layout_resolution_prefers_cli_then_settings_then_default() {
+        let catalog = LayoutCatalog::builtin();
+        assert_eq!(
+            resolve_keyboard_layout(Some("qwertz_de"), Some("azerty_fr"), &catalog),
+            ("qwertz_de".to_string(), "cli")
+        );
+        assert_eq!(
+            resolve_keyboard_layout(None, Some("azerty_fr"), &catalog),
+            ("azerty_fr".to_string(), "settings")
+        );
+        assert_eq!(
+            resolve_keyboard_layout(Some("  qwerty_uk  "), Some("azerty_fr"), &catalog),
+            ("qwerty_uk".to_string(), "cli")
+        );
+        // Unknown ids are skipped in favour of the next source.
+        assert_eq!(
+            resolve_keyboard_layout(Some("does_not_exist"), Some("qwerty_uk"), &catalog),
+            ("qwerty_uk".to_string(), "settings")
+        );
+        assert_eq!(
+            resolve_keyboard_layout(Some("  "), Some("nope"), &catalog),
+            ("qwerty_us".to_string(), "default")
+        );
+        assert_eq!(
+            resolve_keyboard_layout(None, None, &catalog),
+            ("qwerty_us".to_string(), "default")
+        );
+
+        // A catalog without qwerty_us falls back to its first layout.
+        let mut custom = LayoutCatalog::empty();
+        let layout = openterface_input::parse_layout_json(
+            "custom_only",
+            r#"{ "name": "Custom Only", "key_map": { "Key_A": "0x04" } }"#,
+        )
+        .expect("parse custom layout");
+        custom.insert(layout);
+        assert_eq!(
+            resolve_keyboard_layout(None, Some("qwertz_de"), &custom),
+            ("custom_only".to_string(), "default")
+        );
     }
 }

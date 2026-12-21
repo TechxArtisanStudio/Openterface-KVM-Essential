@@ -112,6 +112,13 @@ fn video_usage_errors_exit_with_code_two() {
         &["--video", "--language", "zh"],
         &["--hardware", "--language", "auto"],
         &["--audio", "--language", "en"],
+        &["--preview", "--keyboard-layout"],
+        &["--preview", "--keyboard-layout", ""],
+        &["--preview", "--keyboard-layout", "not-a-layout"],
+        &["--probe", "--keyboard-layout", "qwerty_us"],
+        &["--video", "--keyboard-layout", "qwertz_de"],
+        &["--hardware", "--keyboard-layout", "qwerty_uk"],
+        &["--audio", "--keyboard-layout", "azerty_fr"],
     ];
     for args in cases {
         let output = binary().args(*args).output().expect("run usage error");
@@ -138,6 +145,7 @@ fn help_mentions_video_and_preview_modes() {
     assert!(stdout.contains("--volume"));
     assert!(stdout.contains("--mute"));
     assert!(stdout.contains("--language"));
+    assert!(stdout.contains("--keyboard-layout"));
 }
 
 #[test]
@@ -159,6 +167,52 @@ fn language_option_lists_supported_codes_on_usage_errors() {
     let stderr = String::from_utf8_lossy(&invalid.stderr);
     assert!(stderr.contains("klingon"));
     assert!(stderr.contains("auto, en, zh, ja, ko, de, fr, es, it, pt, ru, da, sv, ro"));
+}
+
+#[test]
+fn keyboard_layout_option_lists_available_ids_on_usage_errors() {
+    let missing = binary()
+        .args(["--preview", "--keyboard-layout"])
+        .output()
+        .expect("run --preview --keyboard-layout");
+    assert_eq!(missing.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("--keyboard-layout"));
+    for id in [
+        "qwerty_us",
+        "qwertz_de",
+        "azerty_fr",
+        "qwerty_uk",
+        "japanese",
+    ] {
+        assert!(stderr.contains(id), "missing layout id {id} in: {stderr}");
+    }
+
+    let empty = binary()
+        .args(["--preview", "--keyboard-layout", "   "])
+        .output()
+        .expect("run --preview --keyboard-layout blank");
+    assert_eq!(empty.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&empty.stderr);
+    assert!(stderr.contains("--keyboard-layout"));
+    assert!(stderr.contains("qwertz_de"));
+
+    let invalid = binary()
+        .args(["--preview", "--keyboard-layout", "not-a-layout"])
+        .output()
+        .expect("run --preview --keyboard-layout not-a-layout");
+    assert_eq!(invalid.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(stderr.contains("--keyboard-layout"));
+    assert!(stderr.contains("not-a-layout"));
+    assert!(stderr.contains("qwertz_de"));
+
+    let wrong_mode = binary()
+        .args(["--probe", "--keyboard-layout", "qwerty_us"])
+        .output()
+        .expect("run --probe --keyboard-layout qwerty_us");
+    assert_eq!(wrong_mode.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&wrong_mode.stderr).contains("--preview"));
 }
 
 #[cfg(target_os = "macos")]
