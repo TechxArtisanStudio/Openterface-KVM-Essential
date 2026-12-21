@@ -106,6 +106,12 @@ fn video_usage_errors_exit_with_code_two() {
         &["--preview", "--volume", "50"],
         &["--preview", "--mute"],
         &["--hardware", "--duration-ms", "100"],
+        &["--preview", "--language"],
+        &["--preview", "--language", "klingon"],
+        &["--probe", "--language", "zh"],
+        &["--video", "--language", "zh"],
+        &["--hardware", "--language", "auto"],
+        &["--audio", "--language", "en"],
     ];
     for args in cases {
         let output = binary().args(*args).output().expect("run usage error");
@@ -131,6 +137,28 @@ fn help_mentions_video_and_preview_modes() {
     assert!(stdout.contains("--duration-ms"));
     assert!(stdout.contains("--volume"));
     assert!(stdout.contains("--mute"));
+    assert!(stdout.contains("--language"));
+}
+
+#[test]
+fn language_option_lists_supported_codes_on_usage_errors() {
+    let missing = binary()
+        .args(["--preview", "--language"])
+        .output()
+        .expect("run --preview --language");
+    assert_eq!(missing.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("--language"));
+    assert!(stderr.contains("auto, en, zh, ja, ko, de, fr, es, it, pt, ru, da, sv, ro"));
+
+    let invalid = binary()
+        .args(["--preview", "--language", "klingon"])
+        .output()
+        .expect("run --preview --language klingon");
+    assert_eq!(invalid.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(stderr.contains("klingon"));
+    assert!(stderr.contains("auto, en, zh, ja, ko, de, fr, es, it, pt, ru, da, sv, ro"));
 }
 
 #[cfg(target_os = "macos")]

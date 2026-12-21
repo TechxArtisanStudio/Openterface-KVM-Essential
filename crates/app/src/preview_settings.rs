@@ -1,8 +1,8 @@
 //! Persistent preview preferences shared by the macOS/Windows GUI.
 //!
-//! Only the CH9329 serial baudrate selection is stored for now. The file is
-//! intentionally small JSON so it can be edited or removed safely; invalid or
-//! unsupported values are ignored on load.
+//! The CH9329 serial baudrate selection and the UI language preference are
+//! stored. The file is intentionally small JSON so it can be edited or removed
+//! safely; invalid or unsupported values are ignored on load.
 
 use std::path::{Path, PathBuf};
 
@@ -10,10 +10,16 @@ use serde::{Deserialize, Serialize};
 
 use openterface_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
 
+use crate::i18n::Language;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ch9329_baudrate: Option<u32>,
+    /// Explicit UI language code (`en`, `zh`, ...). `None` follows the system
+    /// language; `"auto"` is also accepted on load and normalized to `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_language: Option<String>,
 }
 
 impl PreviewSettings {
@@ -45,10 +51,28 @@ impl PreviewSettings {
         std::fs::write(path, text).map_err(|error| error.to_string())
     }
 
+    /// Parsed explicit UI language preference, if valid.
+    pub fn language_setting(&self) -> Option<Language> {
+        self.ui_language.as_deref().and_then(Language::parse)
+    }
+
     fn sanitize(&mut self) {
         if let Some(baudrate) = self.ch9329_baudrate {
             if baudrate != CH9329_BAUDRATE_LOW && baudrate != CH9329_BAUDRATE_HIGH {
                 self.ch9329_baudrate = None;
+            }
+        }
+        if let Some(raw) = self.ui_language.take() {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                // Automatic language selection is represented by omitting the
+                // field, keeping old and new settings files consistent.
+                self.ui_language = None;
+            } else if let Some(language) = Language::parse(trimmed) {
+                self.ui_language = Some(language.code().to_string());
+            } else {
+                eprintln!("warning: ignoring unsupported ui_language '{raw}' in preview settings");
+                self.ui_language = None;
             }
         }
     }
@@ -96,6 +120,7 @@ mod tests {
 
         let settings = PreviewSettings {
             ch9329_baudrate: Some(CH9329_BAUDRATE_LOW),
+            ui_language: None,
         };
         settings.save_to(&path).expect("save settings");
         assert_eq!(
@@ -119,5 +144,58 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(PreviewSettings::load_from(&path).is_err());
         assert_eq!(PreviewSettings::default().ch9329_baudrate, None);
+        assert_eq!(PreviewSettings::default().ui_language, None);
+    }
+
+    #[test]
+    fn round_trips_ui_language_and_keeps_old_settings_compatible() {
+        let path = temp_path("ui-language");
+        let _ = std::fs::remove_file(&path);
+
+        let settings = PreviewSettings {
+            ch9329_baudrate: Some(CH9329_BAUDRATE_HIGH),
+            ui_language: Some("zh".to_string()),
+        };
+        settings.save_to(&path).expect("save settings");
+        let loaded = PreviewSettings::load_from(&path).expect("load settings");
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.language_setting(), Some(Language::Zh));
+
+        // Settings written before ui_language existed still load.
+        std::fs::write(&path, r#"{ "ch9329_baudrate": 115200 }"#).expect("write old settings");
+        let old = PreviewSettings::load_from(&path).expect("load old settings");
+        assert_eq!(old.ch9329_baudrate, Some(CH9329_BAUDRATE_HIGH));
+        assert_eq!(old.ui_language, None);
+        assert_eq!(old.language_setting(), None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sanitizes_ui_language_values() {
+        let path = temp_path("ui-language-sanitize");
+        let _ = std::fs::remove_file(&path);
+
+        for (raw, expected) in [
+            (r#"{ "ui_language": "zh-CN" }"#, Some("zh")),
+            (r#"{ "ui_language": "se" }"#, Some("sv")),
+            (r#"{ "ui_language": "AUTO" }"#, None),
+            (r#"{ "ui_language": "klingon" }"#, None),
+            (r#"{ "ui_language": "" }"#, None),
+            (r#"{ "ui_language": 42 }"#, None),
+        ] {
+            std::fs::write(&path, raw).expect("write settings");
+            let loaded = PreviewSettings::load_from(&path).unwrap_or_default();
+            assert_eq!(
+                loaded.ui_language.as_deref(),
+                expected,
+                "unexpected sanitize result for {raw}"
+            );
+        }
+        // Wrong JSON type fails to deserialize and falls back to default.
+        std::fs::write(&path, r#"{ "ui_language": 42 }"#).expect("write wrong type");
+        assert!(PreviewSettings::load_from(&path).is_err());
+
+        let _ = std::fs::remove_file(&path);
     }
 }

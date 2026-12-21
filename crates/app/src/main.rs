@@ -16,12 +16,15 @@ mod audio;
 mod clipboard;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod hardware;
+mod i18n;
 #[cfg(target_os = "macos")]
 mod macos_audio;
 #[cfg(target_os = "macos")]
 mod macos_video;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod preview;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod preview_fonts;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod preview_input;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -45,6 +48,7 @@ use openterface_platform::{
     enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
 };
 
+use crate::i18n::LanguagePreference;
 use crate::probe::{build_report, render_json, render_text};
 
 const HELP: &str = "\
@@ -59,6 +63,7 @@ USAGE:
     openterface --audio [--json] [--device <input-uid>] [--duration-ms <n>]
                         [--volume <0-100>] [--mute] [--log <path>]
     openterface --preview [--device <unique-id>] [--log <path>]
+                        [--language <auto|code>]
     openterface --version
     openterface --help
 
@@ -85,6 +90,13 @@ OPTIONS:
                        devices and AVFoundation cameras on macOS; the full
                        Windows port-chain / multi-user unique pairing is not
                        implemented yet (see README)
+    --language         Interface language for --preview: 'auto' follows the
+                       system language, or one of the supported language codes
+                       (en, zh, ja, ko, de, fr, es, it, pt, ru, da, sv, ro).
+                       Overrides the saved preference; 'auto' keeps following
+                       the system language (default: saved preference, then
+                       system language, then en). Runtime switching is also
+                       available from the toolbar language button
     --device           Video device unique id / camera path for --video/--preview,
                        or audio input unique id for --audio (default: the matched
                        Openterface device; audio never falls back to the default
@@ -188,6 +200,7 @@ fn main() -> ExitCode {
     let mut volume: u32 = 80;
     let mut mute = false;
     let mut log_path: Option<String> = None;
+    let mut language: Option<LanguagePreference> = None;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -264,6 +277,25 @@ fn main() -> ExitCode {
                     return ExitCode::from(EXIT_USAGE);
                 }
             },
+            "--language" => match iter.next() {
+                Some(value) => match LanguagePreference::parse(value) {
+                    Some(preference) => language = Some(preference),
+                    None => {
+                        eprintln!(
+                            "--language expects one of: {} (got '{value}')",
+                            LanguagePreference::supported_codes()
+                        );
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                },
+                None => {
+                    eprintln!(
+                        "--language requires a value (one of: {})",
+                        LanguagePreference::supported_codes()
+                    );
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            },
             "-h" | "--help" => {
                 println!("{HELP}");
                 return ExitCode::SUCCESS;
@@ -295,6 +327,11 @@ fn main() -> ExitCode {
         eprintln!(
             "no command given; try --probe, --hardware, --video, --audio, --preview or --help"
         );
+        return ExitCode::from(EXIT_USAGE);
+    }
+
+    if !preview_mode && language.is_some() {
+        eprintln!("--language only applies to --preview");
         return ExitCode::from(EXIT_USAGE);
     }
 
@@ -440,7 +477,7 @@ fn main() -> ExitCode {
         video::set_diagnostic_log_path(Some(Path::new(path)));
     }
     match video::prepare_preview(device.as_deref()) {
-        Ok(prepared) => run_preview(prepared, log_path.as_deref()),
+        Ok(prepared) => run_preview(prepared, log_path.as_deref(), language),
         Err(error) => {
             eprintln!("preview unavailable: {}", error.message);
             if let Some(path) = log_path.as_deref() {
@@ -480,10 +517,14 @@ fn run_hardware(_hardware_mode: bool, _serial_path: Option<String>, _json: bool)
     ExitCode::from(EXIT_USAGE)
 }
 
-fn run_preview(prepared: video::PreviewSource, log_path: Option<&str>) -> ExitCode {
+fn run_preview(
+    prepared: video::PreviewSource,
+    log_path: Option<&str>,
+    language: Option<LanguagePreference>,
+) -> ExitCode {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        match preview::run(prepared, log_path.map(Path::new)) {
+        match preview::run(prepared, log_path.map(Path::new), language) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("preview failed: {error}");
@@ -493,7 +534,7 @@ fn run_preview(prepared: video::PreviewSource, log_path: Option<&str>) -> ExitCo
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (prepared, log_path);
+        let _ = (prepared, log_path, language);
         eprintln!("--preview is only implemented on macOS and Windows in this phase");
         ExitCode::from(EXIT_VIDEO_UNSUPPORTED)
     }

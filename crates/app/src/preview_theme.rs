@@ -155,6 +155,8 @@ pub enum IconKind {
     Cable,
     /// Warning triangle with an exclamation mark.
     Warning,
+    /// Globe (interface language picker).
+    Language,
 }
 
 /// Paint `kind` centered inside `rect`, scaling strokes with `rect.width()`.
@@ -262,6 +264,17 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
             ]));
             painter.add(line(vec![p(0.50, 0.40), p(0.50, 0.62)]));
             painter.circle_filled(p(0.50, 0.76), s * 0.055, color);
+        }
+        IconKind::Language => {
+            painter.circle_stroke(p(0.50, 0.50), s * 0.36, stroke);
+            let meridian: Vec<Pos2> = (0..=20)
+                .map(|step| {
+                    let theta = std::f32::consts::TAU * step as f32 / 20.0;
+                    p(0.50 + 0.17 * theta.sin(), 0.50 - 0.36 * theta.cos())
+                })
+                .collect();
+            painter.add(line(meridian));
+            painter.add(line(vec![p(0.14, 0.50), p(0.86, 0.50)]));
         }
     }
 }

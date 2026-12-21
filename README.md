@@ -56,6 +56,18 @@ open target/Openterface.app --args --preview --log /tmp/op_preview.log
 # 多设备限制：按匹配设备列表 + AVFoundation 摄像头选择，未实现完整 Windows 端口链/多户唯一配对
 ```
 
+## 界面多语言（UI i18n）
+
+`--preview` 界面支持运行时切换语言、跟随系统语言与选择持久化（详见 [多语言方案计划](docs/UI_MultiLanguage_Plan.md)）：
+
+- 当前内置语言：`en`（English）、`zh`（简体中文，先作为完整译文基线）。其余 Qt 对齐语言（`ja/ko/de/fr/es/it/pt/ru/da/sv/ro`）的目录将在后续补齐，补齐后会自动出现在语言菜单并可用 `--language` 选择。
+- 工具栏地球图标可即时切换（本族语显示名，无需重启）；"跟随系统"会跟随系统首选语言。选择写入预览设置文件（`ui_language` 字段），旧设置文件自动兼容。
+- 命令行：`--preview --language auto|<code>`（仅 `--preview` 有效；非法/缺值退出码 2 并列出支持代码）。优先级：`--language` > 设置文件 > 系统语言 > `en`；`zh-CN`、`zh_Hans`、`se`（映射 `sv`）等 BCP-47/POSIX 标签会归一化。
+- 系统语言探测：`LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE` 环境变量优先，否则用 `sys-locale`（macOS `CFLocaleCopyPreferredLanguages`、Windows `GetUserPreferredUILanguages`）。
+- 字体：启动时从系统加载 CJK/西里尔回退字体（macOS：PingFang/Hiragino Sans GB/STHeiti/AppleSDGothicNeo/Arial Unicode；Windows：Microsoft YaHei/Yu Gothic/Malgun Gothic/Segoe UI/Arial），追加到比例/等宽字族末尾，不打包进二进制；缺失或加载失败会跳过并写入 `--log` 的 `fonts loaded=[...] missing=[...] failed=[...]` 行。
+- 限制：CLI/JSON/`--log`/`--help` 保持英文稳定接口；底层错误原文（系统/后端详情）不翻译，仅翻译外层模板；不做 RTL/复杂文字整形。
+- 贡献翻译：复制 `crates/app/locales/en.json` 为 `crates/app/locales/<code>.json` 并逐键翻译（`{name}` 占位符必须保留），在 `crates/app/src/i18n.rs` 的 `raw_catalog()` 增加 `include_str!` 分支；`Language::available()` 只列出完整覆盖英文 key 的语言，`cargo test -p openterface-app` 会校验 key/占位符一致性与源码 `t()/tf()` key 扫描。
+
 ## Windows 开发与测试环境
 
 Windows 原生后端按 [Windows 支持计划](docs/Windows_Support_Plan.md) 分阶段补齐（当前 W0–W4：原生枚举 + HID/串口 + Media Foundation 视频 + WASAPI 音频 + `--preview` egui UI；打包 CI 与真机矩阵待 W5/W6）。Windows 与 macOS 共用 `openterface-video::default_preferences()`，优先协商 1080p60/50（MJPEG → YUY2 → NV12 → BGRA），不支持时回退 30fps。本地构建需要 Rust 1.100.1（`rust-toolchain.toml`）、C 编译器（MSYS2 gcc 或 MSVC）与 libclang（bindgen）。Git Bash 示例：

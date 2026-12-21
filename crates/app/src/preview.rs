@@ -20,10 +20,13 @@ use eframe::egui;
 use openterface_audio::{LoopbackStats, LoopbackStatus};
 use openterface_core::{UsbMode, VideoInputStatus};
 use openterface_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
-use openterface_kvm::{SessionConfig, SessionOrchestrator, SessionState, Subsystem};
+use openterface_kvm::{ErrorClass, SessionConfig, SessionOrchestrator, SessionState, Subsystem};
+use openterface_platform::Generation;
 use openterface_video::{letterbox, Frame, FrameFormat, PipelineStatus, VideoFormat};
 
 use crate::clipboard::read_clipboard_text;
+use crate::i18n::{resolve_language, Catalog, Language, LanguagePreference};
+use crate::preview_fonts;
 use crate::preview_input::VideoGeometry;
 use crate::preview_session::{spawn_discovery_poll, DiscoveryPoller, PreviewBackend, RawSnapshot};
 use crate::preview_settings::PreviewSettings;
@@ -208,7 +211,153 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
-pub fn run(prepared: PreviewSource, log_path: Option<&Path>) -> Result<(), String> {
+/// Localized display text for a session state (the crate `label()` stays English).
+fn session_state_text(catalog: &Catalog, state: SessionState) -> &str {
+    catalog.t(match state {
+        SessionState::Discovering => "state.session.discovering",
+        SessionState::Opening => "state.session.opening",
+        SessionState::Initializing => "state.session.initializing",
+        SessionState::Ready => "state.session.ready",
+        SessionState::Reconnecting => "state.session.reconnecting",
+        SessionState::Disconnected => "state.session.disconnected",
+    })
+}
+
+/// Localized display text for an error class classification.
+fn error_class_text(catalog: &Catalog, class: ErrorClass) -> &str {
+    catalog.t(match class {
+        ErrorClass::Transient => "state.error.transient",
+        ErrorClass::Unplugged => "state.error.unplugged",
+        ErrorClass::Permission => "state.error.permission",
+        ErrorClass::Unsupported => "state.error.unsupported",
+    })
+}
+
+/// Localized display text for a capture pipeline status.
+fn pipeline_status_text<'a>(catalog: &'a Catalog, status: &PipelineStatus) -> &'a str {
+    catalog.t(match status {
+        PipelineStatus::Starting => "state.pipeline.starting",
+        PipelineStatus::Streaming => "state.pipeline.streaming",
+        PipelineStatus::Disconnected => "state.pipeline.disconnected",
+        PipelineStatus::NoSignal => "state.pipeline.no_signal",
+        PipelineStatus::Failed(_) => "state.pipeline.failed",
+        PipelineStatus::Stopped => "state.pipeline.stopped",
+    })
+}
+
+/// Localized display text for an audio loopback status.
+fn loopback_status_text<'a>(catalog: &'a Catalog, status: &LoopbackStatus) -> &'a str {
+    catalog.t(match status {
+        LoopbackStatus::Starting => "state.loopback.starting",
+        LoopbackStatus::Streaming => "state.loopback.streaming",
+        LoopbackStatus::Reconnecting => "state.loopback.reconnecting",
+        LoopbackStatus::Stopped => "state.loopback.stopped",
+        LoopbackStatus::Failed(_) => "state.loopback.failed",
+    })
+}
+
+/// Localize the outer template of known user-facing error strings coming from
+/// the input/session/clipboard modules while keeping the underlying English
+/// detail as `{error}` / `{detail}`.
+fn localize_error(catalog: &Catalog, error: &str) -> String {
+    let exact = match error {
+        "serial session is not open" => Some("error.serial_not_open"),
+        "control session is not open" => Some("error.control_not_open"),
+        "clipboard is empty" => Some("error.clipboard_empty"),
+        "clipboard text is empty" => Some("error.clipboard_text_empty"),
+        "baudrate selection is only supported on CH9329" => Some("error.baudrate_ch9329_only"),
+        "no matched Openterface serial device" => Some("error.no_serial_device"),
+        "no serial port device found" => Some("error.no_serial_port"),
+        "matched device has no serial node" => Some("error.no_serial_node"),
+        "no matched Openterface control device" => Some("error.no_control_device"),
+        "clipboard lock poisoned" => Some("error.clipboard_lock"),
+        "clipboard has no text" => Some("error.clipboard_no_text"),
+        "lock clipboard memory failed" => Some("error.clipboard_lock_memory"),
+        _ => None,
+    };
+    if let Some(key) = exact {
+        return catalog.t(key).to_string();
+    }
+    if let Some(rest) = error.strip_prefix("clipboard has no typeable ASCII characters (") {
+        if let Some(skipped) = rest.strip_suffix(" skipped)") {
+            return catalog.tf("error.clipboard_no_ascii", &[("skipped", skipped)]);
+        }
+    }
+    if let Some(baudrate) = error.strip_prefix("unsupported CH9329 baudrate ") {
+        return catalog.tf("error.unsupported_baudrate", &[("baudrate", baudrate)]);
+    }
+    if let Some(detail) = error.strip_prefix("input send failed: ") {
+        return catalog.tf("error.send_failed", &[("error", detail)]);
+    }
+    if let Some(detail) = error.strip_prefix("control init failed: ") {
+        return catalog.tf("error.control_init", &[("error", detail)]);
+    }
+    // Check the more specific "open clipboard: ..." before the generic
+    // "open <port>: ..." template.
+    if let Some(detail) = error.strip_prefix("open clipboard: ") {
+        return catalog.tf("error.clipboard_open", &[("error", detail)]);
+    }
+    if let Some(rest) = error.strip_prefix("open ") {
+        if let Some((port, detail)) = rest.split_once(": ") {
+            return catalog.tf("error.open_serial", &[("port", port), ("error", detail)]);
+        }
+    }
+    if let Some(rest) = error.strip_prefix("device ") {
+        if let Some(device) = rest.strip_suffix(" is no longer present") {
+            return catalog.tf("error.device_not_present", &[("device", device)]);
+        }
+        if let Some(device) = rest.strip_suffix(" has no video capture device") {
+            return catalog.tf("error.device_no_video", &[("device", device)]);
+        }
+    }
+    if let Some(detail) = error.strip_prefix("get clipboard data: ") {
+        return catalog.tf("error.clipboard_get_data", &[("error", detail)]);
+    }
+    if let Some(detail) = error.strip_prefix("pbpaste failed to start: ") {
+        return catalog.tf("error.pbpaste_start", &[("error", detail)]);
+    }
+    if let Some(rest) = error.strip_prefix("pbpaste failed (") {
+        if let Some(detail) = rest.strip_suffix(')') {
+            return catalog.tf("error.pbpaste_failed", &[("error", detail)]);
+        }
+    }
+    error.to_string()
+}
+
+/// Localized display text for a device generation (model names stay brand-like,
+/// `unknown` is translated).
+fn generation_text(catalog: &Catalog, generation: Generation) -> &str {
+    catalog.t(match generation {
+        Generation::MiniKvm => "state.generation.mini_kvm",
+        Generation::KvmGoGen3 => "state.generation.kvm_go_gen3",
+        Generation::V3 => "state.generation.v3",
+        Generation::Unknown => "state.generation.unknown",
+    })
+}
+
+/// Localize the fallback warning pill shown when relative pointer capture is
+/// unavailable on this platform.
+fn pointer_policy_text(catalog: &Catalog, reason: &str) -> String {
+    let key = match reason {
+        "macOS supports CursorGrabMode::Locked" => "input.policy.macos_locked",
+        "Windows supports CursorGrabMode::Locked" => "input.policy.windows_locked",
+        "X11 uses CursorGrabMode::Confined (winit 0.30 rejects Locked)" => {
+            "input.policy.x11_confined"
+        }
+        "Wayland pointer lock is unavailable; using absolute mode" => {
+            "input.policy.wayland_unavailable"
+        }
+        "relative pointer capture is unsupported on this platform" => "input.policy.unsupported",
+        _ => return reason.to_string(),
+    };
+    catalog.t(key).to_string()
+}
+
+pub fn run(
+    prepared: PreviewSource,
+    log_path: Option<&Path>,
+    language: Option<LanguagePreference>,
+) -> Result<(), String> {
     let log_path: Option<PathBuf> = log_path.map(Path::to_path_buf);
     let title = format!("Openterface KVM - {}", env!("CARGO_PKG_VERSION"));
     let mut viewport = egui::ViewportBuilder::default()
@@ -225,7 +374,14 @@ pub fn run(prepared: PreviewSource, log_path: Option<&Path>) -> Result<(), Strin
     eframe::run_native(
         &title,
         options,
-        Box::new(move |cc| Ok(Box::new(PreviewApp::new(cc, prepared, log_path.as_deref())))),
+        Box::new(move |cc| {
+            Ok(Box::new(PreviewApp::new(
+                cc,
+                prepared,
+                log_path.as_deref(),
+                language,
+            )))
+        }),
     )
     .map_err(|error| error.to_string())
 }
@@ -316,6 +472,13 @@ struct PreviewApp {
     paste_error: Option<String>,
     paste_notice: Option<(String, Instant)>,
     paste_overlay_rect: Option<egui::Rect>,
+    i18n: Catalog,
+    system_language: Option<Language>,
+    /// `true` when the current language is an explicit choice rather than
+    /// following the system locale (controls the language menu highlight).
+    language_explicit: bool,
+    language_popup_open: bool,
+    language_popup_anchor: Option<egui::Pos2>,
 }
 
 impl PreviewApp {
@@ -323,15 +486,34 @@ impl PreviewApp {
         cc: &eframe::CreationContext<'_>,
         prepared: PreviewSource,
         log_path: Option<&Path>,
+        language: Option<LanguagePreference>,
     ) -> Self {
         preview_theme::install(&cc.egui_ctx);
         let mut log = DiagLog::open(log_path);
+        let font_report = preview_fonts::install(&cc.egui_ctx);
+        log.line(&font_report.log_line());
         let _ = openterface_platform::register_host_backends();
         let config = SessionConfig::default();
         let format = prepared.format;
         let device_unique_id = prepared.device_unique_id.clone();
         let selection_reason = prepared.selection_reason.clone();
-        let settings = PreviewSettings::load();
+        let system_language = crate::i18n::system_language();
+        let mut settings = PreviewSettings::load();
+        if matches!(language, Some(LanguagePreference::Auto)) && settings.ui_language.is_some() {
+            // `--language auto` stores the automatic preference explicitly.
+            settings.ui_language = None;
+            if let Err(error) = settings.save() {
+                log.line(&format!("settings save failed error={error}"));
+            }
+        }
+        let language_explicit = match language {
+            Some(LanguagePreference::Auto) => false,
+            Some(LanguagePreference::Fixed(_)) => true,
+            None => settings.ui_language.is_some(),
+        };
+        let effective_language =
+            resolve_language(language, settings.language_setting(), system_language);
+        let i18n = Catalog::new(effective_language);
         let mut backend = PreviewBackend::new(prepared);
         backend.set_ch9329_baudrate_preference(settings.ch9329_baudrate);
         let session = SessionOrchestrator::new(config, backend);
@@ -339,7 +521,7 @@ impl PreviewApp {
         let now = Instant::now();
         log.line(&format!("input {}", session.backend().input().summary()));
         log.line(&format!(
-            "start version={} device={} selection={} format={} log=enabled session_poll_ms={} debounce_ms={} reconnect_interval_ms={} max_reconnect_attempts={}",
+            "start version={} device={} selection={} format={} log=enabled session_poll_ms={} debounce_ms={} reconnect_interval_ms={} max_reconnect_attempts={} ui_language={}",
             env!("CARGO_PKG_VERSION"),
             device_unique_id,
             selection_reason,
@@ -348,6 +530,7 @@ impl PreviewApp {
             config.debounce_for_current_os(),
             config.reconnect_interval_ms,
             config.max_reconnect_attempts,
+            effective_language.code(),
         ));
         Self {
             session,
@@ -393,6 +576,46 @@ impl PreviewApp {
             paste_error: None,
             paste_notice: None,
             paste_overlay_rect: None,
+            i18n,
+            system_language,
+            language_explicit,
+            language_popup_open: false,
+            language_popup_anchor: None,
+        }
+    }
+
+    /// Translate `key` with the current UI language.
+    fn t(&self, key: &'static str) -> &str {
+        self.i18n.t(key)
+    }
+
+    /// Translate `key` and substitute `{name}` placeholders.
+    fn tf(&self, key: &'static str, args: &[(&str, &str)]) -> String {
+        self.i18n.tf(key, args)
+    }
+
+    /// Switch the UI language at runtime and persist the explicit choice.
+    fn set_ui_language(&mut self, language: Option<Language>) {
+        let effective = match language {
+            Some(language) => language,
+            None => self.system_language.unwrap_or(Language::En),
+        };
+        self.i18n = Catalog::new(effective);
+        self.language_explicit = language.is_some();
+        self.settings.ui_language = language.map(|language| language.code().to_string());
+        let save_result = self.settings.save();
+        let preference = if language.is_some() {
+            "explicit"
+        } else {
+            "system"
+        };
+        self.log.line(&format!(
+            "ui language changed preference={preference} code={}",
+            effective.code()
+        ));
+        if let Err(error) = save_result {
+            self.log
+                .line(&format!("settings save failed error={error}"));
         }
     }
 
@@ -402,6 +625,7 @@ impl PreviewApp {
         if self.fullscreen {
             self.audio_popup_open = false;
             self.serial_popup_open = false;
+            self.language_popup_open = false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
@@ -681,17 +905,21 @@ impl PreviewApp {
                     .session
                     .machine()
                     .last_error()
-                    .unwrap_or("device disconnected");
-                let mut text = format!("Reconnecting: {error}");
+                    .unwrap_or_else(|| self.t("error.device_disconnected"));
+                let mut text = self.tf("banner.reconnecting", &[("error", error)]);
                 if let Some(class) = self.session.last_error_class() {
-                    text.push_str(&format!(" [{}]", class.label()));
+                    text.push_str(&self.tf(
+                        "banner.error_class_suffix",
+                        &[("class", error_class_text(&self.i18n, class))],
+                    ));
                 }
                 let attempts = self.session.machine().reconnect_attempts();
                 if attempts > 0 {
-                    text.push_str(&format!(
-                        " (attempt {}/{})",
-                        attempts,
-                        self.session.config().max_reconnect_attempts
+                    let attempts = attempts.to_string();
+                    let max = self.session.config().max_reconnect_attempts.to_string();
+                    text.push_str(&self.tf(
+                        "banner.attempt_suffix",
+                        &[("attempts", &attempts), ("max", &max)],
                     ));
                 }
                 lines.push(text);
@@ -701,51 +929,55 @@ impl PreviewApp {
                     .session
                     .machine()
                     .last_error()
-                    .unwrap_or("session stopped");
-                lines.push(format!(
-                    "Session disconnected: {error}. Click Retry to reconnect."
-                ));
+                    .unwrap_or_else(|| self.t("error.session_stopped"));
+                lines.push(self.tf("banner.disconnected", &[("error", error)]));
             }
             _ => {}
         }
         if state == SessionState::Ready {
             if let Some(error) = self.session.video_error() {
-                lines.push(format!("Video: {error}"));
+                lines.push(self.tf("banner.video", &[("error", error)]));
             }
         }
         match &self.stats.status {
-            PipelineStatus::Failed(message) => lines.push(format!("Video: {message}")),
-            PipelineStatus::NoSignal if state == SessionState::Ready => lines.push(
-                "No video signal: check the HDMI source and cable connected to the KVM device"
-                    .to_string(),
-            ),
+            PipelineStatus::Failed(message) => {
+                lines.push(self.tf("banner.video", &[("error", message)]));
+            }
+            PipelineStatus::NoSignal if state == SessionState::Ready => {
+                lines.push(self.t("banner.no_signal").to_string());
+            }
             PipelineStatus::Disconnected if state == SessionState::Ready => {
-                lines.push("Video device disconnected; attempting to reconnect...".to_string())
+                lines.push(self.t("banner.video_disconnected").to_string());
             }
             _ => {
                 if let Some(error) = &self.stats.last_error {
                     if state == SessionState::Ready {
-                        lines.push(format!("Video: {error}"));
+                        lines.push(self.tf("banner.video", &[("error", error)]));
                     }
                 }
             }
         }
         let input = self.session.backend().input();
         if let Some(error) = input.serial_error() {
-            lines.push(format!("Input: {error}"));
+            let detail = localize_error(&self.i18n, error);
+            lines.push(self.tf("banner.input", &[("error", &detail)]));
         }
         let snapshot = input.snapshot();
         if let Some(error) = &snapshot.send_error {
-            lines.push(format!("Input: {error}"));
+            let detail = localize_error(&self.i18n, error);
+            lines.push(self.tf("banner.input", &[("error", &detail)]));
         }
         if let Some(error) = &self.device_select_error {
-            lines.push(format!("Device: {error}"));
+            let detail = localize_error(&self.i18n, error);
+            lines.push(self.tf("banner.device", &[("error", &detail)]));
         }
         if let Some(error) = &self.serial_baud_error {
-            lines.push(format!("Serial baudrate: {error}"));
+            let detail = localize_error(&self.i18n, error);
+            lines.push(self.tf("banner.serial_baudrate", &[("error", &detail)]));
         }
         if let Some(error) = &self.paste_error {
-            lines.push(format!("Paste: {error}"));
+            let detail = localize_error(&self.i18n, error);
+            lines.push(self.tf("banner.paste", &[("error", &detail)]));
         }
         lines
     }
@@ -840,7 +1072,8 @@ impl PreviewApp {
         let is_ch9329 = self.session.backend().is_ch9329();
         let paste_progress = self.session.backend().input().paste_progress();
         let pasting = paste_progress.is_some();
-        let pipeline_status_label = self.stats.status.label().to_string();
+        let pipeline_status_label =
+            pipeline_status_text(&self.i18n, &self.stats.status).to_string();
         let selected_device_id = self
             .session
             .backend()
@@ -864,21 +1097,22 @@ impl PreviewApp {
         let input = self.session.backend().input().snapshot();
         let video_format = negotiated_format
             .map(|format| format.to_string())
-            .unwrap_or_else(|| "(pending)".to_string());
+            .unwrap_or_else(|| self.t("status.pending").to_string());
+        let video_status_text = pipeline_status_text(&self.i18n, &self.stats.status);
         let video_label = if video_started {
             match self.stats.measured_fps {
-                Some(fps) => format!("{} ({fps:.1} fps)", self.stats.status.label()),
-                None => self.stats.status.label().to_string(),
+                Some(fps) => format!("{video_status_text} ({fps:.1} fps)"),
+                None => video_status_text.to_string(),
             }
         } else {
-            "stopped".to_string()
+            self.t("state.pipeline.stopped").to_string()
         };
         let audio_label = if let Some(stats) = &self.audio_stats {
-            stats.status.label().to_string()
+            loopback_status_text(&self.i18n, &stats.status).to_string()
         } else if audio_available {
-            "starting".to_string()
+            self.t("state.loopback.starting").to_string()
         } else {
-            "unavailable".to_string()
+            self.t("status.audio_unavailable").to_string()
         };
         let audio_status_color = self
             .audio_stats
@@ -891,6 +1125,8 @@ impl PreviewApp {
         let toolbar_visible_in_fullscreen = self.fullscreen_toolbar.visible;
         let audio_popup_open = self.audio_popup_open;
         let serial_popup_open = self.serial_popup_open;
+        let language_popup_open = self.language_popup_open;
+        let current_language = self.i18n.language();
         let diagnostics_open = self.diagnostics_open;
         let frames_shown = self.frames_shown;
         let frames_delivered = self.stats.frames_delivered;
@@ -918,6 +1154,10 @@ impl PreviewApp {
         let mut audio_anchor: Option<egui::Pos2> = None;
         let mut serial_popup_toggle = false;
         let mut serial_anchor: Option<egui::Pos2> = None;
+        let mut language_popup_toggle = false;
+        let mut language_anchor: Option<egui::Pos2> = None;
+        // Outer `Some` = a language choice was made; inner `None` = follow system.
+        let mut requested_language: Option<Option<Language>> = None;
 
         {
             let mut draw_toolbar = |ui: &mut egui::Ui| {
@@ -927,37 +1167,61 @@ impl PreviewApp {
                     preview_theme::divider(ui);
 
                     // Session state + hover details (mirrors the macOS toolbar status items).
-                    let mut session_text = state.label().to_string();
+                    let state_label = session_state_text(&self.i18n, state);
+                    let mut session_text = state_label.to_string();
                     if state == SessionState::Reconnecting && attempts > 0 {
                         session_text.push_str(&format!(" {attempts}/{max_attempts}"));
                     }
-                    let mut session_tip = format!(
-                        "Session: {}\nDevice: {device_name} [{}]\nProfile: {profile}\nDevice ID: {device_unique_id}\nSelection: {selection_reason}",
-                        state.label(),
-                        generation.label()
+                    let mut session_tip = self.tf(
+                        "toolbar.session_tip",
+                        &[
+                            ("state", state_label),
+                            ("device", &device_name),
+                            ("generation", generation_text(&self.i18n, generation)),
+                            ("profile", &profile),
+                            ("device_id", &device_unique_id),
+                            ("selection", &selection_reason),
+                        ],
                     );
                     if state != SessionState::Ready {
                         if let Some(class) = error_class {
-                            session_tip.push_str(&format!("\nError class: {}", class.label()));
+                            let class_label = error_class_text(&self.i18n, class);
+                            session_tip.push_str(
+                                &self.tf(
+                                    "toolbar.session_tip_error_class",
+                                    &[("class", class_label)],
+                                ),
+                            );
                         }
                     }
                     if let Some(error) = &machine_error {
                         if state == SessionState::Reconnecting
                             || state == SessionState::Disconnected
                         {
-                            session_tip.push_str(&format!("\nLast error: {error}"));
+                            session_tip.push_str(
+                                &self.tf("toolbar.session_tip_last_error", &[("error", error)]),
+                            );
                         }
                     }
                     preview_theme::pill(ui, Self::session_color(state), &session_text)
                         .on_hover_text(session_tip);
                     if state != SessionState::Ready {
                         if let Some(class) = error_class {
-                            preview_theme::pill(ui, palette::WARNING, class.label());
+                            preview_theme::pill(
+                                ui,
+                                palette::WARNING,
+                                error_class_text(&self.i18n, class),
+                            );
                         }
                     }
                     if state == SessionState::Disconnected
-                        && preview_theme::soft_button(ui, "Retry", palette::ACCENT_BRIGHT, true)
-                            .clicked()
+                        && preview_theme::soft_button(
+                            ui,
+                            self.t("toolbar.retry"),
+                            palette::ACCENT_BRIGHT,
+                            true,
+                        )
+                        .clicked()
                     {
                         request_retry = true;
                     }
@@ -970,7 +1234,12 @@ impl PreviewApp {
                                 Some(device.device_id.as_str()) == selected_device_id.as_deref()
                             })
                             .map(|device| device.label())
-                            .unwrap_or_else(|| format!("{device_name} [{}]", generation.label()));
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{device_name} [{}]",
+                                    generation_text(&self.i18n, generation)
+                                )
+                            });
                         ui.add_enabled_ui(!capturing, |ui| {
                             egui::ComboBox::from_id_salt("openterface-device-select")
                                 .selected_text(
@@ -995,20 +1264,22 @@ impl PreviewApp {
 
                     // Pointer capture + mouse mode.
                     if input.capture.active {
-                        preview_theme::pill(ui, palette::DANGER, "Captured · F9 / Esc")
-                            .on_hover_text("Pointer is captured — press F9 or Esc to release.");
-                    } else if preview_theme::primary_button(ui, "Capture", input_ready && !pasting)
-                        .on_hover_text(
-                            "Capture the pointer and forward keyboard / mouse to the target (F9)",
-                        )
-                        .clicked()
+                        preview_theme::pill(ui, palette::DANGER, self.t("toolbar.captured"))
+                            .on_hover_text(self.t("toolbar.captured_tip"));
+                    } else if preview_theme::primary_button(
+                        ui,
+                        self.t("toolbar.capture"),
+                        input_ready && !pasting,
+                    )
+                    .on_hover_text(self.t("toolbar.capture_tip"))
+                    .clicked()
                     {
                         request_toggle_capture = true;
                     }
                     let mode_label = if input.capture.want_relative {
-                        "Relative"
+                        self.t("toolbar.mouse_relative")
                     } else {
-                        "Absolute"
+                        self.t("toolbar.mouse_absolute")
                     };
                     let relative_enabled =
                         input_ready && input.relative_supported && !input.capture.active;
@@ -1019,30 +1290,34 @@ impl PreviewApp {
                         relative_enabled,
                     )
                     .on_hover_text(if input.capture.want_relative {
-                        "Mouse mode: Relative — click to switch to Absolute"
+                        self.t("toolbar.mouse_mode_relative_tip")
                     } else {
-                        "Mouse mode: Absolute — click to switch to Relative"
+                        self.t("toolbar.mouse_mode_absolute_tip")
                     })
                     .clicked()
                     {
                         request_toggle_relative = true;
                     }
                     if input.capture.fallback_active {
-                        preview_theme::pill(ui, palette::WARNING, input.policy_reason);
+                        let reason = pointer_policy_text(&self.i18n, input.policy_reason);
+                        preview_theme::pill(ui, palette::WARNING, &reason);
                     }
 
                     // Host Paste: type the host clipboard to the target.
                     let paste_enabled = input_ready && !pasting && !capturing;
-                    if preview_theme::soft_button(ui, "Paste", palette::TEXT, paste_enabled)
-                        .on_hover_text(
-                            "Paste host clipboard to target (types text as keyboard input)\nNewlines/tabs are supported; non-ASCII characters are skipped.",
-                        )
-                        .clicked()
+                    if preview_theme::soft_button(
+                        ui,
+                        self.t("toolbar.paste"),
+                        palette::TEXT,
+                        paste_enabled,
+                    )
+                    .on_hover_text(self.t("toolbar.paste_tip"))
+                    .clicked()
                     {
                         request_paste = true;
                     }
                     if pasting {
-                        preview_theme::pill(ui, palette::ACCENT_BRIGHT, "Pasting");
+                        preview_theme::pill(ui, palette::ACCENT_BRIGHT, self.t("toolbar.pasting"));
                     }
 
                     // Right-aligned macOS-style toolbar items.
@@ -1057,41 +1332,32 @@ impl PreviewApp {
                             && !capturing;
                         let target_selected = usb_mode == Some(UsbMode::Target);
                         let usb_label = if target_selected {
-                            "Target"
+                            self.t("toolbar.usb_target")
                         } else if usb_mode == Some(UsbMode::Host) {
-                            "Host"
+                            self.t("toolbar.usb_host")
                         } else {
-                            "USB"
+                            self.t("toolbar.usb_usb")
                         };
                         let mut usb_tip = match usb_mode {
-                            Some(UsbMode::Target) => {
-                                "Switchable USB port (storage): Target — click to switch to Host"
-                                    .to_string()
-                            }
-                            Some(UsbMode::Host) => {
-                                "Switchable USB port (storage): Host — click to switch to Target"
-                                    .to_string()
-                            }
+                            Some(UsbMode::Target) => self.t("toolbar.usb_tip_target").to_string(),
+                            Some(UsbMode::Host) => self.t("toolbar.usb_tip_host").to_string(),
                             None if supports_usb
                                 && state == SessionState::Ready
                                 && control_open =>
                             {
-                                "Switchable USB port (storage): role unknown — click to switch to Target"
-                                    .to_string()
+                                self.t("toolbar.usb_tip_unknown").to_string()
                             }
-                            _ if !supports_usb => {
-                                "USB role switch is not supported by this device".to_string()
-                            }
-                            _ => {
-                                "USB role switch is unavailable until the session is ready"
-                                    .to_string()
-                            }
+                            _ if !supports_usb => self.t("toolbar.usb_tip_unsupported").to_string(),
+                            _ => self.t("toolbar.usb_tip_unavailable").to_string(),
                         };
                         if supports_usb && !control_open && state == SessionState::Ready {
-                            usb_tip.push_str("\nControl channel is offline.");
+                            usb_tip.push('\n');
+                            usb_tip.push_str(self.t("toolbar.usb_tip_control_offline"));
                         }
                         if let Some(error) = &usb_error {
-                            usb_tip.push_str(&format!("\nUSB error: {error}"));
+                            usb_tip.push('\n');
+                            usb_tip
+                                .push_str(&self.tf("toolbar.usb_tip_error", &[("error", error)]));
                         }
                         if preview_theme::toggle_switch(
                             ui,
@@ -1136,7 +1402,7 @@ impl PreviewApp {
                             audio_popup_open,
                             audio_button_enabled,
                         )
-                        .on_hover_text(format!("Audio: {audio_label} — click for volume & mute"));
+                        .on_hover_text(self.tf("toolbar.audio_tip", &[("status", &audio_label)]));
                         if speaker.clicked() {
                             audio_popup_toggle = true;
                             audio_anchor = Some(speaker.rect.right_bottom() + egui::vec2(0.0, 6.0));
@@ -1156,9 +1422,9 @@ impl PreviewApp {
                             !capturing,
                         )
                         .on_hover_text(if fullscreen {
-                            "Exit fullscreen (F10)"
+                            self.t("toolbar.fullscreen_exit_tip")
                         } else {
-                            "Enter fullscreen (F10)"
+                            self.t("toolbar.fullscreen_enter_tip")
                         })
                         .clicked()
                         {
@@ -1179,13 +1445,37 @@ impl PreviewApp {
                             !capturing,
                         )
                         .on_hover_text(if diagnostics_open {
-                            "Hide diagnostics"
+                            self.t("toolbar.diagnostics_hide_tip")
                         } else {
-                            "Show diagnostics"
+                            self.t("toolbar.diagnostics_show_tip")
                         })
                         .clicked()
                         {
                             request_toggle_diagnostics = true;
+                        }
+
+                        // Language picker: native names and instant switching.
+                        let lang_color = if language_popup_open {
+                            palette::ACCENT_BRIGHT
+                        } else {
+                            palette::TEXT
+                        };
+                        let language_tip = self.tf(
+                            "toolbar.language_tip",
+                            &[("language", current_language.native_name())],
+                        );
+                        let language_button = preview_theme::icon_button(
+                            ui,
+                            IconKind::Language,
+                            lang_color,
+                            language_popup_open,
+                            !capturing,
+                        )
+                        .on_hover_text(language_tip);
+                        if language_button.clicked() {
+                            language_popup_toggle = true;
+                            language_anchor =
+                                Some(language_button.rect.right_bottom() + egui::vec2(0.0, 6.0));
                         }
 
                         // Keyboard / mouse link indicators (dropped when the
@@ -1205,31 +1495,33 @@ impl PreviewApp {
                             } else {
                                 input_color
                             };
+                            let mouse_state = if input.connected {
+                                self.t("status.connected")
+                            } else {
+                                self.t("status.offline")
+                            };
+                            let capture_state = if input.capture.active {
+                                self.t("status.capture_active")
+                            } else {
+                                self.t("status.capture_released")
+                            };
                             preview_theme::icon(ui, IconKind::Mouse, mouse_color).on_hover_text(
-                                format!(
-                                    "Mouse: {}\nMode: {mode_label}\nCapture: {}",
-                                    if input.connected {
-                                        "connected"
-                                    } else {
-                                        "offline"
-                                    },
-                                    if input.capture.active {
-                                        "active"
-                                    } else {
-                                        "released"
-                                    }
+                                self.tf(
+                                    "toolbar.mouse_tip",
+                                    &[
+                                        ("state", mouse_state),
+                                        ("mode", mode_label),
+                                        ("capture", capture_state),
+                                    ],
                                 ),
                             );
-                            preview_theme::icon(ui, IconKind::Keyboard, input_color)
-                                .on_hover_text(format!(
-                                    "Keyboard: {}\nInput packets sent: {}",
-                                    if input.connected {
-                                        "connected"
-                                    } else {
-                                        "offline"
-                                    },
-                                    input.sent_packets
-                                ));
+                            let sent_packets = input.sent_packets.to_string();
+                            preview_theme::icon(ui, IconKind::Keyboard, input_color).on_hover_text(
+                                self.tf(
+                                    "toolbar.keyboard_tip",
+                                    &[("state", mouse_state), ("count", &sent_packets)],
+                                ),
+                            );
                         }
 
                         // Serial info (two-line). On CH9329 the item is also the
@@ -1245,36 +1537,48 @@ impl PreviewApp {
                                             preview_theme::truncate_mid(base, 19),
                                             serial_baudrate
                                                 .map(|baud| format!("{baud} bps"))
-                                                .unwrap_or_else(|| "open".to_string()),
+                                                .unwrap_or_else(|| {
+                                                    self.t("status.open").to_string()
+                                                }),
                                             palette::SUCCESS,
                                         )
                                     }
                                     _ => (
-                                        "serial".to_string(),
-                                        "closed".to_string(),
+                                        self.t("toolbar.serial").to_string(),
+                                        self.t("status.closed").to_string(),
                                         palette::TEXT_FAINT,
                                     ),
                                 };
-                            let mut serial_tip = format!(
-                                "Serial: {} ({})",
-                                serial_port_path.as_deref().unwrap_or("no port"),
-                                if serial_open { "open" } else { "closed" }
+                            let serial_state = if serial_open {
+                                self.t("status.open")
+                            } else {
+                                self.t("status.closed")
+                            };
+                            let serial_port_text = serial_port_path
+                                .as_deref()
+                                .unwrap_or_else(|| self.t("toolbar.serial_no_port"));
+                            let mut serial_tip = self.tf(
+                                "toolbar.serial_tip",
+                                &[("port", serial_port_text), ("state", serial_state)],
                             );
                             if let Some(baud) = serial_baudrate {
-                                serial_tip.push_str(&format!("\nBaudrate: {baud} bps"));
-                            }
-                            serial_tip.push_str(&format!(
-                                "\nInput packets sent: {}",
-                                input.sent_packets
-                            ));
-                            if is_ch9329 {
+                                let baud = baud.to_string();
+                                serial_tip.push('\n');
                                 serial_tip.push_str(
-                                    "\nClick to change baudrate (9600 / 115200)",
+                                    &self.tf("toolbar.serial_tip_baud", &[("baud", &baud)]),
                                 );
                             }
+                            let sent_packets = input.sent_packets.to_string();
+                            serial_tip.push('\n');
+                            serial_tip.push_str(
+                                &self.tf("toolbar.input_packets_sent", &[("count", &sent_packets)]),
+                            );
+                            if is_ch9329 {
+                                serial_tip.push('\n');
+                                serial_tip.push_str(self.t("toolbar.serial_tip_baud_click"));
+                            }
                             let response = if is_ch9329 {
-                                let serial_click_enabled =
-                                    serial_baudrate.is_some() && !capturing;
+                                let serial_click_enabled = serial_baudrate.is_some() && !capturing;
                                 preview_theme::two_line_info_button(
                                     ui,
                                     IconKind::Cable,
@@ -1308,20 +1612,29 @@ impl PreviewApp {
                                     let title = format!("{}x{}", status.width, status.height);
                                     let subtitle =
                                         format!("{:.0} Hz", status.fps_milli as f32 / 1000.0);
-                                    let tip = format!(
-                                        "HDMI input: {}x{} @ {:.3} fps\nPixel clock: {:.2} MHz\nCapture: {video_format}\nPipeline: {pipeline_status_label}",
-                                        status.width,
-                                        status.height,
-                                        status.fps_milli as f32 / 1000.0,
-                                        status.pixel_clock_khz as f32 / 1000.0
+                                    let width = status.width.to_string();
+                                    let height = status.height.to_string();
+                                    let fps = format!("{:.3}", status.fps_milli as f32 / 1000.0);
+                                    let mhz =
+                                        format!("{:.2}", status.pixel_clock_khz as f32 / 1000.0);
+                                    let tip = self.tf(
+                                        "toolbar.hdmi_tip",
+                                        &[
+                                            ("width", &width),
+                                            ("height", &height),
+                                            ("fps", &fps),
+                                            ("mhz", &mhz),
+                                            ("capture", &video_format),
+                                            ("pipeline", &pipeline_status_label),
+                                        ],
                                     );
                                     (title, subtitle, palette::SUCCESS, tip)
                                 }
                                 Some(_) => (
-                                    "no signal".to_string(),
+                                    self.t("toolbar.hdmi_no_signal").to_string(),
                                     "HDMI".to_string(),
                                     palette::WARNING,
-                                    "HDMI input has no signal".to_string(),
+                                    self.t("toolbar.hdmi_no_signal_tip").to_string(),
                                 ),
                                 None => {
                                     let (title, subtitle) = match frame_size {
@@ -1331,10 +1644,16 @@ impl PreviewApp {
                                                 .map(|format| format!("{format:?}"))
                                                 .unwrap_or_default(),
                                         ),
-                                        None => ("—".to_string(), "video".to_string()),
+                                        None => {
+                                            ("—".to_string(), self.t("toolbar.video").to_string())
+                                        }
                                     };
-                                    let tip = format!(
-                                        "HDMI status pending\nCapture: {video_format}\nPipeline: {pipeline_status_label}"
+                                    let tip = self.tf(
+                                        "toolbar.hdmi_pending_tip",
+                                        &[
+                                            ("capture", &video_format),
+                                            ("pipeline", &pipeline_status_label),
+                                        ],
                                     );
                                     (title, subtitle, palette::TEXT_MUTED, tip)
                                 }
@@ -1354,8 +1673,9 @@ impl PreviewApp {
                                 None => video_status_color,
                             };
                             preview_theme::icon(ui, IconKind::Display, display_color)
-                                .on_hover_text(format!(
-                                    "HDMI / video: {video_label}\nCapture: {video_format}"
+                                .on_hover_text(self.tf(
+                                    "toolbar.hdmi_compact_tip",
+                                    &[("video", &video_label), ("capture", &video_format)],
                                 ));
                         }
                     });
@@ -1401,6 +1721,7 @@ impl PreviewApp {
             self.audio_popup_anchor = audio_anchor;
             if self.audio_popup_open {
                 self.serial_popup_open = false;
+                self.language_popup_open = false;
             }
         }
         if serial_popup_toggle {
@@ -1408,6 +1729,15 @@ impl PreviewApp {
             self.serial_popup_anchor = serial_anchor;
             if self.serial_popup_open {
                 self.audio_popup_open = false;
+                self.language_popup_open = false;
+            }
+        }
+        if language_popup_toggle {
+            self.language_popup_open = !self.language_popup_open;
+            self.language_popup_anchor = language_anchor;
+            if self.language_popup_open {
+                self.audio_popup_open = false;
+                self.serial_popup_open = false;
             }
         }
         if request_toggle_diagnostics {
@@ -1430,7 +1760,7 @@ impl PreviewApp {
                                 ui.set_width(220.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Audio")
+                                        egui::RichText::new(self.t("popup.audio.title"))
                                             .size(12.5)
                                             .strong()
                                             .color(palette::TEXT),
@@ -1451,16 +1781,20 @@ impl PreviewApp {
                                     ui.spacing_mut().slider_width = 138.0;
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new("Volume")
+                                            egui::RichText::new(self.t("popup.audio.volume"))
                                                 .size(11.0)
                                                 .color(palette::TEXT_MUTED),
                                         );
                                         ui.add(egui::Slider::new(&mut volume, 0..=100).suffix("%"))
-                                            .on_hover_text("Audio volume");
+                                            .on_hover_text(self.t("popup.audio.volume_tip"));
                                     });
                                     ui.add_space(2.0);
                                     ui.horizontal(|ui| {
-                                        let mute_label = if muted { "Unmute" } else { "Mute" };
+                                        let mute_label = if muted {
+                                            self.t("popup.audio.unmute")
+                                        } else {
+                                            self.t("popup.audio.mute")
+                                        };
                                         if preview_theme::ghost_button(
                                             ui,
                                             mute_label,
@@ -1481,20 +1815,30 @@ impl PreviewApp {
                                 });
                                 if let Some(stats) = &self.audio_stats {
                                     ui.add_space(4.0);
+                                    let peak = format!("{:.3}", stats.output_peak);
+                                    let underruns = stats.underruns.to_string();
+                                    let reconnects = stats.reconnects.to_string();
+                                    let stats_text = self.tf(
+                                        "popup.audio.stats",
+                                        &[
+                                            ("peak", &peak),
+                                            ("underruns", &underruns),
+                                            ("reconnects", &reconnects),
+                                        ],
+                                    );
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "peak {:.3} · underruns {} · reconnects {}",
-                                            stats.output_peak, stats.underruns, stats.reconnects
-                                        ))
-                                        .size(9.5)
-                                        .monospace()
-                                        .color(palette::TEXT_FAINT),
+                                        egui::RichText::new(stats_text)
+                                            .size(9.5)
+                                            .monospace()
+                                            .color(palette::TEXT_FAINT),
                                     );
                                 }
                                 if let Some(error) = &audio_error {
                                     ui.add_space(4.0);
+                                    let detail = localize_error(&self.i18n, error);
+                                    let text = self.tf("popup.audio.error", &[("error", &detail)]);
                                     ui.label(
-                                        egui::RichText::new(format!("audio: {error}"))
+                                        egui::RichText::new(text)
                                             .size(10.5)
                                             .color(palette::WARNING),
                                     );
@@ -1537,7 +1881,7 @@ impl PreviewApp {
                                 ui.set_width(220.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Serial")
+                                        egui::RichText::new(self.t("popup.serial.title"))
                                             .size(12.5)
                                             .strong()
                                             .color(palette::TEXT),
@@ -1560,13 +1904,13 @@ impl PreviewApp {
                                 ui.add_space(4.0);
                                 preview_theme::meta(
                                     ui,
-                                    "port",
+                                    self.t("popup.serial.port"),
                                     serial_port_path.as_deref().unwrap_or("-"),
                                     palette::TEXT_MUTED,
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    egui::RichText::new("Baud rate")
+                                    egui::RichText::new(self.t("popup.serial.baud_rate"))
                                         .size(11.0)
                                         .color(palette::TEXT_MUTED),
                                 );
@@ -1575,7 +1919,11 @@ impl PreviewApp {
                                     for baudrate in [CH9329_BAUDRATE_LOW, CH9329_BAUDRATE_HIGH] {
                                         let selected = serial_baudrate == Some(baudrate);
                                         let label = if baudrate == CH9329_BAUDRATE_HIGH {
-                                            format!("{baudrate} bps (recommended)")
+                                            let baudrate = baudrate.to_string();
+                                            self.tf(
+                                                "popup.serial.baud_recommended",
+                                                &[("baudrate", &baudrate)],
+                                            )
                                         } else {
                                             format!("{baudrate} bps")
                                         };
@@ -1589,8 +1937,10 @@ impl PreviewApp {
                                 });
                                 if let Some(error) = &serial_baud_error {
                                     ui.add_space(4.0);
+                                    let detail = localize_error(&self.i18n, error);
+                                    let text = self.tf("popup.serial.error", &[("error", &detail)]);
                                     ui.label(
-                                        egui::RichText::new(format!("serial: {error}"))
+                                        egui::RichText::new(text)
                                             .size(10.5)
                                             .color(palette::WARNING),
                                     );
@@ -1619,149 +1969,294 @@ impl PreviewApp {
             }
         }
 
+        if self.language_popup_open {
+            if let Some(anchor) = self.language_popup_anchor {
+                let mut close_language_popup = false;
+                let popup = egui::Area::new(egui::Id::new("openterface-language-popup"))
+                    .order(egui::Order::Foreground)
+                    .pivot(egui::Align2::RIGHT_TOP)
+                    .fixed_pos(anchor)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(palette::BG_PANEL)
+                            .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_STRONG))
+                            .corner_radius(10)
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(220.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(self.t("popup.language.title"))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(palette::TEXT),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            preview_theme::pill(
+                                                ui,
+                                                palette::TEXT_MUTED,
+                                                current_language.native_name(),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                let system_language = self.system_language.unwrap_or(Language::En);
+                                let system_label = self.tf(
+                                    "popup.language.follow_system",
+                                    &[("language", system_language.native_name())],
+                                );
+                                if ui
+                                    .selectable_label(!self.language_explicit, system_label)
+                                    .clicked()
+                                {
+                                    requested_language = Some(None);
+                                    close_language_popup = true;
+                                }
+                                ui.add_space(2.0);
+                                egui::ScrollArea::vertical()
+                                    .max_height(300.0)
+                                    .show(ui, |ui| {
+                                        for language in Language::available() {
+                                            let selected = self.language_explicit
+                                                && current_language == language;
+                                            if ui
+                                                .selectable_label(selected, language.native_name())
+                                                .clicked()
+                                                && !selected
+                                            {
+                                                requested_language = Some(Some(language));
+                                                close_language_popup = true;
+                                            }
+                                        }
+                                    });
+                            });
+                    });
+                let popup_rect = popup.response.rect;
+                if close_language_popup {
+                    self.language_popup_open = false;
+                }
+                let clicked_outside = ctx.input(|input| {
+                    input.pointer.any_click()
+                        && input
+                            .pointer
+                            .interact_pos()
+                            .is_some_and(|pos| !popup_rect.contains(pos))
+                });
+                if clicked_outside && !language_popup_toggle {
+                    self.language_popup_open = false;
+                }
+                if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    self.language_popup_open = false;
+                }
+            } else {
+                self.language_popup_open = false;
+            }
+        }
+        if let Some(choice) = requested_language {
+            self.set_ui_language(choice);
+        }
+
         if self.diagnostics_open {
             egui::TopBottomPanel::bottom("openterface-preview-status")
-            .frame(
-                egui::Frame::new()
-                    .fill(palette::BG_PANEL_ALT)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                    match hdmi {
-                        Some(status) if status.hdmi_connected => {
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette::BG_PANEL_ALT)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                        match hdmi {
+                            Some(status) if status.hdmi_connected => {
+                                let width = status.width.to_string();
+                                let height = status.height.to_string();
+                                let fps = format!("{:.1}", status.fps_milli as f32 / 1000.0);
+                                let text = self.tf(
+                                    "diagnostics.hdmi",
+                                    &[("width", &width), ("height", &height), ("fps", &fps)],
+                                );
+                                preview_theme::pill(ui, palette::SUCCESS, &text);
+                            }
+                            Some(_) => {
+                                preview_theme::pill(
+                                    ui,
+                                    palette::WARNING,
+                                    self.t("diagnostics.hdmi_no_signal"),
+                                );
+                            }
+                            None => {
+                                preview_theme::pill(
+                                    ui,
+                                    palette::TEXT_FAINT,
+                                    self.t("diagnostics.hdmi_none"),
+                                );
+                            }
+                        }
+                        preview_theme::meta(
+                            ui,
+                            self.t("diagnostics.chip"),
+                            chip_label.as_deref().unwrap_or("-"),
+                            palette::TEXT_MUTED,
+                        );
+                        if control_degraded {
                             preview_theme::pill(
                                 ui,
-                                palette::SUCCESS,
-                                &format!(
-                                    "HDMI {}x{} · {:.1} fps",
-                                    status.width,
-                                    status.height,
-                                    status.fps_milli as f32 / 1000.0
-                                ),
+                                palette::WARNING,
+                                self.t("diagnostics.degraded"),
                             );
                         }
-                        Some(_) => {
-                            preview_theme::pill(ui, palette::WARNING, "HDMI no signal");
-                        }
-                        None => {
-                            preview_theme::pill(ui, palette::TEXT_FAINT, "HDMI -");
-                        }
-                    }
-                    preview_theme::meta(
-                        ui,
-                        "chip",
-                        chip_label.as_deref().unwrap_or("-"),
-                        palette::TEXT_MUTED,
-                    );
-                    if control_degraded {
-                        preview_theme::pill(ui, palette::WARNING, "degraded");
-                    }
-                    ui.separator();
-                    preview_theme::meta(
-                        ui,
-                        "firmware",
-                        firmware.as_deref().unwrap_or("-"),
-                        palette::TEXT_MUTED,
-                    );
-                    ui.separator();
-                    preview_theme::pill(
-                        ui,
-                        if serial_open {
-                            palette::SUCCESS
-                        } else {
-                            palette::TEXT_FAINT
-                        },
-                        if serial_open {
-                            "serial open"
-                        } else {
-                            "serial closed"
-                        },
-                    );
-                    ui.separator();
-                    preview_theme::meta(ui, "video", &video_label, video_status_color);
-                    ui.separator();
-                    preview_theme::meta(
-                        ui,
-                        "audio",
-                        &audio_label,
-                        if audio_started || audio_available {
-                            audio_status_color
-                        } else {
-                            palette::TEXT_MUTED
-                        },
-                    );
-                    ui.separator();
-                    preview_theme::meta(
-                        ui,
-                        "profile",
-                        &format!("{profile} · {target_chip}"),
-                        palette::TEXT_MUTED,
-                    );
-                });
-                ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                    let frame_text = match (frame_size, frame_format) {
-                        (Some([width, height]), Some(format)) => format!(
-                            "{width}x{height} {format:?} · seq {last_sequence} · identical {identical_streak}"
-                        ),
-                        _ => "waiting".to_string(),
-                    };
-                    preview_theme::meta(ui, "frame", &frame_text, palette::TEXT_MUTED);
-                    ui.separator();
-                    preview_theme::meta(
-                        ui,
-                        "frames",
-                        &format!(
-                            "shown {frames_shown} · delivered {frames_delivered} · dropped {frames_dropped}"
-                        ),
-                        palette::TEXT_MUTED,
-                    );
-                    ui.separator();
-                    preview_theme::meta(ui, "format", &video_format, palette::TEXT_MUTED);
-                    ui.separator();
-                    preview_theme::meta(
-                        ui,
-                        "input",
-                        &format!(
-                            "{} · sent {}",
-                            if input.connected {
-                                "connected"
-                            } else {
-                                "offline"
-                            },
-                            input.sent_packets
-                        ),
-                        if input.connected {
-                            palette::SUCCESS
-                        } else {
-                            palette::TEXT_MUTED
-                        },
-                    );
-                    ui.separator();
-                    preview_theme::meta(ui, "device", &device_unique_id, palette::TEXT_FAINT);
-                    if !selection_reason.is_empty() {
                         ui.separator();
                         preview_theme::meta(
                             ui,
-                            "selection",
-                            &selection_reason,
+                            self.t("diagnostics.firmware"),
+                            firmware.as_deref().unwrap_or("-"),
+                            palette::TEXT_MUTED,
+                        );
+                        ui.separator();
+                        preview_theme::pill(
+                            ui,
+                            if serial_open {
+                                palette::SUCCESS
+                            } else {
+                                palette::TEXT_FAINT
+                            },
+                            if serial_open {
+                                self.t("diagnostics.serial_open")
+                            } else {
+                                self.t("diagnostics.serial_closed")
+                            },
+                        );
+                        ui.separator();
+                        preview_theme::meta(
+                            ui,
+                            self.t("diagnostics.video"),
+                            &video_label,
+                            video_status_color,
+                        );
+                        ui.separator();
+                        preview_theme::meta(
+                            ui,
+                            self.t("diagnostics.audio"),
+                            &audio_label,
+                            if audio_started || audio_available {
+                                audio_status_color
+                            } else {
+                                palette::TEXT_MUTED
+                            },
+                        );
+                        ui.separator();
+                        preview_theme::meta(
+                            ui,
+                            self.t("diagnostics.profile"),
+                            &format!("{profile} · {target_chip}"),
+                            palette::TEXT_MUTED,
+                        );
+                    });
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                        let frame_text = match (frame_size, frame_format) {
+                            (Some([width, height]), Some(format)) => {
+                                let width = width.to_string();
+                                let height = height.to_string();
+                                let format = format!("{format:?}");
+                                let sequence = last_sequence.to_string();
+                                let streak = identical_streak.to_string();
+                                self.tf(
+                                    "diagnostics.frame_summary",
+                                    &[
+                                        ("width", &width),
+                                        ("height", &height),
+                                        ("format", &format),
+                                        ("sequence", &sequence),
+                                        ("streak", &streak),
+                                    ],
+                                )
+                            }
+                            _ => self.t("diagnostics.waiting").to_string(),
+                        };
+                        preview_theme::meta(
+                            ui,
+                            self.t("diagnostics.frame"),
+                            &frame_text,
+                            palette::TEXT_MUTED,
+                        );
+                        ui.separator();
+                        let shown = frames_shown.to_string();
+                        let delivered = frames_delivered.to_string();
+                        let dropped = frames_dropped.to_string();
+                        let frames_text = self.tf(
+                            "diagnostics.frames_summary",
+                            &[
+                                ("shown", &shown),
+                                ("delivered", &delivered),
+                                ("dropped", &dropped),
+                            ],
+                        );
+                        preview_theme::meta(
+                            ui,
+                            self.t("diagnostics.frames"),
+                            &frames_text,
+                            palette::TEXT_MUTED,
+                        );
+                        ui.separator();
+                        preview_theme::meta(
+                            ui,
+                            self.t("diagnostics.format"),
+                            &video_format,
+                            palette::TEXT_MUTED,
+                        );
+                        ui.separator();
+                        let input_state = if input.connected {
+                            self.t("status.connected")
+                        } else {
+                            self.t("status.offline")
+                        };
+                        let sent = input.sent_packets.to_string();
+                        let input_text = self.tf(
+                            "diagnostics.input_summary",
+                            &[("state", input_state), ("sent", &sent)],
+                        );
+                        preview_theme::meta(
+                            ui,
+                            self.t("diagnostics.input"),
+                            &input_text,
+                            if input.connected {
+                                palette::SUCCESS
+                            } else {
+                                palette::TEXT_MUTED
+                            },
+                        );
+                        ui.separator();
+                        preview_theme::meta(
+                            ui,
+                            self.t("diagnostics.device"),
+                            &device_unique_id,
                             palette::TEXT_FAINT,
                         );
-                    }
-                    if let Some(error) = &machine_error {
-                        if state == SessionState::Reconnecting
-                            || state == SessionState::Disconnected
-                        {
+                        if !selection_reason.is_empty() {
                             ui.separator();
-                            ui.colored_label(palette::DANGER, error.clone());
+                            preview_theme::meta(
+                                ui,
+                                self.t("diagnostics.selection"),
+                                &selection_reason,
+                                palette::TEXT_FAINT,
+                            );
                         }
-                    }
+                        if let Some(error) = &machine_error {
+                            if state == SessionState::Reconnecting
+                                || state == SessionState::Disconnected
+                            {
+                                ui.separator();
+                                ui.colored_label(palette::DANGER, error.clone());
+                            }
+                        }
+                    });
                 });
-            });
         }
 
         let cancel_clicked = self.draw_paste_overlay(ctx);
@@ -1868,7 +2363,7 @@ impl PreviewApp {
                 .suppress_next_pointer_frame();
             if self.session.backend_mut().input_mut().cancel_paste() {
                 self.paste_notice = Some((
-                    "Paste stopped".to_string(),
+                    self.t("paste.stopped").to_string(),
                     Instant::now() + Duration::from_millis(1500),
                 ));
                 self.log.line("paste cancelled by user");
@@ -1921,7 +2416,7 @@ impl PreviewApp {
                         .show(ui, |ui| {
                             ui.set_width(280.0);
                             ui.label(
-                                egui::RichText::new("Pasting to target")
+                                egui::RichText::new(self.t("paste.title"))
                                     .size(12.5)
                                     .strong()
                                     .color(palette::TEXT),
@@ -1933,14 +2428,17 @@ impl PreviewApp {
                                     .show_percentage(),
                             );
                             ui.add_space(2.0);
-                            let mut detail = format!(
-                                "{} / {} characters sent",
-                                progress.typed_chars, progress.total_chars
+                            let typed = progress.typed_chars.to_string();
+                            let total = progress.total_chars.to_string();
+                            let mut detail = self.tf(
+                                "paste.progress",
+                                &[("typed", typed.as_str()), ("total", total.as_str())],
                             );
                             if progress.skipped_chars > 0 {
-                                detail.push_str(&format!(
-                                    " · {} unsupported skipped",
-                                    progress.skipped_chars
+                                let skipped = progress.skipped_chars.to_string();
+                                detail.push_str(&self.tf(
+                                    "paste.progress_skipped_suffix",
+                                    &[("skipped", skipped.as_str())],
                                 ));
                             }
                             ui.label(
@@ -1948,8 +2446,13 @@ impl PreviewApp {
                                     .size(10.5)
                                     .color(palette::TEXT_MUTED),
                             );
-                            if preview_theme::soft_button(ui, "Stop", palette::DANGER, true)
-                                .clicked()
+                            if preview_theme::soft_button(
+                                ui,
+                                self.t("paste.stop"),
+                                palette::DANGER,
+                                true,
+                            )
+                            .clicked()
                             {
                                 cancel_clicked = true;
                             }
@@ -1988,8 +2491,7 @@ impl PreviewApp {
             .show(ctx, |ui| {
                 let available = ui.available_size();
                 let (rect, _response) = ui.allocate_exact_size(available, egui::Sense::hover());
-                let show_video =
-                    !no_device && self.texture.is_some() && self.frame_size.is_some();
+                let show_video = !no_device && self.texture.is_some() && self.frame_size.is_some();
                 self.video_geometry = if show_video {
                     self.frame_size.map(|[width, height]| {
                         VideoGeometry::new(
@@ -2040,12 +2542,7 @@ impl PreviewApp {
                                     egui::pos2(0.0, 0.0),
                                     egui::pos2(1.0, 1.0),
                                 );
-                                painter.image(
-                                    texture.id(),
-                                    target,
-                                    uv,
-                                    egui::Color32::WHITE,
-                                );
+                                painter.image(texture.id(), target, uv, egui::Color32::WHITE);
                                 placeholder_rect = Some(target);
                             }
                         }
@@ -2054,48 +2551,53 @@ impl PreviewApp {
                         // macOS-style centered overlay: icon + headline + subtitle
                         // drawn directly on the canvas (no card).
                         let (title, subtitle, icon, icon_color): (
-                            &str,
+                            String,
                             String,
                             IconKind,
                             egui::Color32,
                         ) = match state {
                             SessionState::Ready => (
-                                "Waiting for video frames",
-                                "The device is connected; the preview starts as soon as the first frame arrives.".to_string(),
+                                self.t("empty.ready_title").to_string(),
+                                self.t("empty.ready_subtitle").to_string(),
                                 IconKind::Display,
                                 palette::TEXT_MUTED,
                             ),
                             SessionState::Discovering => (
-                                "Looking for an Openterface device",
-                                "Connect a KVM device to this computer to begin.".to_string(),
+                                self.t("empty.discovering_title").to_string(),
+                                self.t("empty.discovering_subtitle").to_string(),
                                 IconKind::Display,
                                 palette::TEXT_MUTED,
                             ),
                             SessionState::Reconnecting => {
                                 let detail = if attempts > 0 {
-                                    format!(
-                                        "The session resumes automatically once the device is back. (attempt {attempts}/{max_attempts})"
+                                    let attempts = attempts.to_string();
+                                    let max_attempts = max_attempts.to_string();
+                                    self.tf(
+                                        "empty.reconnecting_subtitle_attempt",
+                                        &[
+                                            ("attempts", attempts.as_str()),
+                                            ("max", max_attempts.as_str()),
+                                        ],
                                     )
                                 } else {
-                                    "The session resumes automatically once the device is back."
-                                        .to_string()
+                                    self.t("empty.reconnecting_subtitle").to_string()
                                 };
                                 (
-                                    "Device reconnecting",
+                                    self.t("empty.reconnecting_title").to_string(),
                                     detail,
                                     IconKind::DisplayWarning,
                                     palette::WARNING,
                                 )
                             }
                             SessionState::Disconnected => (
-                                "Device Disconnected",
-                                "Reconnect your Openterface KVM device".to_string(),
+                                self.t("empty.disconnected_title").to_string(),
+                                self.t("empty.disconnected_subtitle").to_string(),
                                 IconKind::DisplayWarning,
                                 palette::TEXT,
                             ),
                             _ => (
-                                "Opening device",
-                                "Preparing capture and control channels.".to_string(),
+                                self.t("empty.opening_title").to_string(),
+                                self.t("empty.opening_subtitle").to_string(),
                                 IconKind::Display,
                                 palette::TEXT_MUTED,
                             ),
@@ -2128,16 +2630,16 @@ impl PreviewApp {
                     if state == SessionState::Disconnected {
                         let button_size = egui::vec2(92.0, 28.0);
                         let center = match placeholder_rect {
-                            Some(image_rect) => image_rect.center()
-                                + egui::vec2(0.0, image_rect.height() * 0.30),
+                            Some(image_rect) => {
+                                image_rect.center() + egui::vec2(0.0, image_rect.height() * 0.30)
+                            }
                             None => rect.center() + egui::vec2(0.0, 58.0),
                         };
-                        let button_rect =
-                            egui::Rect::from_center_size(center, button_size);
+                        let button_rect = egui::Rect::from_center_size(center, button_size);
                         let button = ui.put(
                             button_rect,
                             egui::Button::new(
-                                egui::RichText::new("Retry")
+                                egui::RichText::new(self.t("toolbar.retry"))
                                     .size(12.5)
                                     .strong()
                                     .color(palette::ON_ACCENT),
@@ -2161,12 +2663,7 @@ impl PreviewApp {
                     let mut content_height = 0.0f32;
                     for line in &banner_lines {
                         let galley = ctx.fonts(|fonts| {
-                            fonts.layout(
-                                line.clone(),
-                                font.clone(),
-                                text_color,
-                                wrap_width,
-                            )
+                            fonts.layout(line.clone(), font.clone(), text_color, wrap_width)
                         });
                         content_height += galley.size().y + 4.0;
                         galleys.push(galley);
@@ -2200,17 +2697,13 @@ impl PreviewApp {
                     let mut y = banner.min.y + 8.0;
                     for galley in galleys {
                         let height = galley.size().y;
-                        painter.galley(
-                            egui::pos2(banner.min.x + 24.0, y),
-                            galley,
-                            text_color,
-                        );
+                        painter.galley(egui::pos2(banner.min.x + 24.0, y), galley, text_color);
                         y += height + 4.0;
                     }
                 }
 
                 if capturing {
-                    let text = "Pointer captured · press F9 or Esc to release";
+                    let text = self.t("overlay.pointer_captured");
                     let font = egui::FontId::proportional(11.5);
                     let galley = painter.layout_no_wrap(text.to_owned(), font, palette::TEXT);
                     let dot = 7.0;
@@ -2219,8 +2712,7 @@ impl PreviewApp {
                     let width = pad_x * 2.0 + dot + gap + galley.size().x;
                     let height = 28.0;
                     let center = egui::pos2(rect.center().x, rect.max.y - 24.0);
-                    let pill_rect =
-                        egui::Rect::from_center_size(center, egui::vec2(width, height));
+                    let pill_rect = egui::Rect::from_center_size(center, egui::vec2(width, height));
                     painter.rect_filled(
                         pill_rect,
                         height / 2.0,
@@ -2281,7 +2773,7 @@ impl eframe::App for PreviewApp {
             && self.session.backend_mut().input_mut().cancel_paste()
         {
             self.paste_notice = Some((
-                "Paste stopped".to_string(),
+                self.t("paste.stopped").to_string(),
                 Instant::now() + Duration::from_millis(1500),
             ));
             self.log.line("paste cancelled by user");
@@ -2410,13 +2902,15 @@ impl eframe::App for PreviewApp {
         self.session.backend_mut().input_mut().pump_paste(now);
         if let Some(progress) = paste_before {
             if self.session.backend().input().paste_progress().is_none() {
+                let count = progress.total_chars.to_string();
                 let notice = if progress.skipped_chars > 0 {
-                    format!(
-                        "Pasted {} characters ({} skipped)",
-                        progress.total_chars, progress.skipped_chars
+                    let skipped = progress.skipped_chars.to_string();
+                    self.tf(
+                        "paste.complete_skipped",
+                        &[("count", count.as_str()), ("skipped", skipped.as_str())],
                     )
                 } else {
-                    format!("Pasted {} characters", progress.total_chars)
+                    self.tf("paste.complete", &[("count", count.as_str())])
                 };
                 self.paste_notice = Some((notice, now + Duration::from_millis(1800)));
                 self.log.line(&format!(
@@ -2428,8 +2922,10 @@ impl eframe::App for PreviewApp {
 
         self.refresh_stats();
         let capturing_now = self.session.backend().input().snapshot().capture.active;
-        let popup_open =
-            self.audio_popup_open || self.serial_popup_open || egui::Popup::is_any_open(ctx);
+        let popup_open = self.audio_popup_open
+            || self.serial_popup_open
+            || self.language_popup_open
+            || egui::Popup::is_any_open(ctx);
         let became_hidden = self.fullscreen_toolbar.update(
             self.fullscreen,
             capturing_now,
@@ -2440,6 +2936,7 @@ impl eframe::App for PreviewApp {
         if became_hidden {
             self.audio_popup_open = false;
             self.serial_popup_open = false;
+            self.language_popup_open = false;
         }
         self.draw_status_bar(ctx);
 
@@ -2759,6 +3256,221 @@ mod tests {
         assert!(!state.update(true, false, None, false, at(t0, 2502)));
         assert!(state.update(true, false, None, false, at(t0, 3202)));
         assert!(!state.visible);
+    }
+
+    #[test]
+    fn localized_status_labels_map_to_current_catalog() {
+        let en = Catalog::new(Language::En);
+        let zh = Catalog::new(Language::Zh);
+        assert_eq!(session_state_text(&en, SessionState::Ready), "ready");
+        assert_eq!(session_state_text(&zh, SessionState::Ready), "就绪");
+        assert_eq!(
+            session_state_text(&zh, SessionState::Reconnecting),
+            "正在重连"
+        );
+        assert_eq!(error_class_text(&en, ErrorClass::Unplugged), "unplugged");
+        assert_eq!(error_class_text(&zh, ErrorClass::Unplugged), "已拔出");
+        assert_eq!(
+            pipeline_status_text(&en, &PipelineStatus::Streaming),
+            "streaming"
+        );
+        assert_eq!(
+            pipeline_status_text(&zh, &PipelineStatus::Streaming),
+            "串流中"
+        );
+        assert_eq!(
+            loopback_status_text(&en, &LoopbackStatus::Stopped),
+            "stopped"
+        );
+        assert_eq!(
+            loopback_status_text(&zh, &LoopbackStatus::Stopped),
+            "已停止"
+        );
+    }
+
+    #[test]
+    fn localize_error_translates_outer_template_and_preserves_detail() {
+        let en = Catalog::new(Language::En);
+        let zh = Catalog::new(Language::Zh);
+
+        // Unknown errors pass through unchanged.
+        assert_eq!(localize_error(&zh, "some raw error"), "some raw error");
+
+        // Exact matches.
+        assert_eq!(
+            localize_error(&en, "serial session is not open"),
+            "serial session is not open"
+        );
+        assert_eq!(
+            localize_error(&zh, "serial session is not open"),
+            "串口会话未打开"
+        );
+
+        // `open clipboard: ...` must not be mistaken for `open <port>: ...`.
+        assert_eq!(
+            localize_error(&zh, "open clipboard: access denied"),
+            "打开剪贴板失败：access denied"
+        );
+        assert_eq!(
+            localize_error(&zh, "open /dev/cu.usbmodem1: permission denied"),
+            "打开 /dev/cu.usbmodem1 失败：permission denied"
+        );
+
+        // Template matches keep the raw English detail as a placeholder.
+        assert_eq!(
+            localize_error(
+                &zh,
+                "clipboard has no typeable ASCII characters (3 skipped)"
+            ),
+            "剪贴板中没有可键入的 ASCII 字符（已跳过 3 个）"
+        );
+        assert_eq!(
+            localize_error(&zh, "unsupported CH9329 baudrate 230400"),
+            "不支持的 CH9329 波特率 230400"
+        );
+        assert_eq!(
+            localize_error(&zh, "input send failed: timeout"),
+            "输入发送失败：timeout"
+        );
+        assert_eq!(
+            localize_error(&zh, "device dev-1 is no longer present"),
+            "设备 dev-1 已不存在"
+        );
+        assert_eq!(
+            localize_error(&zh, "device dev-1 has no video capture device"),
+            "设备 dev-1 没有视频采集设备"
+        );
+        assert_eq!(
+            localize_error(&zh, "pbpaste failed (exit 1)"),
+            "pbpaste 执行失败（exit 1）"
+        );
+        assert_eq!(
+            localize_error(&zh, "control init failed: busy"),
+            "控制初始化失败：busy"
+        );
+    }
+
+    #[test]
+    fn pointer_policy_text_localizes_known_reasons() {
+        let en = Catalog::new(Language::En);
+        let zh = Catalog::new(Language::Zh);
+        let reason = "Wayland pointer lock is unavailable; using absolute mode";
+        assert_eq!(pointer_policy_text(&en, reason), reason);
+        assert_eq!(
+            pointer_policy_text(&zh, reason),
+            "Wayland 指针锁定不可用，改用绝对模式"
+        );
+        // Unknown reasons are kept verbatim.
+        assert_eq!(pointer_policy_text(&zh, "custom reason"), "custom reason");
+    }
+
+    #[test]
+    fn paste_templates_interpolate_in_both_languages() {
+        let zh = Catalog::new(Language::Zh);
+        assert_eq!(
+            zh.tf("paste.progress", &[("typed", "12"), ("total", "40")]),
+            "已发送 12 / 40 个字符"
+        );
+        assert_eq!(
+            zh.tf("paste.progress_skipped_suffix", &[("skipped", "2")]),
+            " · 已跳过 2 个不支持的字符"
+        );
+        assert_eq!(
+            zh.tf(
+                "paste.complete_skipped",
+                &[("count", "38"), ("skipped", "2")]
+            ),
+            "已粘贴 38 个字符（跳过 2 个）"
+        );
+        assert_eq!(
+            zh.tf(
+                "empty.reconnecting_subtitle_attempt",
+                &[("attempts", "2"), ("max", "5")]
+            ),
+            "设备恢复后会话将自动继续。（第 2/5 次尝试）"
+        );
+    }
+
+    #[test]
+    fn every_state_enum_key_is_translated() {
+        let en = Catalog::new(Language::En);
+        let zh = Catalog::new(Language::Zh);
+        for language in [Language::En, Language::Zh] {
+            let catalog = if language == Language::En { &en } else { &zh };
+            for state in [
+                SessionState::Discovering,
+                SessionState::Opening,
+                SessionState::Initializing,
+                SessionState::Ready,
+                SessionState::Reconnecting,
+                SessionState::Disconnected,
+            ] {
+                let text = session_state_text(catalog, state);
+                assert!(!text.is_empty());
+                assert_ne!(text, "state.session", "{language:?} missing {state:?}");
+                assert!(
+                    !text.starts_with("state."),
+                    "{language:?} missing key for {state:?}"
+                );
+            }
+            for class in [
+                ErrorClass::Transient,
+                ErrorClass::Unplugged,
+                ErrorClass::Permission,
+                ErrorClass::Unsupported,
+            ] {
+                let text = error_class_text(catalog, class);
+                assert!(!text.is_empty());
+                assert!(
+                    !text.starts_with("state."),
+                    "{language:?} missing key for {class:?}"
+                );
+            }
+            for status in [
+                PipelineStatus::Starting,
+                PipelineStatus::Streaming,
+                PipelineStatus::Disconnected,
+                PipelineStatus::NoSignal,
+                PipelineStatus::Failed("boom".to_string()),
+                PipelineStatus::Stopped,
+            ] {
+                let text = pipeline_status_text(catalog, &status);
+                assert!(!text.is_empty());
+                assert!(
+                    !text.starts_with("state."),
+                    "{language:?} missing key for {status:?}"
+                );
+            }
+            for status in [
+                LoopbackStatus::Starting,
+                LoopbackStatus::Streaming,
+                LoopbackStatus::Reconnecting,
+                LoopbackStatus::Stopped,
+                LoopbackStatus::Failed("boom".to_string()),
+            ] {
+                let text = loopback_status_text(catalog, &status);
+                assert!(!text.is_empty());
+                assert!(
+                    !text.starts_with("state."),
+                    "{language:?} missing key for {status:?}"
+                );
+            }
+            for generation in [
+                Generation::MiniKvm,
+                Generation::KvmGoGen3,
+                Generation::V3,
+                Generation::Unknown,
+            ] {
+                let text = generation_text(catalog, generation);
+                assert!(!text.is_empty());
+                assert!(
+                    !text.starts_with("state."),
+                    "{language:?} missing key for {generation:?}"
+                );
+            }
+        }
+        assert_eq!(generation_text(&zh, Generation::Unknown), "未知");
+        assert_eq!(generation_text(&en, Generation::KvmGoGen3), "KVM-GO Gen3");
     }
 
     #[test]
