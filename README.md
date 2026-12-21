@@ -61,7 +61,7 @@ open target/Openterface.app --args --preview --log /tmp/op_preview.log
 
 `--preview` 界面支持运行时切换语言、跟随系统语言与选择持久化（详见 [多语言方案计划](docs/UI_MultiLanguage_Plan.md)）：
 
-- 当前内置语言：`en`（English）、`zh`（简体中文，先作为完整译文基线）。其余 Qt 对齐语言（`ja/ko/de/fr/es/it/pt/ru/da/sv/ro`）的目录将在后续补齐，补齐后会自动出现在语言菜单并可用 `--language` 选择。
+- 当前内置语言（13 种，与 Qt 对齐）：`en`（English）、`zh`（简体中文）、`ja`（日本語）、`ko`（한국어）、`de`（Deutsch）、`fr`（Français）、`es`（Español）、`it`（Italiano）、`pt`（Português）、`ru`（Русский）、`da`（Dansk）、`sv`（Svenska）、`ro`（Română）。全部目录完整覆盖 184 个文案 key 与占位符，均出现在语言菜单并可用 `--language` 选择。
 - 工具栏地球图标可即时切换（本族语显示名，无需重启）；"跟随系统"会跟随系统首选语言。选择写入预览设置文件（`ui_language` 字段），旧设置文件自动兼容。
 - 命令行：`--preview --language auto|<code>`（仅 `--preview` 有效；非法/缺值退出码 2 并列出支持代码）。优先级：`--language` > 设置文件 > 系统语言 > `en`；`zh-CN`、`zh_Hans`、`se`（映射 `sv`）等 BCP-47/POSIX 标签会归一化。
 - 系统语言探测：`LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE` 环境变量优先，否则用 `sys-locale`（macOS `CFLocaleCopyPreferredLanguages`、Windows `GetUserPreferredUILanguages`）。

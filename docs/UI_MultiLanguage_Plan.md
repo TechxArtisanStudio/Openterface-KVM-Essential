@@ -1,7 +1,7 @@
 # Openterface_Rust 界面多语言（UI i18n）方案计划
 
 > 目标：像 Openterface_QT 一样支持界面多语言——运行时切换语言、跟随系统语言、选择持久化，覆盖 `--preview` 全部用户可见文案，并提供中日韩/西里尔等字体回退。
-> 日期：2026-12-21　状态：Phase 0/1 完成、Phase 2 动态文案本地化完成（en/zh）；Phase 3 其余 11 种语言待补
+> 日期：2026-12-21　状态：Phase 0–2 完成；Phase 3 的 11 种语言目录、长文案精简、自动化测试与文档完成（13 语言全覆盖）；Windows/macOS 手动截图走查待人工
 > 相关计划：[多语言键盘布局与粘贴适配计划](./Keyboard_Layout_Plan.md)（独立实施，可并行）
 
 ---
@@ -109,7 +109,7 @@
 
 **测试**
 - [x] 单元：加载、缺键回退、占位符替换、`se`→`sv`、未知语言回退、系统语言字符串归一化。
-- [x] 目录一致性：所有 locale key ⊆ `en.json`；非英文可缺（回退），但 `zh.json` 必须完整；无空值；占位符集合与英文一致。
+- [x] 目录一致性：所有 locale key ⊆ `en.json`；非英文可缺（回退），Phase 1 时 `zh.json` 必须完整（Phase 3 起全部 13 种语言均完整）；无空值；占位符集合与英文一致。
 - [x] 源码扫描：读取 `crates/app/src/*.rs` 中 `t("...")`/`tf("...")` 字面量，断言全部存在于 `en.json`（防止漏 key / 拼写错误）。
 - [x] 设置单测：`ui_language` 往返、旧 JSON 兼容、非法值 sanitize。
 - [x] CLI 测试：`--help` 包含 `--language`；非法/缺值/与非 `--preview` 组合退出码 2。
@@ -143,15 +143,15 @@
 **目标**：交付与 Qt 对齐的 13 种语言，完成长文案适配、双平台走查与文档。
 
 **代码改动**
-- [ ] 补齐 `de/fr/es/it/pt/ru/ja/ko/da/sv/ro` 目录（以 Qt `.ts` 为术语参考重新翻译，除非许可确认可直接复用）；相关 key（如键盘布局与语言显示名）同步补齐。
-- [ ] 长文案适配：德语/俄语长标签在窄工具栏与 220px popover 内的截断/换行处理（精简译文、tooltip 承载长文本或布局微调，不改既定交互）。
-- [ ] `README.md` 增加语言列表与新增语言步骤；`docs/Openterface_Rust_Plan.md` 更新多语言 UI 状态与限制。（已先补充 en/zh 现状、`--language`、字体与新增语言步骤；待 Phase 3 补齐 11 语言后更新完整列表）
+- [x] 补齐 `de/fr/es/it/pt/ru/ja/ko/da/sv/ro` 目录（自行重译，未复制 Qt `.ts`）；每个目录 184 个 key 与 `en.json` 完全对应，含键盘布局与串口重置等新增 key，`raw_catalog()` 已用 `include_str!` 接入全部 13 种语言。
+- [x] 长文案适配：工具栏按钮与标签采用精简译法（如俄语 `toolbar.serial` 用 `COM`、`toolbar.retry` 用 `Повторить`）；popup 固定宽度内按钮占满可用宽度、说明文字由 `label` 自动换行、长解释放在 hover tooltip；语言/布局 popup 名称使用本族语短名并由滚动区承载列表。真实窗口渲染与截断仍待双平台截图走查确认。
+- [x] `README.md` 增加完整 13 种语言列表与新增语言步骤；`docs/Openterface_Rust_Plan.md` 更新多语言 UI 状态与限制。
 
 **测试与验收**
-- [ ] 全部语言目录一致性与源码 key 扫描通过。
-- [ ] `cargo test --workspace`、`cargo fmt --check`、`cargo clippy` 全绿。
+- [x] 全部语言目录一致性与源码 key 扫描通过（`all_embedded_catalogs_are_valid_subsets_with_matching_placeholders`、`every_catalog_is_complete_and_available` 断言 13 种语言 key 全覆盖且非空、`Language::available()` 返回全部 13 种；`source_translation_keys_exist_in_english_catalog`）。
+- [x] `cargo test --workspace`、`cargo fmt --check`、`cargo clippy` 全绿。
 - [ ] 手动截图矩阵：13 种语言 × Windows/macOS 关键界面（工具栏、音频/串口/语言/布局 popover、错误横幅、粘贴浮层）。
-- [ ] 完成标准：13 语言无重启切换并持久化；跟随系统语言生效；旧设置文件兼容；英文日志/CLI/JSON 无回归。
+- [ ] 完成标准：13 语言无重启切换并持久化；跟随系统语言生效；旧设置文件兼容；英文日志/CLI/JSON 无回归。（自动化测试已覆盖目录加载/回退/优先级/持久化/CLI 与日志回归；实际窗口内切换与重启保持仍待手动走查确认）
 
 ---
 
@@ -186,7 +186,7 @@
 
 - 0A 字体渲染：egui/epaint 0.32.3 的 `FontData.index` 支持 `.ttc` 字体集合面索引；`preview_fonts.rs` 在 `PreviewApp::new` 中读取系统候选字体并追加到 `Proportional` 与 `Monospace` 字族末尾（`ctx.set_fonts`），不打包字体进二进制，缺失/失败仅记录日志。macOS 实测 `PingFang.ttc` 不存在时跳过，`Hiragino Sans GB.ttc`、`STHeiti Medium.ttc`、`AppleSDGothicNeo.ttc`、`Arial Unicode.ttf` 加载成功；单测 `has_glyphs` 覆盖 zh/ja/ko/ru/de/fr 样本（比例与等宽字族）。Windows 候选（`msyh.ttc`、`YuGothM.ttc`、`YuGothR.ttc`、`malgun.ttf`、`segoeui.ttf`、`arial.ttf`，经 `WINDIR\Fonts` 解析）已接入，真机渲染截图待走查。
 - 0B 系统语言探测：采用 `sys-locale = "0.3.2"`（macOS `CFLocaleCopyPreferredLanguages`、Windows `GetUserPreferredUILanguages`、Unix 环境变量）；`i18n::system_language` 先按 `LC_ALL > LC_MESSAGES > LANG > LANGUAGE`（`LANGUAGE` 按 `:` 分割）解析环境变量，忽略 `C/POSIX/C.*`，再回退 `sys_locale::get_locales()`；`detect_system_language(env, system_locales)` 注入式可测。归一化测试覆盖大小写、`_`/`.`/`@`、`zh-Hans-CN`、`zh_CN.UTF-8`、`sv-SE`、`se`→`sv`。
-- 0C 文案清单：`crates/app/locales/en.json` / `zh.json` 各 173 个 key，覆盖 `toolbar.*`、`status.*`、`state.session.*`、`state.error.*`、`state.pipeline.*`、`state.loopback.*`、`state.generation.*`、`popup.audio.*`、`popup.serial.*`、`popup.language.*`、`diagnostics.*`、`empty.*`、`banner.*`、`error.*`、`paste.*`、`overlay.*`、`input.policy.*`。日志、CLI/JSON、`--help` 与错误底层原文保持英文，不纳入 key；`CH9329`/`HDMI`/`Openterface`/机型名等品牌技术标识不翻译。
+- 0C 文案清单：`crates/app/locales/en.json` 与各语言目录现有 184 个 key（初版 173 个；后续键盘布局与串口重置新增 `toolbar.keyboard_layout_tip`、`popup.layout.title`、`popup.serial.layout`、`diagnostics.layout`、`paste.layout`、`layout.switched`、`popup.serial.reset`/`reset_tip`、`banner.serial_reset`、`serial.reset_done`、`error.serial_reset_ch9329_only` 共 11 个，13 种语言均已同步补齐），覆盖 `toolbar.*`、`status.*`、`state.session.*`、`state.error.*`、`state.pipeline.*`、`state.loopback.*`、`state.generation.*`、`popup.audio.*`、`popup.serial.*`、`popup.language.*`、`diagnostics.*`、`empty.*`、`banner.*`、`error.*`、`paste.*`、`overlay.*`、`input.policy.*`。日志、CLI/JSON、`--help` 与错误底层原文保持英文，不纳入 key；`CH9329`/`HDMI`/`Openterface`/机型名等品牌技术标识不翻译。
 
 ### 进展记录
 
@@ -198,6 +198,13 @@
   - `preview.rs`：工具栏/音频与串口 popover/诊断栏/空状态/错误横幅/粘贴浮层/指针捕获提示全部本地化；工具栏新增语言按钮与语言 popup（跟随系统 + 本族语显示名列表，切换即时重绘并保存）；`session_state_text`/`error_class_text`/`pipeline_status_text`/`loopback_status_text`/`generation_text`/`localize_error`/`pointer_policy_text` 处理动态文案；`preview_theme.rs` 新增 `IconKind::Language` 地球图标。日志 `start` 行追加 `ui_language=<code>`，切换写 `ui language changed preference=... code=...`，字体报告写 `fonts loaded=[...] missing=[...] failed=[...]`。
   - 测试：`cargo test -p openterface-app` 84 项单测（含多语言相关 29 项）+ 9 项 CLI 测试全通过，`cargo test --workspace` 全绿；`cargo clippy -p openterface-app --all-targets` 本次改动无警告；本次改动文件 `rustfmt` 干净。
   - 待办：其余 11 种语言目录、Windows/macOS 手动界面走查与长文案适配（Phase 3）。
+- 2026-12-21：完成 Phase 3 的目录补齐与自动化部分。
+  - 新增 `crates/app/locales/ja.json`、`ko.json`、`de.json`、`fr.json`、`es.json`、`it.json`、`pt.json`、`ru.json`、`da.json`、`sv.json`、`ro.json`（各 184 个 key，完整覆盖 `en.json`，值非空且占位符集合一致；自行翻译，未复制 Qt `.ts`）。
+  - `i18n.rs::raw_catalog()` 为全部 13 种语言增加 `include_str!` 分支；`Language::available()` 现返回全部 13 种语言，语言菜单与 `--language` 自动可选全部语言。
+  - 测试：`chinese_catalog_is_complete` 扩展为 `every_catalog_is_complete_and_available`（13 种语言逐 key 完整、非空，`available() == Language::ALL`）；占位符一致性测试与源码 key 扫描继续通过。
+  - `README.md` 更新完整 13 种语言列表；`docs/Openterface_Rust_Plan.md` 更新多语言 UI 状态。
+  - 验证：`cargo test --workspace` 全绿（app 94 单测 + 10 CLI 测试）、`cargo fmt --check`、`cargo clippy -p openterface-app --all-targets` 全绿。
+  - 待人工：Windows/macOS 下 13 种语言真实窗口截图走查（字体无豆腐块、长文案无截断、运行时切换与重启持久化）。
 
 ---
 

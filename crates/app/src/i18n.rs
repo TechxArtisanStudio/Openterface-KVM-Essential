@@ -242,7 +242,17 @@ fn raw_catalog(language: Language) -> &'static str {
     match language {
         Language::En => include_str!("../locales/en.json"),
         Language::Zh => include_str!("../locales/zh.json"),
-        _ => "{}",
+        Language::Ja => include_str!("../locales/ja.json"),
+        Language::Ko => include_str!("../locales/ko.json"),
+        Language::De => include_str!("../locales/de.json"),
+        Language::Fr => include_str!("../locales/fr.json"),
+        Language::Es => include_str!("../locales/es.json"),
+        Language::It => include_str!("../locales/it.json"),
+        Language::Pt => include_str!("../locales/pt.json"),
+        Language::Ru => include_str!("../locales/ru.json"),
+        Language::Da => include_str!("../locales/da.json"),
+        Language::Sv => include_str!("../locales/sv.json"),
+        Language::Ro => include_str!("../locales/ro.json"),
     }
 }
 
@@ -481,21 +491,27 @@ mod tests {
     }
 
     #[test]
-    fn chinese_catalog_is_complete() {
+    fn every_catalog_is_complete_and_available() {
         let english = english_catalog();
-        let zh = load_catalog(Language::Zh);
         assert!(!english.is_empty());
-        for key in english.keys() {
-            let translated = zh
-                .get(key)
-                .unwrap_or_else(|| panic!("zh.json missing translation for {key}"));
-            assert!(
-                !translated.is_empty(),
-                "zh.json empty translation for {key}"
-            );
+        for language in Language::ALL {
+            if language == Language::En {
+                continue;
+            }
+            let entries = load_catalog(language);
+            for key in english.keys() {
+                let translated = entries
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{} missing translation for {key}", language.code()));
+                assert!(
+                    !translated.is_empty(),
+                    "{} has empty translation for {key}",
+                    language.code()
+                );
+            }
         }
-        assert!(Language::available().contains(&Language::Zh));
-        assert!(Language::available().contains(&Language::En));
+        let available = Language::available();
+        assert_eq!(available, Language::ALL.to_vec());
     }
 
     #[test]

@@ -41,7 +41,7 @@
 - 脚本/宏引擎（Core 宏解析 API 保留可用，不做 UI/执行器）
 - MCP/本地服务、AI 聊天、录制/截图
 - KeyMod 设备支持（Core profile 已有，后续可扩）
-- 多语言 UI（已由 [UI_MultiLanguage_Plan.md](UI_MultiLanguage_Plan.md) 单独立项，Phase 1 en/zh 已落地）、复杂设置页、安卓/移动端
+- 多语言 UI（已由 [UI_MultiLanguage_Plan.md](UI_MultiLanguage_Plan.md) 单独立项，Phase 1–3 已落地：13 种语言目录齐备，双平台手动走查待补）、复杂设置页、安卓/移动端
 - 硬件解码（CUDA/QSV/VideoToolbox）——先做软件解码并测量性能，不满足再评估
 
 ---
@@ -506,5 +506,5 @@ Openterface UAC 输入（target 音频）
 - [ ] Phase 7 — 三平台打包与 CI
 - [ ] Phase 8 — 全设备真机矩阵验收与性能/稳定性
 
-> 附加计划：[界面多语言（UI i18n）](UI_MultiLanguage_Plan.md) — Phase 0/1 与动态文案本地化（en/zh）已完成；其余 11 种语言与双平台手动走查待补。
+> 附加计划：[界面多语言（UI i18n）](UI_MultiLanguage_Plan.md) — Phase 0–2 与 Phase 3 的 13 种语言目录（en/zh/ja/ko/de/fr/es/it/pt/ru/da/sv/ro，184 key 全覆盖）、运行时切换、跟随系统、设置持久化、字体回退与自动化测试已完成；Windows/macOS 手动截图走查待人工确认。
 > 附加计划：[多语言键盘布局与 Host Paste](Keyboard_Layout_Plan.md) — Phase 1–4 代码与自动化测试已完成（`12c72ce`/`c6046c4`/`e0d94bb`/`e086f01`，14 套内置布局 + 自定义目录 + 布局感知粘贴/UI/设置/CLI）；真机矩阵待用户验证。
