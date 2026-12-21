@@ -505,17 +505,19 @@ fn run_hid_checks(hid_info: &DeviceInfo, report: &mut HardwareReport, recorder: 
             return;
         }
     };
+    let (probe_address, probe_attempts) =
+        raw_read_probe_plan(VideoChipKind::detect_from_device(hid_info));
     match session.open() {
         Ok(()) => recorder.pass("hid.open", "HID feature-report session opened"),
         Err(error) => {
             recorder.fail("hid.open", error.to_string());
             // Still dump attempts below for diagnostics.
-            report.raw_attempts = probe_raw_reads(&session, 0xFA8D);
+            report.raw_attempts = probe_raw_reads(&session, probe_address, probe_attempts);
             return;
         }
     }
 
-    report.raw_attempts = probe_raw_reads(&session, 0xFA8D);
+    report.raw_attempts = probe_raw_reads(&session, probe_address, probe_attempts);
 
     let controller = match VideoChipController::create(&session) {
         Ok(controller) => {
@@ -748,11 +750,26 @@ fn read_pair(
     Some((u16::from(high_value) << 8) | u16::from(low_value))
 }
 
-fn probe_raw_reads(session: &HidSession, address: u16) -> Vec<RawAttempt> {
-    // MS2130S read attempts from Core's video_chip_controller.c.
-    let attempts = [(0x01u8, 11usize), (0x00, 11), (0x00, 65)];
+/// Per-chip raw diagnostic read plan: (HDMI status register, Core's read
+/// attempts in order). Mirrors the chip implementations in
+/// `Openterface_Core/src/chip/video_chip_controller.c` and the Qt reference.
+fn raw_read_probe_plan(chip: VideoChipKind) -> (u16, &'static [(u8, usize)]) {
+    match chip {
+        VideoChipKind::Ms2109 => (0xFA8C, &[(0x00, 9), (0x01, 9)]),
+        VideoChipKind::Ms2109s => (0xFD9C, &[(0x00, 11), (0x01, 11), (0x00, 65)]),
+        VideoChipKind::Ms2130s | VideoChipKind::Unknown => {
+            (0xFA8D, &[(0x01, 11), (0x00, 11), (0x00, 65)])
+        }
+    }
+}
+
+fn probe_raw_reads(
+    session: &HidSession,
+    address: u16,
+    attempts: &[(u8, usize)],
+) -> Vec<RawAttempt> {
     let mut results = Vec::new();
-    for (report_id, report_len) in attempts {
+    for &(report_id, report_len) in attempts {
         let mut request = vec![0u8; report_len];
         request[0] = report_id;
         request[1] = 0xB5;
@@ -1320,6 +1337,21 @@ mod tests {
             decode_firmware([1, 2, 3, 4]),
             (1_020_304, "01.02.03.04".to_string())
         );
+    }
+
+    #[test]
+    fn raw_read_probe_plan_matches_chip_register_maps() {
+        let (address, attempts) = raw_read_probe_plan(VideoChipKind::Ms2109);
+        assert_eq!(address, 0xFA8C);
+        assert_eq!(attempts, &[(0x00, 9), (0x01, 9)]);
+
+        let (address, attempts) = raw_read_probe_plan(VideoChipKind::Ms2109s);
+        assert_eq!(address, 0xFD9C);
+        assert_eq!(attempts, &[(0x00, 11), (0x01, 11), (0x00, 65)]);
+
+        let (address, attempts) = raw_read_probe_plan(VideoChipKind::Ms2130s);
+        assert_eq!(address, 0xFA8D);
+        assert_eq!(attempts, &[(0x01, 11), (0x00, 11), (0x00, 65)]);
     }
 
     #[test]

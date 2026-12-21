@@ -21,7 +21,10 @@ use ::windows::Win32::Storage::FileSystem::{
 use ::windows::Win32::System::IO::DeviceIoControl;
 
 use super::{for_each_device_interface, pcwstr, to_wide, wide_ptr_to_string};
-use crate::hid_report::{normalize_feature_report, parse_feature_report_sizes};
+use crate::hid_report::{
+    normalize_feature_report, parse_feature_report_sizes, plan_get_feature_report,
+    write_unnumbered_core_response,
+};
 use crate::match_rules::HidInterface;
 use openterface_core::{DeviceInfo, HidBackend, Status};
 
@@ -335,12 +338,13 @@ impl HidBackend for WindowsHidBackend {
         if report.is_empty() {
             return Status::InvalidArgument;
         }
+        let report_id_byte = report[0];
         let normalized = match normalize_feature_report(report, &context.feature_report_sizes) {
-            Ok(report) => report,
+            Ok(normalized) => normalized,
             Err(status) => {
                 hid_trace(&format!(
                     "set_report id=0x{:02x} len={} rejected (not in descriptor)",
-                    report[0],
+                    report_id_byte,
                     report.len()
                 ));
                 return status;
@@ -357,16 +361,14 @@ impl HidBackend for WindowsHidBackend {
             };
             if ok {
                 hid_trace(&format!(
-                    "set_report id=0x{:02x} len={} ok",
-                    normalized[0],
+                    "set_report id=0x{report_id_byte:02x} len={} ok",
                     normalized.len()
                 ));
                 return Status::Ok;
             }
             let code = last_error_code();
             hid_trace(&format!(
-                "set_report id=0x{:02x} len={} failed error={}",
-                normalized[0],
+                "set_report id=0x{report_id_byte:02x} len={} failed error={}",
                 normalized.len(),
                 code
             ));
@@ -389,11 +391,43 @@ impl HidBackend for WindowsHidBackend {
             return Err(Status::InvalidArgument);
         }
         let report_id = buffer[0];
-        let expected = context.feature_report_sizes.get(&report_id).copied();
-        if !context.feature_report_sizes.is_empty() && expected.is_none() {
-            return Err(Status::InvalidArgument);
+        let plan = match plan_get_feature_report(buffer, &context.feature_report_sizes) {
+            Ok(plan) => plan,
+            Err(status) => {
+                hid_trace(&format!(
+                    "get_report id=0x{report_id:02x} len={} rejected (not in descriptor)",
+                    buffer.len()
+                ));
+                return Err(status);
+            }
+        };
+        if plan.unnumbered {
+            // Unnumbered reports (report ID 0) omit the ID byte from the
+            // wire buffer on Windows as well; prefix it back for Core.
+            let mut report = vec![0u8; plan.native_len];
+            let ok = unsafe {
+                HidD_GetFeature(
+                    handle,
+                    report.as_mut_ptr() as *mut c_void,
+                    plan.native_len as u32,
+                ) != 0
+            };
+            if ok {
+                let count = write_unnumbered_core_response(buffer, &report);
+                hid_trace(&format!(
+                    "get_report id=0x{report_id:02x} native_len={} ok",
+                    plan.native_len
+                ));
+                return Ok(count);
+            }
+            let error = last_error_code();
+            hid_trace(&format!(
+                "get_report id=0x{report_id:02x} native_len={} failed error={error}",
+                plan.native_len
+            ));
+            return Err(hid_error_status(error));
         }
-        let length = expected.map_or(buffer.len(), |size| size.min(buffer.len()));
+        let length = plan.native_len;
         let mut report = vec![0u8; length];
         report[0] = report_id;
         let ok = unsafe {

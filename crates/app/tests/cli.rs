@@ -256,9 +256,11 @@ fn video_json_report_is_machine_readable_and_exit_code_matches() {
             formats.contains(&negotiated),
             "negotiated format {negotiated} should be one of the advertised formats"
         );
+        // Mini-KVM caps at 1080p30 while KVM-GO offers 1080p60; assert the
+        // preferred resolution without pinning the frame rate.
         assert!(
-            negotiated.starts_with("1920x1080@60.000 "),
-            "expected preferred 1080p60 format, got {negotiated}"
+            negotiated.starts_with("1920x1080@"),
+            "expected preferred 1080p format, got {negotiated}"
         );
     }
 }

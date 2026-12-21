@@ -26,6 +26,10 @@ use openterface_core::{
 use serde::Serialize;
 
 use crate::enumerate::UsbDevice;
+use crate::hid_report::{
+    normalize_feature_report, parse_feature_report_sizes, plan_get_feature_report,
+    write_unnumbered_core_response,
+};
 use crate::match_rules::SerialPortDescriptor;
 
 pub const BACKEND_NAME: &str = "iokit+posix";
@@ -229,111 +233,6 @@ unsafe fn data_property(device: *mut c_void, key: &str) -> Option<Vec<u8>> {
         return None;
     }
     Some(std::slice::from_raw_parts(bytes, length as usize).to_vec())
-}
-
-/// Parse a HID report descriptor and return the total Feature report size
-/// (including the report ID byte for non-zero IDs) per report ID.
-///
-/// Core sends fixed-size MS2130S requests (11/65 bytes with report IDs 1/0)
-/// derived from Linux/Windows transports. macOS IOKit requires the report to
-/// match the descriptor: the KVM-GO MS2130S exposes feature reports
-/// 1/2/3 with total sizes 9/64/4096 and no report ID 0. Sending a malformed
-/// length or an unknown report ID can hang the HID interface until the
-/// device is power-cycled, so the backend aligns requests to this layout.
-fn parse_feature_report_sizes(descriptor: &[u8]) -> BTreeMap<u8, usize> {
-    let mut sizes: BTreeMap<u8, usize> = BTreeMap::new();
-    let mut report_id: u8 = 0;
-    let mut report_size: u32 = 0;
-    let mut report_count: u32 = 0;
-    let mut stack: Vec<(u8, u32, u32)> = Vec::new();
-    let mut index = 0usize;
-    while index < descriptor.len() {
-        let prefix = descriptor[index];
-        index += 1;
-        if prefix == 0xFE {
-            // Long item: data size byte followed by data.
-            if index >= descriptor.len() {
-                break;
-            }
-            let data_size = descriptor[index] as usize;
-            index += 1;
-            if index + data_size > descriptor.len() {
-                break;
-            }
-            index += data_size;
-            continue;
-        }
-        let size = match prefix & 0x03 {
-            0 => 0usize,
-            1 => 1,
-            2 => 2,
-            _ => 4,
-        };
-        if index + size > descriptor.len() {
-            break;
-        }
-        let mut value = 0u32;
-        for offset in 0..size {
-            value |= (descriptor[index + offset] as u32) << (8 * offset);
-        }
-        index += size;
-        let item_type = (prefix >> 2) & 0x03;
-        let tag = prefix >> 4;
-        if item_type == 0 {
-            // Main item
-            if tag == 0x0B {
-                // Feature
-                let bits = report_size as u64 * report_count as u64;
-                let bytes = bits.div_ceil(8) as usize;
-                *sizes.entry(report_id).or_insert(0) += bytes;
-            }
-        } else if item_type == 1 {
-            // Global item
-            match tag {
-                0x07 => report_size = value,
-                0x08 => report_id = (value & 0xFF) as u8,
-                0x09 => report_count = value,
-                0x0A => stack.push((report_id, report_size, report_count)),
-                0x0B => {
-                    if let Some((id, size, count)) = stack.pop() {
-                        report_id = id;
-                        report_size = size;
-                        report_count = count;
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Local items do not affect feature report sizes.
-    }
-    sizes
-        .into_iter()
-        .map(|(id, payload)| (id, payload + usize::from(id != 0)))
-        .collect()
-}
-
-/// Align a Core feature-report request with the device's report descriptor.
-///
-/// When the descriptor is known, the report must address a known report ID
-/// and is truncated (or zero-padded) to the descriptor's total length.
-/// Requests for unknown report IDs are rejected without touching the device.
-fn normalize_feature_report(
-    report: &[u8],
-    feature_sizes: &BTreeMap<u8, usize>,
-) -> Result<Vec<u8>, Status> {
-    let Some(&report_id) = report.first() else {
-        return Err(Status::InvalidArgument);
-    };
-    if feature_sizes.is_empty() {
-        return Ok(report.to_vec());
-    }
-    let Some(&expected) = feature_sizes.get(&report_id) else {
-        return Err(Status::InvalidArgument);
-    };
-    let mut normalized = vec![0u8; expected];
-    let copy = report.len().min(expected);
-    normalized[..copy].copy_from_slice(&report[..copy]);
-    Ok(normalized)
 }
 
 unsafe fn read_hid_device(device: *mut c_void) -> MacHidDevice {
@@ -593,12 +492,13 @@ impl HidBackend for MacHidBackend {
         if report.is_empty() {
             return Status::InvalidArgument;
         }
+        let report_id_byte = report[0];
         let normalized = match normalize_feature_report(report, &context.feature_report_sizes) {
-            Ok(report) => report,
+            Ok(normalized) => normalized,
             Err(status) => {
                 hid_trace(&format!(
                     "set_report id=0x{:02x} len={} rejected (not in report descriptor)",
-                    report[0],
+                    report_id_byte,
                     report.len()
                 ));
                 return status;
@@ -607,12 +507,12 @@ impl HidBackend for MacHidBackend {
         if normalized.len() != report.len() {
             hid_trace(&format!(
                 "set_report id=0x{:02x} normalized len {} -> {}",
-                report[0],
+                report_id_byte,
                 report.len(),
                 normalized.len()
             ));
         }
-        let report_id = CfIndex::from(normalized[0]);
+        let report_id = CfIndex::from(report_id_byte);
         let result = unsafe {
             IOHIDDeviceSetReport(
                 context.device,
@@ -645,18 +545,43 @@ impl HidBackend for MacHidBackend {
             return Err(Status::InvalidArgument);
         }
         let report_id_byte = buffer[0];
-        let expected = context.feature_report_sizes.get(&report_id_byte).copied();
-        if !context.feature_report_sizes.is_empty() && expected.is_none() {
+        let plan = match plan_get_feature_report(buffer, &context.feature_report_sizes) {
+            Ok(plan) => plan,
+            Err(status) => {
+                hid_trace(&format!(
+                    "get_report id=0x{report_id_byte:02x} len={} rejected (not in report descriptor)",
+                    buffer.len()
+                ));
+                return Err(status);
+            }
+        };
+        let report_id = CfIndex::from(plan.report_id);
+        if plan.unnumbered {
+            // Unnumbered reports omit the report-ID byte on the wire; IOKit
+            // receives/returns only the payload. Restore Core's leading ID
+            // byte in the response buffer afterwards.
+            let mut native = vec![0u8; plan.native_len];
+            let mut length = plan.native_len as CfIndex;
+            let result = unsafe {
+                IOHIDDeviceGetReport(
+                    context.device,
+                    K_IO_HID_REPORT_TYPE_FEATURE,
+                    report_id,
+                    native.as_mut_ptr(),
+                    &mut length,
+                )
+            };
             hid_trace(&format!(
-                "get_report id=0x{report_id_byte:02x} len={} rejected (not in report descriptor)",
-                buffer.len()
+                "get_report id=0x{report_id:02x} native_len={} result=0x{result:08x} out_len={length}",
+                plan.native_len
             ));
-            return Err(Status::InvalidArgument);
+            if result != 0 {
+                return Err(Status::Io);
+            }
+            let returned = (length.max(0) as usize).min(native.len());
+            return Ok(write_unnumbered_core_response(buffer, &native[..returned]));
         }
-        let report_id = CfIndex::from(report_id_byte);
-        let mut length = expected
-            .map(|size| size.min(buffer.len()))
-            .unwrap_or(buffer.len()) as CfIndex;
+        let mut length = plan.native_len as CfIndex;
         let result = unsafe {
             IOHIDDeviceGetReport(
                 context.device,
@@ -1789,6 +1714,35 @@ mod tests {
             normalize_feature_report(&[], &sizes),
             Err(Status::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn mini_kvm_ms2109_feature_report_omits_report_id_in_io_buffer() {
+        // Report descriptor reported by Mini-KVM (534D:2109, usage ff00:0001):
+        // a single unnumbered 8-byte feature report.
+        let descriptor = decode_hex("0600ff0901a101150026ff001901290275089508b102c0");
+        let sizes = parse_feature_report_sizes(&descriptor);
+        assert_eq!(sizes.get(&0), Some(&8));
+        assert_eq!(sizes.len(), 1);
+
+        // Core's 9-byte read request is converted to the 8-byte wire payload
+        // (leading report-ID byte stripped) so the XDATA command stays at
+        // payload[0].
+        let core_read = [0x00, 0xB5, 0xFA, 0x8C, 0, 0, 0, 0, 0];
+        let normalized = normalize_feature_report(&core_read, &sizes).expect("known id");
+        assert_eq!(normalized, vec![0xB5, 0xFA, 0x8C, 0, 0, 0, 0, 0]);
+
+        let plan = plan_get_feature_report(&core_read, &sizes).expect("known id");
+        assert_eq!(plan.report_id, 0);
+        assert_eq!(plan.native_len, 8);
+        assert!(plan.unnumbered);
+
+        // Native response payload carries the register value at offset 3;
+        // Core reads it at response[4] once the report-ID byte is restored.
+        let native = [0xB5, 0xFA, 0x8C, 0x09, 0, 0, 0, 0];
+        let mut response = [0u8; 9];
+        assert_eq!(write_unnumbered_core_response(&mut response, &native), 9);
+        assert_eq!(response[4], 0x09);
     }
 
     #[test]

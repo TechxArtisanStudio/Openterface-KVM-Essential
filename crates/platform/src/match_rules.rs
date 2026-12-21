@@ -910,6 +910,8 @@ mod tests {
             VideoChipKind::detect_from_device(&video_info),
             VideoChipKind::Ms2109
         );
+        // MS2109 exposes USB role switching through the SPDIFOUT register.
+        assert!(video_info.has_capability(capability::USB_ROLE_SWITCH));
         let serial_info = mini.serial_device_info().expect("mini serial info");
         assert_eq!(serial_info.profile_id(), "mini-kvm");
         assert_eq!(serial_info.default_baudrate(), 115200);
