@@ -1,4 +1,4 @@
-//! macOS session backend and unified hot-plug discovery (plan Phase 6).
+//! Session backend and unified hot-plug discovery (plan Phase 6).
 //!
 //! [`PreviewBackend`] implements [`SessionBackend`] for the `--preview`
 //! window: it owns the single [`HostInput`] serial session, the chip control
@@ -11,9 +11,9 @@
 //!   `stop_video` -> `stop_audio`
 //!
 //! [`spawn_discovery_poll`] runs the unified 1 s hot-plug enumeration on a
-//! background thread (IOKit USB, HID, serial callout devices, AVFoundation
-//! camera ids and CoreAudio Openterface audio inputs) and sends raw snapshots
-//! to the UI. The backend filters the snapshot to its selected target device
+//! background thread (platform USB, HID, serial devices, native camera ids
+//! and Openterface audio inputs) and sends raw snapshots to the UI. The
+//! backend filters the snapshot to its selected target device
 //! when building a [`DevicePresence`] for the orchestrator, and provides the
 //! matched-device list for the multi-device selector.
 
@@ -23,11 +23,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use openterface_core::{DeviceInfo, SerialTransport, UsbMode, VideoChipKind, VideoInputStatus};
+use openterface_core::{
+    DeviceInfo, SerialChipKind, SerialTransport, UsbMode, VideoChipKind, VideoInputStatus,
+};
 use openterface_input::HostPlatform;
+use openterface_kvm::serial::CH9329_PREFERRED_BAUDRATE;
 use openterface_kvm::{
     ChipSession, DevicePresence, DtrPulse, SerialSession, SessionBackend, Subsystem, UsbModeChange,
-    UsbModeController,
+    UsbModeController, UsbModeRoute,
 };
 #[cfg(test)]
 use openterface_platform::UsbDevice;
@@ -37,7 +40,7 @@ use openterface_platform::{
 };
 #[cfg(test)]
 use openterface_video::PixelFormat;
-use openterface_video::{list_avf_devices, CapturePipeline, PipelineOptions, VideoFormat};
+use openterface_video::{CapturePipeline, PipelineOptions, VideoFormat};
 
 use crate::audio::{prepare_preview_audio, PreviewAudio};
 use crate::preview_input::HostInput;
@@ -107,26 +110,26 @@ pub fn spawn_discovery_poll(interval_ms: u64) -> DiscoveryPoller {
         .spawn(move || {
             let _ = register_host_backends();
             let mut cached_cameras = enumerate_cameras();
-            let mut cached_avf_ids = avf_camera_ids();
+            let mut cached_native_ids = native_camera_ids();
             for camera in &cached_cameras {
-                if !cached_avf_ids.contains(&camera.unique_id) {
-                    cached_avf_ids.push(camera.unique_id.clone());
+                if !cached_native_ids.contains(&camera.unique_id) {
+                    cached_native_ids.push(camera.unique_id.clone());
                 }
             }
-            cached_avf_ids.sort();
+            cached_native_ids.sort();
             let interval = Duration::from_millis(interval_ms.max(50));
 
             while !thread_stop.load(Ordering::Relaxed) {
                 let usb = enumerate_usb();
                 let hid = enumerate_hid_interfaces();
                 let serial_ports = enumerate_serial_ports();
-                let avf_ids = avf_camera_ids();
-                if avf_ids != cached_avf_ids {
+                let native_ids = native_camera_ids();
+                if native_ids != cached_native_ids {
                     cached_cameras = enumerate_cameras();
-                    cached_avf_ids = avf_ids;
+                    cached_native_ids = native_ids;
                 }
                 let matched = match_devices(&usb, &hid, &cached_cameras, &serial_ports);
-                let audio_keys = crate::macos_audio::present_audio_keys();
+                let audio_keys = crate::audio::present_audio_keys();
                 let snapshot = RawSnapshot {
                     matched,
                     audio_keys,
@@ -149,11 +152,8 @@ pub fn spawn_discovery_poll(interval_ms: u64) -> DiscoveryPoller {
     DiscoveryPoller { receiver, stop }
 }
 
-fn avf_camera_ids() -> Vec<String> {
-    let mut ids: Vec<String> = list_avf_devices()
-        .into_iter()
-        .map(|device| device.unique_id)
-        .collect();
+fn native_camera_ids() -> Vec<String> {
+    let mut ids = crate::video::native_camera_ids();
     ids.sort();
     ids
 }
@@ -252,7 +252,7 @@ pub fn presence_for_device(
     presence
 }
 
-/// Real macOS backend driven by [`openterface_kvm::SessionOrchestrator`].
+/// Real host backend driven by [`openterface_kvm::SessionOrchestrator`].
 pub struct PreviewBackend {
     pending_source: Option<PreviewSource>,
     device_unique_id: String,
@@ -279,6 +279,7 @@ pub struct PreviewBackend {
     target_video_chip: Option<VideoChipKind>,
     target_serial_chip: Option<openterface_core::SerialChipKind>,
     supports_usb_switch: bool,
+    ch9329_baudrate_preference: Option<u32>,
     last_hdmi: Option<VideoInputStatus>,
     usb_mode: Option<UsbMode>,
     usb_error: Option<String>,
@@ -315,6 +316,7 @@ impl PreviewBackend {
             target_video_chip: None,
             target_serial_chip: None,
             supports_usb_switch: false,
+            ch9329_baudrate_preference: None,
             last_hdmi: None,
             usb_mode: None,
             usb_error: None,
@@ -403,6 +405,11 @@ impl PreviewBackend {
         &self.devices
     }
 
+    /// True when the selected target device is currently present.
+    pub fn has_current_device(&self) -> bool {
+        self.matched_current.is_some()
+    }
+
     pub fn target_device_id(&self) -> Option<&str> {
         self.target_device_id.as_deref()
     }
@@ -423,6 +430,27 @@ impl PreviewBackend {
     /// Baudrate of the open serial link, if any.
     pub fn serial_baudrate(&self) -> Option<u32> {
         self.input.serial_baudrate()
+    }
+
+    /// True when the selected target uses a CH9329 serial chip.
+    pub fn is_ch9329(&self) -> bool {
+        self.input.serial_chip() == Some(SerialChipKind::Ch9329)
+            || self.target_serial_chip == Some(SerialChipKind::Ch9329)
+    }
+
+    /// Remember the user's CH9329 baudrate choice for reconnects.
+    pub fn set_ch9329_baudrate_preference(&mut self, baudrate: Option<u32>) {
+        self.ch9329_baudrate_preference = baudrate.filter(|baudrate| {
+            *baudrate == openterface_kvm::serial::CH9329_BAUDRATE_LOW
+                || *baudrate == openterface_kvm::serial::CH9329_BAUDRATE_HIGH
+        });
+    }
+
+    /// Switch the CH9329 baudrate live and remember it for reconnects.
+    pub fn set_serial_baudrate(&mut self, target: u32) -> Result<u32, String> {
+        let baudrate = self.input.set_serial_baudrate(target)?;
+        self.ch9329_baudrate_preference = Some(baudrate);
+        Ok(baudrate)
     }
 
     pub fn device_name(&self) -> &str {
@@ -583,12 +611,23 @@ impl PreviewBackend {
             .map_err(|error| error.to_string())
     }
 
-    /// Query the current USB role (host/target) through the bound controller.
+    /// CH32V208 devices switch USB role through the serial session's framed
+    /// parser (skipping keyboard/mouse ACK frames); other devices use Core's
+    /// MS21xx register / DTR providers.
+    fn uses_serial_usb_switch(&self) -> bool {
+        self.matched_current
+            .as_ref()
+            .is_some_and(|device| device.supports_serial_usb_switch())
+            && self.input.serial_transport().is_some()
+    }
+
+    /// Query the current USB role (host/target).
     pub fn query_usb_mode(&mut self) -> Result<UsbMode, String> {
-        let result: Result<UsbMode, String> = {
+        let result: Result<UsbMode, String> = if self.uses_serial_usb_switch() {
+            self.input.serial_usb_mode()
+        } else {
             let mut controller = self.bind_usb_controller()?;
-            let mode = controller.get().map_err(|error| error.to_string())?;
-            Ok(mode)
+            controller.get().map_err(|error| error.to_string())
         };
         match &result {
             Ok(mode) => {
@@ -602,7 +641,15 @@ impl PreviewBackend {
 
     /// Switch the USB role (host/target).
     pub fn set_usb_mode(&mut self, mode: UsbMode) -> Result<UsbModeChange, String> {
-        let result = {
+        let result = if self.uses_serial_usb_switch() {
+            self.input
+                .serial_set_usb_mode(mode)
+                .map(|observed| UsbModeChange {
+                    mode: observed,
+                    route: UsbModeRoute::SerialCommand,
+                    dtr_pulsed: None,
+                })
+        } else {
             let mut controller = self.bind_usb_controller()?;
             controller.set(mode).map_err(|error| error.to_string())
         };
@@ -667,15 +714,23 @@ impl SessionBackend for PreviewBackend {
         let port = matched
             .serial_path
             .clone()
-            .or_else(openterface_platform::macos::default_serial_port)
-            .ok_or_else(|| "no serial callout device (/dev/cu.usbmodem*)".to_string())?;
+            .or_else(openterface_platform::default_serial_port)
+            .ok_or_else(|| "no serial port device found".to_string())?;
         let mut info = matched
             .serial_device_info()
             .ok_or_else(|| "matched device has no serial node".to_string())?;
         info.set_serial_path(&port);
         self.input.close_serial();
-        let session =
-            SerialSession::open(&info).map_err(|error| format!("open {port}: {error}"))?;
+        let chip = SerialChipKind::from_vid_pid(info.vendor_id(), info.product_id());
+        let session = if chip == SerialChipKind::Ch9329 {
+            let preferred = self
+                .ch9329_baudrate_preference
+                .unwrap_or(CH9329_PREFERRED_BAUDRATE);
+            SerialSession::open_with_ch9329_preference(&info, preferred)
+        } else {
+            SerialSession::open(&info)
+        }
+        .map_err(|error| format!("open {port}: {error}"))?;
         self.input.attach_serial(session);
         self.serial_port = Some(port);
         self.clear_usb_state();
@@ -729,7 +784,7 @@ impl SessionBackend for PreviewBackend {
                 prepared
             }
             None => {
-                let prepared = crate::macos_video::open_preview_source(&self.device_unique_id)?;
+                let prepared = crate::video::open_preview_source(&self.device_unique_id)?;
                 self.video_format = Some(prepared.format);
                 prepared
             }
@@ -823,6 +878,21 @@ mod tests {
     }
 
     #[test]
+    fn ch9329_detection_and_preference_filtering() {
+        let mut backend = PreviewBackend::new(test_source("cam"));
+        assert!(!backend.is_ch9329());
+        backend.target_serial_chip = Some(SerialChipKind::Ch9329);
+        assert!(backend.is_ch9329());
+
+        backend.set_ch9329_baudrate_preference(Some(38400));
+        assert_eq!(backend.ch9329_baudrate_preference, None);
+        backend.set_ch9329_baudrate_preference(Some(9600));
+        assert_eq!(backend.ch9329_baudrate_preference, Some(9600));
+        backend.set_ch9329_baudrate_preference(Some(115200));
+        assert_eq!(backend.ch9329_baudrate_preference, Some(115200));
+    }
+
+    #[test]
     fn device_entries_filter_video_devices_and_sort_preferred_generation() {
         let mut mini = matched_device("534d:2109@00110000", None, None, None);
         mini.generation = Generation::MiniKvm;
@@ -884,6 +954,7 @@ mod tests {
             collected_at: Instant::now(),
         };
         backend.update_discovery(&snapshot);
+        assert!(backend.has_current_device());
         assert_eq!(backend.target_device_id(), Some("345f:2132@00200000"));
         assert_eq!(backend.device_unique_id(), "0x200000345f2132");
         assert!(backend.presence().has(Subsystem::Serial));
@@ -903,6 +974,7 @@ mod tests {
             collected_at: Instant::now(),
         });
         assert!(backend.presence().is_empty());
+        assert!(!backend.has_current_device());
         assert_eq!(backend.target_device_id(), Some("534d:2109@00110000"));
         assert_eq!(backend.generation(), Generation::MiniKvm);
     }

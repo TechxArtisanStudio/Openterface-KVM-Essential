@@ -1,4 +1,4 @@
-//! egui preview window for the `--preview` command (macOS, Phases 3-6).
+//! egui preview window for the `--preview` command (macOS/Windows, Phases 3-6).
 //!
 //! The window is driven by [`SessionOrchestrator`]: a background hot-plug
 //! thread polls HID/serial/camera/audio once per second, the orchestrator
@@ -7,7 +7,9 @@
 //! runs on its own thread and only the latest frame is consumed each
 //! repaint. Frames are uploaded as an RGBA texture and drawn with
 //! aspect-preserving letterboxing; `F9` toggles pointer capture, `F10`/`F11`
-//! toggle fullscreen and `Esc` releases capture / exits fullscreen.
+//! toggle fullscreen (where the top toolbar auto-hides and only appears after
+//! resting the pointer in the top strip) and `Esc` releases capture / exits
+//! fullscreen.
 
 use std::fs::File;
 use std::io::Write;
@@ -17,11 +19,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use openterface_audio::{LoopbackStats, LoopbackStatus};
 use openterface_core::{UsbMode, VideoInputStatus};
+use openterface_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
 use openterface_kvm::{SessionConfig, SessionOrchestrator, SessionState, Subsystem};
 use openterface_video::{letterbox, Frame, FrameFormat, PipelineStatus, VideoFormat};
 
+use crate::clipboard::read_clipboard_text;
 use crate::preview_input::VideoGeometry;
 use crate::preview_session::{spawn_discovery_poll, DiscoveryPoller, PreviewBackend, RawSnapshot};
+use crate::preview_settings::PreviewSettings;
 use crate::preview_theme::{self, palette, IconKind};
 use crate::video::PreviewSource;
 
@@ -31,6 +36,103 @@ const LOG_INTERVAL: Duration = Duration::from_secs(1);
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 /// Approximate number of bytes sampled when fingerprinting a frame.
 const HASH_SAMPLE_TARGET: usize = 4096;
+/// Fullscreen toolbar stays hidden until the pointer rests in the top strip.
+const FULLSCREEN_TOOLBAR_REVEAL_DELAY: Duration = Duration::from_millis(500);
+/// How long the toolbar remains after the pointer leaves it.
+const FULLSCREEN_TOOLBAR_HIDE_DELAY: Duration = Duration::from_millis(700);
+/// Height of the reveal trigger strip along the top edge of the window.
+const FULLSCREEN_TOOLBAR_TOP_ZONE: f32 = 12.0;
+/// Fallback toolbar height used until the overlay has been measured.
+const FULLSCREEN_TOOLBAR_DEFAULT_HEIGHT: f32 = 54.0;
+
+#[derive(Debug)]
+struct FullscreenToolbarState {
+    visible: bool,
+    hover_started_at: Option<Instant>,
+    hide_started_at: Option<Instant>,
+    height: f32,
+}
+
+impl Default for FullscreenToolbarState {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            hover_started_at: None,
+            hide_started_at: None,
+            height: FULLSCREEN_TOOLBAR_DEFAULT_HEIGHT,
+        }
+    }
+}
+
+impl FullscreenToolbarState {
+    /// Reset when entering/leaving fullscreen: hidden in fullscreen, visible
+    /// otherwise.
+    fn reset(&mut self, fullscreen: bool) {
+        self.visible = !fullscreen;
+        self.hover_started_at = None;
+        self.hide_started_at = None;
+    }
+
+    fn set_height(&mut self, height: f32) {
+        if height.is_finite() && height > 0.0 {
+            self.height = height;
+        }
+    }
+
+    /// Advance the auto-hide state machine. Returns `true` when the toolbar
+    /// transitioned from visible to hidden so callers can close floating UI.
+    fn update(
+        &mut self,
+        fullscreen: bool,
+        capturing: bool,
+        pointer: Option<egui::Pos2>,
+        keep_visible: bool,
+        now: Instant,
+    ) -> bool {
+        if !fullscreen {
+            self.visible = true;
+            self.hover_started_at = None;
+            self.hide_started_at = None;
+            return false;
+        }
+        if capturing {
+            let became_hidden = self.visible;
+            self.visible = false;
+            self.hover_started_at = None;
+            self.hide_started_at = None;
+            return became_hidden;
+        }
+        if !self.visible {
+            self.hide_started_at = None;
+            let in_top_zone = pointer.is_some_and(|pos| pos.y <= FULLSCREEN_TOOLBAR_TOP_ZONE);
+            if !in_top_zone {
+                self.hover_started_at = None;
+                return false;
+            }
+            let started = *self.hover_started_at.get_or_insert(now);
+            if now.duration_since(started) >= FULLSCREEN_TOOLBAR_REVEAL_DELAY {
+                self.visible = true;
+                self.hover_started_at = None;
+                return false;
+            }
+            return false;
+        }
+
+        self.hover_started_at = None;
+        let inside_toolbar = pointer.is_some_and(|pos| pos.y <= self.height);
+        if keep_visible || inside_toolbar {
+            self.hide_started_at = None;
+            return false;
+        }
+        let started = *self.hide_started_at.get_or_insert(now);
+        if now.duration_since(started) >= FULLSCREEN_TOOLBAR_HIDE_DELAY {
+            self.visible = false;
+            self.hide_started_at = None;
+            return true;
+        }
+        false
+    }
+}
 
 /// Append-only diagnostic log for `--preview --log <path>`.
 ///
@@ -74,14 +176,50 @@ impl DiagLog {
     }
 }
 
+fn load_no_device_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    const NO_DEVICE_PNG: &[u8] = include_bytes!("../assets/NoDevice.png");
+    let decoded = image::load_from_memory(NO_DEVICE_PNG).ok()?.into_rgba8();
+    let (width, height) = (decoded.width() as usize, decoded.height() as usize);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], decoded.as_raw());
+    Some(ctx.load_texture("openterface-no-device", image, egui::TextureOptions::LINEAR))
+}
+
+fn load_window_icon() -> Option<egui::IconData> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/AppIcon.png");
+    let decoded = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = (decoded.width(), decoded.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let size = width.min(height).min(256);
+    let rgba = if width == size && height == size {
+        decoded.into_raw()
+    } else {
+        image::imageops::resize(&decoded, size, size, image::imageops::FilterType::Lanczos3)
+            .into_raw()
+    };
+    Some(egui::IconData {
+        rgba,
+        width: size,
+        height: size,
+    })
+}
+
 pub fn run(prepared: PreviewSource, log_path: Option<&Path>) -> Result<(), String> {
     let log_path: Option<PathBuf> = log_path.map(Path::to_path_buf);
     let title = format!("Openterface KVM - {}", env!("CARGO_PKG_VERSION"));
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(title.clone())
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([960.0, 600.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(title.clone())
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([960.0, 600.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -139,12 +277,14 @@ struct PreviewApp {
     poller: DiscoveryPoller,
     latest_snapshot: Option<RawSnapshot>,
     texture: Option<egui::TextureHandle>,
+    no_device_texture: Option<egui::TextureHandle>,
     frame_size: Option<[usize; 2]>,
     frame_format: Option<FrameFormat>,
     rgba_scratch: Vec<u8>,
     stats: PreviewStats,
     last_stats_at: Instant,
     fullscreen: bool,
+    fullscreen_toolbar: FullscreenToolbarState,
     frames_shown: u64,
     log: DiagLog,
     started: Instant,
@@ -169,6 +309,13 @@ struct PreviewApp {
     diagnostics_open: bool,
     audio_popup_open: bool,
     audio_popup_anchor: Option<egui::Pos2>,
+    serial_popup_open: bool,
+    serial_popup_anchor: Option<egui::Pos2>,
+    settings: PreviewSettings,
+    serial_baud_error: Option<String>,
+    paste_error: Option<String>,
+    paste_notice: Option<(String, Instant)>,
+    paste_overlay_rect: Option<egui::Rect>,
 }
 
 impl PreviewApp {
@@ -184,7 +331,9 @@ impl PreviewApp {
         let format = prepared.format;
         let device_unique_id = prepared.device_unique_id.clone();
         let selection_reason = prepared.selection_reason.clone();
-        let backend = PreviewBackend::new(prepared);
+        let settings = PreviewSettings::load();
+        let mut backend = PreviewBackend::new(prepared);
+        backend.set_ch9329_baudrate_preference(settings.ch9329_baudrate);
         let session = SessionOrchestrator::new(config, backend);
         let poller = spawn_discovery_poll(config.hotplug_poll_ms);
         let now = Instant::now();
@@ -205,12 +354,14 @@ impl PreviewApp {
             poller,
             latest_snapshot: None,
             texture: None,
+            no_device_texture: load_no_device_texture(&cc.egui_ctx),
             frame_size: None,
             frame_format: None,
             rgba_scratch: Vec::new(),
             stats: PreviewStats::default(),
             last_stats_at: now,
             fullscreen: false,
+            fullscreen_toolbar: FullscreenToolbarState::default(),
             frames_shown: 0,
             log,
             started: now,
@@ -235,11 +386,23 @@ impl PreviewApp {
             diagnostics_open: false,
             audio_popup_open: false,
             audio_popup_anchor: None,
+            serial_popup_open: false,
+            serial_popup_anchor: None,
+            settings,
+            serial_baud_error: None,
+            paste_error: None,
+            paste_notice: None,
+            paste_overlay_rect: None,
         }
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
+        self.fullscreen_toolbar.reset(self.fullscreen);
+        if self.fullscreen {
+            self.audio_popup_open = false;
+            self.serial_popup_open = false;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 
@@ -549,12 +712,6 @@ impl PreviewApp {
             if let Some(error) = self.session.video_error() {
                 lines.push(format!("Video: {error}"));
             }
-            if self.session.backend().usb_mode() == Some(UsbMode::Host) {
-                lines.push(
-                    "USB role is Host: target keyboard and mouse are disabled. Click USB: Target to forward input."
-                        .to_string(),
-                );
-            }
         }
         match &self.stats.status {
             PipelineStatus::Failed(message) => lines.push(format!("Video: {message}")),
@@ -584,6 +741,12 @@ impl PreviewApp {
         if let Some(error) = &self.device_select_error {
             lines.push(format!("Device: {error}"));
         }
+        if let Some(error) = &self.serial_baud_error {
+            lines.push(format!("Serial baudrate: {error}"));
+        }
+        if let Some(error) = &self.paste_error {
+            lines.push(format!("Paste: {error}"));
+        }
         lines
     }
 
@@ -595,6 +758,9 @@ impl PreviewApp {
         }
         self.usb_mode_polled = false;
         self.device_select_error = None;
+        self.serial_baud_error = None;
+        self.paste_error = None;
+        self.paste_notice = None;
         self.audio_stats = None;
         self.log.line("session restart requested (retry)");
     }
@@ -610,6 +776,9 @@ impl PreviewApp {
                 }
                 self.usb_mode_polled = false;
                 self.device_select_error = None;
+                self.serial_baud_error = None;
+                self.paste_error = None;
+                self.paste_notice = None;
                 self.texture = None;
                 self.frame_size = None;
                 self.frame_format = None;
@@ -667,6 +836,10 @@ impl PreviewApp {
         let serial_port_path: Option<String> =
             self.session.backend().serial_port().map(str::to_string);
         let serial_baudrate: Option<u32> = self.session.backend().serial_baudrate();
+        let serial_baud_error = self.serial_baud_error.clone();
+        let is_ch9329 = self.session.backend().is_ch9329();
+        let paste_progress = self.session.backend().input().paste_progress();
+        let pasting = paste_progress.is_some();
         let pipeline_status_label = self.stats.status.label().to_string();
         let selected_device_id = self
             .session
@@ -715,6 +888,10 @@ impl PreviewApp {
         let video_status_color = Self::status_color(&self.stats.status);
         let capturing = input.capture.active;
         let fullscreen = self.fullscreen;
+        let toolbar_visible_in_fullscreen = self.fullscreen_toolbar.visible;
+        let audio_popup_open = self.audio_popup_open;
+        let serial_popup_open = self.serial_popup_open;
+        let diagnostics_open = self.diagnostics_open;
         let frames_shown = self.frames_shown;
         let frames_delivered = self.stats.frames_delivered;
         let frames_dropped = self.stats.frames_dropped;
@@ -732,19 +909,18 @@ impl PreviewApp {
         let mut request_fullscreen = false;
         let mut request_retry = false;
         let mut requested_device: Option<String> = None;
+        let mut requested_baudrate: Option<u32> = None;
         let mut requested_usb_mode: Option<UsbMode> = None;
         let mut request_toggle_diagnostics = false;
+        let mut request_paste = false;
+        let mut request_cancel_paste = false;
         let mut audio_popup_toggle = false;
         let mut audio_anchor: Option<egui::Pos2> = None;
+        let mut serial_popup_toggle = false;
+        let mut serial_anchor: Option<egui::Pos2> = None;
 
-        egui::TopBottomPanel::top("openterface-preview-toolbar")
-            .frame(
-                egui::Frame::new()
-                    .fill(palette::BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)),
-            )
-            .show(ctx, |ui| {
+        {
+            let mut draw_toolbar = |ui: &mut egui::Ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                     preview_theme::brand(ui);
@@ -821,7 +997,7 @@ impl PreviewApp {
                     if input.capture.active {
                         preview_theme::pill(ui, palette::DANGER, "Captured · F9 / Esc")
                             .on_hover_text("Pointer is captured — press F9 or Esc to release.");
-                    } else if preview_theme::primary_button(ui, "Capture", input_ready)
+                    } else if preview_theme::primary_button(ui, "Capture", input_ready && !pasting)
                         .on_hover_text(
                             "Capture the pointer and forward keyboard / mouse to the target (F9)",
                         )
@@ -855,6 +1031,20 @@ impl PreviewApp {
                         preview_theme::pill(ui, palette::WARNING, input.policy_reason);
                     }
 
+                    // Host Paste: type the host clipboard to the target.
+                    let paste_enabled = input_ready && !pasting && !capturing;
+                    if preview_theme::soft_button(ui, "Paste", palette::TEXT, paste_enabled)
+                        .on_hover_text(
+                            "Paste host clipboard to target (types text as keyboard input)\nNewlines/tabs are supported; non-ASCII characters are skipped.",
+                        )
+                        .clicked()
+                    {
+                        request_paste = true;
+                    }
+                    if pasting {
+                        preview_theme::pill(ui, palette::ACCENT_BRIGHT, "Pasting");
+                    }
+
                     // Right-aligned macOS-style toolbar items.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
@@ -875,16 +1065,19 @@ impl PreviewApp {
                         };
                         let mut usb_tip = match usb_mode {
                             Some(UsbMode::Target) => {
-                                "USB role: Target — click to switch to Host".to_string()
+                                "Switchable USB port (storage): Target — click to switch to Host"
+                                    .to_string()
                             }
                             Some(UsbMode::Host) => {
-                                "USB role: Host — click to switch to Target".to_string()
+                                "Switchable USB port (storage): Host — click to switch to Target"
+                                    .to_string()
                             }
                             None if supports_usb
                                 && state == SessionState::Ready
                                 && control_open =>
                             {
-                                "USB role: unknown — click to switch to Target".to_string()
+                                "Switchable USB port (storage): role unknown — click to switch to Target"
+                                    .to_string()
                             }
                             _ if !supports_usb => {
                                 "USB role switch is not supported by this device".to_string()
@@ -940,7 +1133,7 @@ impl PreviewApp {
                                 muted: speaker_muted,
                             },
                             speaker_color,
-                            self.audio_popup_open,
+                            audio_popup_open,
                             audio_button_enabled,
                         )
                         .on_hover_text(format!("Audio: {audio_label} — click for volume & mute"));
@@ -973,7 +1166,7 @@ impl PreviewApp {
                         }
 
                         // Diagnostics drawer toggle.
-                        let diag_color = if self.diagnostics_open {
+                        let diag_color = if diagnostics_open {
                             palette::ACCENT_BRIGHT
                         } else {
                             palette::TEXT
@@ -982,10 +1175,10 @@ impl PreviewApp {
                             ui,
                             IconKind::Info,
                             diag_color,
-                            self.diagnostics_open,
+                            diagnostics_open,
                             !capturing,
                         )
-                        .on_hover_text(if self.diagnostics_open {
+                        .on_hover_text(if diagnostics_open {
                             "Hide diagnostics"
                         } else {
                             "Show diagnostics"
@@ -1039,8 +1232,10 @@ impl PreviewApp {
                                 ));
                         }
 
-                        // Serial info (two-line) when there is enough room.
-                        if right_space >= 520.0 {
+                        // Serial info (two-line). On CH9329 the item is also the
+                        // baudrate selector, mirroring the audio icon popover.
+                        let serial_min_space = if is_ch9329 { 300.0 } else { 520.0 };
+                        if right_space >= serial_min_space {
                             preview_theme::divider(ui);
                             let (serial_title, serial_subtitle, serial_color) =
                                 match (&serial_port_path, serial_open) {
@@ -1072,14 +1267,38 @@ impl PreviewApp {
                                 "\nInput packets sent: {}",
                                 input.sent_packets
                             ));
-                            preview_theme::two_line_info(
-                                ui,
-                                IconKind::Cable,
-                                serial_color,
-                                &serial_title,
-                                &serial_subtitle,
-                            )
-                            .on_hover_text(serial_tip);
+                            if is_ch9329 {
+                                serial_tip.push_str(
+                                    "\nClick to change baudrate (9600 / 115200)",
+                                );
+                            }
+                            let response = if is_ch9329 {
+                                let serial_click_enabled =
+                                    serial_baudrate.is_some() && !capturing;
+                                preview_theme::two_line_info_button(
+                                    ui,
+                                    IconKind::Cable,
+                                    serial_color,
+                                    &serial_title,
+                                    &serial_subtitle,
+                                    serial_popup_open,
+                                    serial_click_enabled,
+                                )
+                            } else {
+                                preview_theme::two_line_info(
+                                    ui,
+                                    IconKind::Cable,
+                                    serial_color,
+                                    &serial_title,
+                                    &serial_subtitle,
+                                )
+                            };
+                            let response = response.on_hover_text(serial_tip);
+                            if is_ch9329 && response.clicked() {
+                                serial_popup_toggle = true;
+                                serial_anchor =
+                                    Some(response.rect.right_bottom() + egui::vec2(0.0, 6.0));
+                            }
                         }
 
                         // Resolution / HDMI info (two-line, mirrors macOS ResolutionView).
@@ -1141,11 +1360,55 @@ impl PreviewApp {
                         }
                     });
                 });
-            });
-
+            };
+            if fullscreen {
+                if toolbar_visible_in_fullscreen {
+                    let screen_width = ctx.screen_rect().width();
+                    let bar_rect =
+                        egui::Area::new(egui::Id::new("openterface-preview-toolbar-overlay"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(egui::pos2(0.0, 0.0))
+                            .show(ctx, |ui| {
+                                egui::Frame::new()
+                                    .fill(palette::BG_PANEL)
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER))
+                                    .show(ui, |ui| {
+                                        ui.set_width((screen_width - 24.0).max(0.0));
+                                        draw_toolbar(ui);
+                                    })
+                                    .response
+                                    .rect
+                            })
+                            .inner;
+                    self.fullscreen_toolbar.set_height(bar_rect.height());
+                }
+            } else {
+                egui::TopBottomPanel::top("openterface-preview-toolbar")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(palette::BG_PANEL)
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)),
+                    )
+                    .show(ctx, |ui| {
+                        draw_toolbar(ui);
+                    });
+            }
+        }
         if audio_popup_toggle {
             self.audio_popup_open = !self.audio_popup_open;
             self.audio_popup_anchor = audio_anchor;
+            if self.audio_popup_open {
+                self.serial_popup_open = false;
+            }
+        }
+        if serial_popup_toggle {
+            self.serial_popup_open = !self.serial_popup_open;
+            self.serial_popup_anchor = serial_anchor;
+            if self.serial_popup_open {
+                self.audio_popup_open = false;
+            }
         }
         if request_toggle_diagnostics {
             self.diagnostics_open = !self.diagnostics_open;
@@ -1254,6 +1517,105 @@ impl PreviewApp {
                 }
             } else {
                 self.audio_popup_open = false;
+            }
+        }
+
+        if self.serial_popup_open {
+            if let Some(anchor) = self.serial_popup_anchor {
+                let mut close_serial_popup = false;
+                let popup = egui::Area::new(egui::Id::new("openterface-serial-popup"))
+                    .order(egui::Order::Foreground)
+                    .pivot(egui::Align2::RIGHT_TOP)
+                    .fixed_pos(anchor)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(palette::BG_PANEL)
+                            .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_STRONG))
+                            .corner_radius(10)
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(220.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Serial")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(palette::TEXT),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            preview_theme::pill(
+                                                ui,
+                                                if serial_open {
+                                                    palette::SUCCESS
+                                                } else {
+                                                    palette::TEXT_FAINT
+                                                },
+                                                "CH9329",
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                preview_theme::meta(
+                                    ui,
+                                    "port",
+                                    serial_port_path.as_deref().unwrap_or("-"),
+                                    palette::TEXT_MUTED,
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("Baud rate")
+                                        .size(11.0)
+                                        .color(palette::TEXT_MUTED),
+                                );
+                                ui.add_space(2.0);
+                                ui.add_enabled_ui(serial_baudrate.is_some() && !capturing, |ui| {
+                                    for baudrate in [CH9329_BAUDRATE_LOW, CH9329_BAUDRATE_HIGH] {
+                                        let selected = serial_baudrate == Some(baudrate);
+                                        let label = if baudrate == CH9329_BAUDRATE_HIGH {
+                                            format!("{baudrate} bps (recommended)")
+                                        } else {
+                                            format!("{baudrate} bps")
+                                        };
+                                        if ui.selectable_label(selected, label).clicked()
+                                            && !selected
+                                        {
+                                            requested_baudrate = Some(baudrate);
+                                            close_serial_popup = true;
+                                        }
+                                    }
+                                });
+                                if let Some(error) = &serial_baud_error {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("serial: {error}"))
+                                            .size(10.5)
+                                            .color(palette::WARNING),
+                                    );
+                                }
+                            });
+                    });
+                let popup_rect = popup.response.rect;
+                if close_serial_popup {
+                    self.serial_popup_open = false;
+                }
+                let clicked_outside = ctx.input(|input| {
+                    input.pointer.any_click()
+                        && input
+                            .pointer
+                            .interact_pos()
+                            .is_some_and(|pos| !popup_rect.contains(pos))
+                });
+                if clicked_outside && !serial_popup_toggle {
+                    self.serial_popup_open = false;
+                }
+                if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    self.serial_popup_open = false;
+                }
+            } else {
+                self.serial_popup_open = false;
             }
         }
 
@@ -1402,6 +1764,11 @@ impl PreviewApp {
             });
         }
 
+        let cancel_clicked = self.draw_paste_overlay(ctx);
+        if cancel_clicked {
+            request_cancel_paste = true;
+        }
+
         if request_toggle_capture {
             // The click that enabled capture belongs to the toolbar; do not
             // forward it (or any motion from this frame) to the target.
@@ -1420,6 +1787,10 @@ impl PreviewApp {
             let _ = self.session.backend_mut().input_mut().toggle_relative();
         }
         if request_fullscreen {
+            self.session
+                .backend_mut()
+                .input_mut()
+                .suppress_next_pointer_frame();
             self.toggle_fullscreen(ctx);
         }
         if request_retry {
@@ -1427,6 +1798,81 @@ impl PreviewApp {
         }
         if let Some(device_id) = requested_device {
             self.switch_device(&device_id);
+        }
+        if let Some(baudrate) = requested_baudrate {
+            self.session
+                .backend_mut()
+                .input_mut()
+                .suppress_next_pointer_frame();
+            match self.session.backend_mut().set_serial_baudrate(baudrate) {
+                Ok(actual) => {
+                    self.serial_baud_error = None;
+                    self.settings.ch9329_baudrate = Some(actual);
+                    if let Err(error) = self.settings.save() {
+                        self.log
+                            .line(&format!("settings save failed error={error}"));
+                    }
+                    self.log.line(&format!(
+                        "serial baudrate changed chip=CH9329 baudrate={actual}"
+                    ));
+                }
+                Err(error) => {
+                    self.serial_baud_error = Some(error.clone());
+                    self.log.line(&format!(
+                        "serial baudrate change failed target={baudrate} error={error}"
+                    ));
+                }
+            }
+        }
+        if request_paste {
+            self.paste_error = None;
+            match read_clipboard_text() {
+                Ok(text) => {
+                    self.session
+                        .backend_mut()
+                        .input_mut()
+                        .suppress_next_pointer_frame();
+                    let now = Instant::now();
+                    match self
+                        .session
+                        .backend_mut()
+                        .input_mut()
+                        .start_paste(&text, now)
+                    {
+                        Ok(()) => {
+                            let progress = self.session.backend().input().paste_progress();
+                            let (total, skipped) = progress
+                                .map(|progress| (progress.total_chars, progress.skipped_chars))
+                                .unwrap_or((0, 0));
+                            self.paste_notice = None;
+                            self.log
+                                .line(&format!("paste started total={total} skipped={skipped}"));
+                        }
+                        Err(error) => {
+                            self.paste_error = Some(error.clone());
+                            self.log.line(&format!("paste failed error={error}"));
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.paste_error = Some(error.clone());
+                    self.log
+                        .line(&format!("paste clipboard read failed error={error}"));
+                }
+            }
+        }
+        if request_cancel_paste {
+            self.session
+                .backend_mut()
+                .input_mut()
+                .suppress_next_pointer_frame();
+            if self.session.backend_mut().input_mut().cancel_paste() {
+                self.paste_notice = Some((
+                    "Paste stopped".to_string(),
+                    Instant::now() + Duration::from_millis(1500),
+                ));
+                self.log.line("paste cancelled by user");
+            }
         }
         if let Some(mode) = requested_usb_mode {
             self.apply_usb_mode(mode);
@@ -1444,6 +1890,91 @@ impl PreviewApp {
         }
     }
 
+    fn draw_paste_overlay(&mut self, ctx: &egui::Context) -> bool {
+        let progress = self.session.backend().input().paste_progress();
+        if let Some((_, until)) = &self.paste_notice {
+            if Instant::now() >= *until {
+                self.paste_notice = None;
+            }
+        }
+        let notice = self.paste_notice.as_ref().map(|(text, _)| text.clone());
+        self.paste_overlay_rect = None;
+        let mut cancel_clicked = false;
+        let top_offset = if self.fullscreen && self.fullscreen_toolbar.visible {
+            self.fullscreen_toolbar.height + 16.0
+        } else if self.fullscreen {
+            16.0
+        } else {
+            64.0
+        };
+
+        if let Some(progress) = progress {
+            let response = egui::Area::new(egui::Id::new("openterface-paste-overlay"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_offset))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(palette::BG_PANEL)
+                        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_STRONG))
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(280.0);
+                            ui.label(
+                                egui::RichText::new("Pasting to target")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(palette::TEXT),
+                            );
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::ProgressBar::new(progress.ratio())
+                                    .desired_width(256.0)
+                                    .show_percentage(),
+                            );
+                            ui.add_space(2.0);
+                            let mut detail = format!(
+                                "{} / {} characters sent",
+                                progress.typed_chars, progress.total_chars
+                            );
+                            if progress.skipped_chars > 0 {
+                                detail.push_str(&format!(
+                                    " · {} unsupported skipped",
+                                    progress.skipped_chars
+                                ));
+                            }
+                            ui.label(
+                                egui::RichText::new(detail)
+                                    .size(10.5)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            if preview_theme::soft_button(ui, "Stop", palette::DANGER, true)
+                                .clicked()
+                            {
+                                cancel_clicked = true;
+                            }
+                        });
+                });
+            self.paste_overlay_rect = Some(response.response.rect);
+        } else if let Some(text) = notice {
+            egui::Area::new(egui::Id::new("openterface-paste-notice"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_offset))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(palette::BG_PANEL)
+                        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_STRONG))
+                        .corner_radius(16)
+                        .inner_margin(egui::Margin::symmetric(14, 8))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(text).size(11.5).color(palette::TEXT));
+                        });
+                });
+        }
+        cancel_clicked
+    }
+
     fn draw_video(&mut self, ctx: &egui::Context) {
         let banner_lines = self.error_banner_lines();
         let capturing = self.session.backend().input().snapshot().capture.active;
@@ -1451,23 +1982,32 @@ impl PreviewApp {
         let attempts = self.session.machine().reconnect_attempts();
         let max_attempts = self.session.config().max_reconnect_attempts;
         let mut overlay_retry = false;
+        let no_device = !self.session.backend().has_current_device();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette::BG_DEEP))
             .show(ctx, |ui| {
                 let available = ui.available_size();
                 let (rect, _response) = ui.allocate_exact_size(available, egui::Sense::hover());
-                self.video_geometry = self.frame_size.map(|[width, height]| {
-                    VideoGeometry::new(
-                        [rect.min.x, rect.min.y],
-                        [rect.width(), rect.height()],
-                        [width as u32, height as u32],
-                    )
-                });
+                let show_video =
+                    !no_device && self.texture.is_some() && self.frame_size.is_some();
+                self.video_geometry = if show_video {
+                    self.frame_size.map(|[width, height]| {
+                        VideoGeometry::new(
+                            [rect.min.x, rect.min.y],
+                            [rect.width(), rect.height()],
+                            [width as u32, height as u32],
+                        )
+                    })
+                } else {
+                    None
+                };
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, palette::BG_DEEP);
 
-                match (&self.texture, self.frame_size) {
-                    (Some(texture), Some([width, height])) => {
+                let mut placeholder_rect: Option<egui::Rect> = None;
+                if show_video {
+                    let texture = self.texture.as_ref();
+                    if let (Some(texture), Some([width, height])) = (texture, self.frame_size) {
                         if let Some(layout) =
                             letterbox(width as u32, height as u32, rect.width(), rect.height())
                         {
@@ -1482,7 +2022,35 @@ impl PreviewApp {
                             painter.image(texture.id(), target, uv, egui::Color32::WHITE);
                         }
                     }
-                    _ => {
+                } else {
+                    if no_device {
+                        if let Some(texture) = &self.no_device_texture {
+                            let size = texture.size();
+                            if let Some(layout) = letterbox(
+                                size[0] as u32,
+                                size[1] as u32,
+                                rect.width(),
+                                rect.height(),
+                            ) {
+                                let target = egui::Rect::from_min_size(
+                                    rect.min + egui::vec2(layout.x, layout.y),
+                                    egui::vec2(layout.width, layout.height),
+                                );
+                                let uv = egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                );
+                                painter.image(
+                                    texture.id(),
+                                    target,
+                                    uv,
+                                    egui::Color32::WHITE,
+                                );
+                                placeholder_rect = Some(target);
+                            }
+                        }
+                    }
+                    if placeholder_rect.is_none() {
                         // macOS-style centered overlay: icon + headline + subtitle
                         // drawn directly on the canvas (no card).
                         let (title, subtitle, icon, icon_color): (
@@ -1499,7 +2067,7 @@ impl PreviewApp {
                             ),
                             SessionState::Discovering => (
                                 "Looking for an Openterface device",
-                                "Connect a KVM device to this Mac to begin.".to_string(),
+                                "Connect a KVM device to this computer to begin.".to_string(),
                                 IconKind::Display,
                                 palette::TEXT_MUTED,
                             ),
@@ -1556,28 +2124,31 @@ impl PreviewApp {
                             rect.center().y + 8.0,
                         );
                         painter.galley(subtitle_pos, galley, palette::TEXT_MUTED);
-                        if state == SessionState::Disconnected {
-                            let button_size = egui::vec2(92.0, 28.0);
-                            let button_rect = egui::Rect::from_center_size(
-                                rect.center() + egui::vec2(0.0, 58.0),
-                                button_size,
-                            );
-                            let button = ui.put(
-                                button_rect,
-                                egui::Button::new(
-                                    egui::RichText::new("Retry")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(palette::ON_ACCENT),
-                                )
-                                .fill(palette::ACCENT)
-                                .stroke(egui::Stroke::NONE)
-                                .corner_radius(6)
-                                .min_size(button_size),
-                            );
-                            if button.clicked() {
-                                overlay_retry = true;
-                            }
+                    }
+                    if state == SessionState::Disconnected {
+                        let button_size = egui::vec2(92.0, 28.0);
+                        let center = match placeholder_rect {
+                            Some(image_rect) => image_rect.center()
+                                + egui::vec2(0.0, image_rect.height() * 0.30),
+                            None => rect.center() + egui::vec2(0.0, 58.0),
+                        };
+                        let button_rect =
+                            egui::Rect::from_center_size(center, button_size);
+                        let button = ui.put(
+                            button_rect,
+                            egui::Button::new(
+                                egui::RichText::new("Retry")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(palette::ON_ACCENT),
+                            )
+                            .fill(palette::ACCENT)
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(6)
+                            .min_size(button_size),
+                        );
+                        if button.clicked() {
+                            overlay_retry = true;
                         }
                     }
                 }
@@ -1601,8 +2172,13 @@ impl PreviewApp {
                         galleys.push(galley);
                     }
                     let banner_height = content_height + 16.0;
+                    let banner_top = if self.fullscreen && self.fullscreen_toolbar.visible {
+                        self.fullscreen_toolbar.height + 10.0
+                    } else {
+                        18.0
+                    };
                     let banner = egui::Rect::from_min_size(
-                        rect.min + egui::vec2(18.0, 18.0),
+                        rect.min + egui::vec2(18.0, banner_top),
                         egui::vec2((rect.width() - 36.0).max(160.0), banner_height),
                     );
                     painter.rect_filled(
@@ -1699,6 +2275,16 @@ impl eframe::App for PreviewApp {
             .input(|input| input.key_pressed(egui::Key::F10) || input.key_pressed(egui::Key::F11));
         if toggle_requested {
             self.toggle_fullscreen(ctx);
+        }
+        if self.session.backend().input().paste_progress().is_some()
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+            && self.session.backend_mut().input_mut().cancel_paste()
+        {
+            self.paste_notice = Some((
+                "Paste stopped".to_string(),
+                Instant::now() + Duration::from_millis(1500),
+            ));
+            self.log.line("paste cancelled by user");
         }
         if self.fullscreen && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.toggle_fullscreen(ctx);
@@ -1820,16 +2406,47 @@ impl eframe::App for PreviewApp {
             self.audio_muted = false;
         }
 
-        self.consume_latest_frame(ctx);
-        self.refresh_stats();
-        self.log_tick();
-        self.draw_status_bar(ctx);
-        self.draw_video(ctx);
+        let paste_before = self.session.backend().input().paste_progress();
+        self.session.backend_mut().input_mut().pump_paste(now);
+        if let Some(progress) = paste_before {
+            if self.session.backend().input().paste_progress().is_none() {
+                let notice = if progress.skipped_chars > 0 {
+                    format!(
+                        "Pasted {} characters ({} skipped)",
+                        progress.total_chars, progress.skipped_chars
+                    )
+                } else {
+                    format!("Pasted {} characters", progress.total_chars)
+                };
+                self.paste_notice = Some((notice, now + Duration::from_millis(1800)));
+                self.log.line(&format!(
+                    "paste complete total={} skipped={}",
+                    progress.total_chars, progress.skipped_chars
+                ));
+            }
+        }
 
-        // 6. Input events are forwarded only while the session is Ready. This
-        //    runs after `draw_video` so absolute pointer mapping uses the
-        //    current frame's video geometry (no one-frame lag and no dropped
-        //    first-frame pointer events).
+        self.refresh_stats();
+        let capturing_now = self.session.backend().input().snapshot().capture.active;
+        let popup_open =
+            self.audio_popup_open || self.serial_popup_open || egui::Popup::is_any_open(ctx);
+        let became_hidden = self.fullscreen_toolbar.update(
+            self.fullscreen,
+            capturing_now,
+            ctx.input(|input| input.pointer.hover_pos()),
+            popup_open,
+            now,
+        );
+        if became_hidden {
+            self.audio_popup_open = false;
+            self.serial_popup_open = false;
+        }
+        self.draw_status_bar(ctx);
+
+        // 6. Forward input events before uploading/drawing the next video frame
+        //    so the serial packet leaves as early as possible in the UI frame.
+        //    `video_geometry` is taken from the previously drawn frame (stable
+        //    after the first paint; the video area is unchanged by input).
         let (events, modifiers, focused, pointer) = ctx.input(|input| {
             (
                 input.events.clone(),
@@ -1841,16 +2458,37 @@ impl eframe::App for PreviewApp {
         let input_ready = self.session.state() == SessionState::Ready
             && self.session.backend().input().connected();
         if input_ready {
+            // The fullscreen toolbar floats above the video, so the full-screen
+            // video geometry still covers the bar area. Drop absolute pointer
+            // mapping while the pointer is over the overlay/popups so toolbar
+            // clicks and hovers never leak to the target.
+            let pointer_over_paste = pointer.is_some_and(|pos| {
+                self.paste_overlay_rect
+                    .is_some_and(|rect| rect.contains(pos))
+            });
+            let overlay_captures_pointer = pointer_over_paste
+                || (self.fullscreen
+                    && self.fullscreen_toolbar.visible
+                    && ctx.wants_pointer_input());
+            let geometry = if overlay_captures_pointer {
+                None
+            } else {
+                self.video_geometry
+            };
             self.session.backend_mut().input_mut().handle_frame(
                 &events,
                 modifiers,
                 focused,
                 was_fullscreen || self.fullscreen,
-                self.video_geometry,
+                geometry,
                 pointer,
             );
         }
         self.session.backend_mut().input_mut().sync_viewport(ctx);
+
+        self.consume_latest_frame(ctx);
+        self.log_tick();
+        self.draw_video(ctx);
         if input_ready {
             // Toolbar widgets must not keep egui keyboard focus: Space/Enter
             // (or arrow keys on a focused slider) would otherwise re-activate
@@ -1921,6 +2559,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_device_placeholder_decodes_to_expected_dimensions() {
+        const PNG: &[u8] = include_bytes!("../assets/NoDevice.png");
+        let decoded = image::load_from_memory(PNG)
+            .expect("NoDevice.png decodes")
+            .into_rgba8();
+        assert_eq!((decoded.width(), decoded.height()), (1600, 1000));
+    }
+
+    #[test]
     fn expanders_convert_bgra_and_rgb24_to_rgba() {
         let mut scratch = Vec::new();
         let bgra = Frame::new(1, 1, 1, FrameFormat::Bgra8, vec![30, 20, 10, 255]);
@@ -1929,6 +2576,189 @@ mod tests {
 
         expand_rgb24(&[1, 2, 3, 4, 5, 6], &mut scratch);
         assert_eq!(scratch, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    fn at(base: Instant, millis: u64) -> Instant {
+        base + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn fullscreen_toolbar_requires_sustained_top_hover_to_reveal() {
+        let mut state = FullscreenToolbarState::default();
+        let t0 = Instant::now();
+        state.reset(true);
+        assert!(!state.visible);
+
+        // Resting away from the top strip never reveals the toolbar.
+        for millis in [0, 500, 1000] {
+            assert!(!state.update(
+                true,
+                false,
+                Some(egui::pos2(100.0, 200.0)),
+                false,
+                at(t0, millis)
+            ));
+        }
+        assert!(!state.visible);
+
+        // A brief hover followed by leaving resets the timer.
+        state.update(
+            true,
+            false,
+            Some(egui::pos2(100.0, 4.0)),
+            false,
+            at(t0, 1100),
+        );
+        state.update(
+            true,
+            false,
+            Some(egui::pos2(100.0, 4.0)),
+            false,
+            at(t0, 1550),
+        );
+        assert!(!state.visible);
+        state.update(
+            true,
+            false,
+            Some(egui::pos2(100.0, 200.0)),
+            false,
+            at(t0, 1551),
+        );
+        state.update(
+            true,
+            false,
+            Some(egui::pos2(100.0, 4.0)),
+            false,
+            at(t0, 1600),
+        );
+        state.update(
+            true,
+            false,
+            Some(egui::pos2(100.0, 4.0)),
+            false,
+            at(t0, 2099),
+        );
+        assert!(!state.visible);
+        state.update(
+            true,
+            false,
+            Some(egui::pos2(100.0, 4.0)),
+            false,
+            at(t0, 2100),
+        );
+        assert!(state.visible);
+    }
+
+    #[test]
+    fn fullscreen_toolbar_hides_after_pointer_leaves_and_respects_pins() {
+        let mut state = FullscreenToolbarState::default();
+        let t0 = Instant::now();
+        state.reset(true);
+        state.set_height(52.0);
+        state.update(true, false, Some(egui::pos2(10.0, 4.0)), false, at(t0, 0));
+        state.update(true, false, Some(egui::pos2(10.0, 4.0)), false, at(t0, 500));
+        assert!(state.visible);
+
+        // Pointer inside the toolbar keeps it visible.
+        assert!(!state.update(
+            true,
+            false,
+            Some(egui::pos2(10.0, 40.0)),
+            false,
+            at(t0, 1000)
+        ));
+        assert!(state.visible);
+
+        // Leaving schedules a delayed hide, not an instant one.
+        assert!(!state.update(
+            true,
+            false,
+            Some(egui::pos2(10.0, 200.0)),
+            false,
+            at(t0, 1100)
+        ));
+        assert!(!state.update(
+            true,
+            false,
+            Some(egui::pos2(10.0, 200.0)),
+            false,
+            at(t0, 1799)
+        ));
+        assert!(state.visible);
+
+        // Re-entering cancels the pending hide.
+        assert!(!state.update(
+            true,
+            false,
+            Some(egui::pos2(10.0, 30.0)),
+            false,
+            at(t0, 1800)
+        ));
+
+        // An open popup (keep_visible) pins the toolbar.
+        assert!(!state.update(
+            true,
+            false,
+            Some(egui::pos2(10.0, 200.0)),
+            true,
+            at(t0, 3000)
+        ));
+        assert!(state.visible);
+
+        // Unpinned leave hides after the delay and reports the transition once.
+        assert!(!state.update(
+            true,
+            false,
+            Some(egui::pos2(10.0, 200.0)),
+            false,
+            at(t0, 3000)
+        ));
+        assert!(state.update(
+            true,
+            false,
+            Some(egui::pos2(10.0, 200.0)),
+            false,
+            at(t0, 3700)
+        ));
+        assert!(!state.visible);
+        assert!(!state.update(
+            true,
+            false,
+            Some(egui::pos2(10.0, 200.0)),
+            false,
+            at(t0, 5000)
+        ));
+        assert!(!state.visible);
+    }
+
+    #[test]
+    fn fullscreen_toolbar_hides_immediately_on_capture_and_resets_on_exit() {
+        let mut state = FullscreenToolbarState::default();
+        let t0 = Instant::now();
+        state.reset(true);
+        state.set_height(52.0);
+        state.update(true, false, Some(egui::pos2(0.0, 0.0)), false, at(t0, 0));
+        state.update(true, false, Some(egui::pos2(0.0, 0.0)), false, at(t0, 500));
+        assert!(state.visible);
+
+        // Pointer capture hides the toolbar immediately and blocks reveal.
+        assert!(state.update(true, true, Some(egui::pos2(0.0, 0.0)), false, at(t0, 600)));
+        assert!(!state.visible);
+        assert!(!state.update(true, true, Some(egui::pos2(0.0, 0.0)), false, at(t0, 2000)));
+        assert!(!state.visible);
+
+        // Leaving fullscreen forces it visible again.
+        assert!(!state.update(false, false, None, false, at(t0, 2001)));
+        assert!(state.visible);
+
+        // Pointer leaving the window counts as leaving the toolbar.
+        state.reset(true);
+        state.update(true, false, Some(egui::pos2(0.0, 0.0)), false, at(t0, 2002));
+        state.update(true, false, Some(egui::pos2(0.0, 0.0)), false, at(t0, 2502));
+        assert!(state.visible);
+        assert!(!state.update(true, false, None, false, at(t0, 2502)));
+        assert!(state.update(true, false, None, false, at(t0, 3202)));
+        assert!(!state.visible);
     }
 
     #[test]

@@ -186,6 +186,10 @@ pub struct MockSerialState {
     pub device_baudrate: Option<u32>,
     /// Baudrate staged by a `SET_PARA_CFG` frame, applied on `CMD_RESET`.
     pub configured_baudrate: Option<u32>,
+    /// Mode byte reported by `GET_PARA_CFG` (0x02 keyboard+mouse).
+    pub config_mode: u8,
+    /// Status byte returned for `SET_PARA_CFG` (0x00 success).
+    pub set_para_status: u8,
     /// `targetConnected` flag reported by `GET_INFO`.
     pub target_connected: bool,
     /// Lock LED indicator bits reported by `GET_INFO`.
@@ -207,6 +211,8 @@ impl Default for MockSerialState {
             usb_mode: UsbMode::Host,
             device_baudrate: None,
             configured_baudrate: None,
+            config_mode: 0x02,
+            set_para_status: 0x00,
             target_connected: false,
             indicators: 0,
             info_version: 0x01,
@@ -278,16 +284,21 @@ fn mock_handle_frame(state: &mut MockSerialState, frame: &[u8]) {
                 .or(state.device_baudrate)
                 .unwrap_or(9600);
             let mut config = vec![0u8; 50];
-            config[0] = 0x02; // mode
+            config[0] = state.config_mode;
             config[1] = 0x80; // cfg
             config[2] = 0x00; // addr2
             config[3..7].copy_from_slice(&baudrate.to_be_bytes());
             mock_push_frame(state, RESP_GET_PARA_CFG, &config);
         }
         CMD_SET_PARA_CFG if payload.len() >= 7 => {
-            let baudrate = u32::from_be_bytes([payload[3], payload[4], payload[5], payload[6]]);
-            state.configured_baudrate = Some(baudrate);
-            mock_push_frame(state, RESP_SET_PARA_CFG, &[0x00]);
+            if state.set_para_status != 0x00 {
+                mock_push_frame(state, RESP_SET_PARA_CFG, &[state.set_para_status]);
+            } else {
+                let baudrate = u32::from_be_bytes([payload[3], payload[4], payload[5], payload[6]]);
+                state.configured_baudrate = Some(baudrate);
+                state.config_mode = payload[0] & 0x7F;
+                mock_push_frame(state, RESP_SET_PARA_CFG, &[0x00]);
+            }
         }
         CMD_RESET => {
             mock_push_frame(state, RESP_RESET, &[0x00]);

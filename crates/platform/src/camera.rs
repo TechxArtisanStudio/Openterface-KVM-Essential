@@ -159,7 +159,122 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::CameraDescriptor;
+    use crate::windows::parse_usb_path;
+    use ::windows::core::{HRESULT, PWSTR};
+    use ::windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use ::windows::Win32::Media::MediaFoundation::{
+        IMFActivate, IMFAttributes, MFCreateAttributes, MFEnumDeviceSources, MFShutdown, MFStartup,
+        MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_VERSION,
+    };
+    use ::windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+    };
+
+    fn allocated_string(activate: &IMFActivate, key: &::windows::core::GUID) -> Option<String> {
+        let mut ptr = PWSTR::null();
+        let mut len = 0u32;
+        unsafe { activate.GetAllocatedString(key, &mut ptr, &mut len).ok()? };
+        if ptr.is_null() {
+            return None;
+        }
+        let text = if ptr.0.is_null() {
+            String::new()
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(ptr.0, len as usize) };
+            let mut units = slice.to_vec();
+            if let Some(nul) = units.iter().position(|&unit| unit == 0) {
+                units.truncate(nul);
+            }
+            String::from_utf16_lossy(&units)
+        };
+        unsafe { CoTaskMemFree(Some(ptr.0 as *const core::ffi::c_void)) };
+        Some(text)
+    }
+
+    fn enumerate_inner() -> Vec<CameraDescriptor> {
+        let mut attributes: Option<IMFAttributes> = None;
+        if unsafe { MFCreateAttributes(&mut attributes, 1) }.is_err() {
+            return Vec::new();
+        }
+        let Some(attributes) = attributes else {
+            return Vec::new();
+        };
+        if unsafe {
+            attributes.SetGUID(
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+            )
+        }
+        .is_err()
+        {
+            return Vec::new();
+        }
+        let mut array: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        if unsafe { MFEnumDeviceSources(&attributes, &mut array, &mut count) }.is_err() {
+            return Vec::new();
+        }
+        let mut cameras = Vec::new();
+        if !array.is_null() {
+            for index in 0..count as usize {
+                let activate: Option<IMFActivate> = unsafe { std::ptr::read(array.add(index)) };
+                let Some(activate) = activate else {
+                    continue;
+                };
+                let unique_id = allocated_string(
+                    &activate,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                )
+                .unwrap_or_default();
+                if unique_id.is_empty() {
+                    continue;
+                }
+                let name = allocated_string(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
+                    .unwrap_or_default();
+                let parsed = parse_usb_path(&unique_id);
+                cameras.push(CameraDescriptor {
+                    name,
+                    vendor_id: parsed.as_ref().map(|parsed| parsed.vendor_id),
+                    product_id: parsed.as_ref().map(|parsed| parsed.product_id),
+                    unique_id,
+                    usb_location: None,
+                });
+            }
+            unsafe { CoTaskMemFree(Some(array as *const core::ffi::c_void)) };
+        }
+        cameras.sort_by(|a, b| a.unique_id.cmp(&b.unique_id));
+        cameras
+    }
+
+    pub fn enumerate() -> Vec<CameraDescriptor> {
+        let hr: HRESULT = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let com = hr.is_ok();
+        if !com && hr != RPC_E_CHANGED_MODE {
+            return Vec::new();
+        }
+        if unsafe { MFStartup(MF_VERSION, 0) }.is_err() {
+            if com {
+                unsafe { CoUninitialize() };
+            }
+            return Vec::new();
+        }
+        let cameras = enumerate_inner();
+        unsafe {
+            let _ = MFShutdown();
+        }
+        if com {
+            unsafe { CoUninitialize() };
+        }
+        cameras
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod imp {
     use super::CameraDescriptor;
 

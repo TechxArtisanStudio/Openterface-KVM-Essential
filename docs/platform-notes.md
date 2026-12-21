@@ -172,7 +172,7 @@ Core mock 与 `kvm::serial::SerialSession`：
 ### 3.7 Phase 3 视频采集与预览（2026-12-17，macOS AVFoundation + 跨平台纯逻辑）
 
 - **`openterface-video`（单测 43）**：
-  - `format.rs`：`VideoFormat`/`PixelFormat::{Yuy2,Nv12,Mjpeg,Bgra}`/`Frame`/`FrameFormat::{Rgba8,Bgra8,Rgb24}`，`select_format` 协商决策表（无 MJPEG 时优先 YUY2 1080p30，其次 NV12 等），`VideoError` 含 `PermissionDenied/Busy/Disconnected/Timeout/UnsupportedFormat/NotFound/Decode/InvalidFrame`。
+  - `format.rs`：`VideoFormat`/`PixelFormat::{Yuy2,Nv12,Mjpeg,Bgra}`/`Frame`/`FrameFormat::{Rgba8,Bgra8,Rgb24}`，`select_format` 协商决策表（Windows/macOS 共享，优先 1080p60/50/30：MJPEG → YUY2 → NV12 → BGRA；macOS 无 MJPEG 时优先 YUY2 1080p60），`VideoError` 含 `PermissionDenied/Busy/Disconnected/Timeout/UnsupportedFormat/NotFound/Decode/InvalidFrame`。
   - `avf_format.rs`：AVFoundation 原始格式范围（fourcc+分辨率+fps 区间）展开为常见整数帧率（15/24/25/30/48/50/60/120/144/240）并去重/按分辨率与像素格式排序；无匹配时回退 `round(max_fps*1000)`（支持小数 fps）；`fps_supported` 容差 0.05。
   - `avf.rs` + `native/avf_capture.{h,m}` + `build.rs`：`cc` 以 `-fobjc-arc -fblocks` 编译 Objective-C shim，链接 Foundation/AVFoundation/CoreMedia/CoreVideo/CoreGraphics。`AVCaptureSession`（`sessionPreset=High`）+ `AVCaptureDeviceInput` + `AVCaptureVideoDataOutput`（`alwaysDiscardsLateVideoFrames=YES`，`videoSettings=BGRA`，`activeFormat` 与 `activeVideoMin/MaxFrameDuration` 精确匹配协商 fps）；串行 GCD 投递队列 + `NSCondition` 只保留最新一帧；`AVCaptureSessionRuntimeError`/`AVCaptureDeviceWasDisconnected` 通知映射 `Disconnected`；`AVErrorDeviceAlreadyUsedByAnotherSession(-11804)`→`Busy`、`AVErrorDeviceWasDisconnected(-11808)`→`Disconnected`、`AVErrorApplicationIsNotAuthorizedToUseDevice(-11852)/AVErrorApplicationIsNotAuthorized(-11836)`→`PermissionDenied`。FFI 错误码 1..6 映射到 `VideoError`；`AvfVideoSource` 输出 `Rgba8`（BGRA→RGBA 在 Rust 侧转换，支持行 padding）。
   - `convert.rs`：BTC.601 limited-range 定点 YCbCr→RGB（`y=((Y-16)*298); r=(y+409*(Cr-128)+128)>>8; g=(y-100*(Cb-128)-208*(Cr-128)+128)>>8; b=(y+516*(Cb-128)+128)>>8`）；YUY2/NV12/BGRA/strided BGRA → RGBA/BGRA/RGB24；非法尺寸/奇数宽/截断缓冲返回 `InvalidFrame`。单测含已知颜色 golden。
@@ -382,3 +382,18 @@ Core mock 与 `kvm::serial::SerialSession`：
 - 真机验证：KVM-GO 的 macOS HID feature 读寄存器、串口 `0x17` 查询、`GET_INFO` 及 `SerialSession` 115200 链路、Phase 2 匹配规则/芯片会话/USB 模式均已通过（`--hardware` 34 项，见 §3.4/§3.5/§3.6）；CH9329（`1A86:7523`）与 Mini-KVM / V3 设备无真机，仅 mock/单元/集成覆盖；Windows/Linux 真机输入验证待做。
 - CI workflow（`.github/workflows/ci.yml`）按计划在 Phase 7 落地；建议提前补齐三平台构建以尽早关闭 S1/S4 等平台差异项。
 - Phase 6 `--preview` UI 交互（多设备选择、USB Host/Target 切换后实际枚举状态、运行中拔插 USB/HDMI 自动恢复、串口单句柄日志、无 DTR/RTS 循环、30 分钟稳定性）需在已授权 `.app` 中由用户验证；本会话因终端 TCC 限制未进入窗口。
+
+
+## 后续同步：macOS 60fps 格式偏好
+
+- `default_preferences()` 由 Windows/macOS 共享：1080p/720p 的 60/50/30 fps，按 MJPEG → YUY2 → NV12 → BGRA 优先级；Windows 移除专用 helper，直接复用 `select_format`。
+- AVFoundation shim 已按协商 fps 设置 `activeVideoMinFrameDuration`/`activeVideoMaxFrameDuration`；KVM-GO fixture 无 MJPEG 时协商 `1920x1080@60.000 YUY2`（`avf_format`、`cli.rs` 测试已更新）。
+- 本机为 Windows，macOS 运行时 60fps 实际帧率/CPU 需在 macOS 真机复核。
+
+- CH9329 双波特率：`SerialSession::open` 自动协商 115200（`SET_PARA_CFG` mode 0x02 + `CMD_RESET` + 重开验证，失败回退原波特率）；旧 CH9329 不使用 CH32V208 的串口 `0x17`。
+
+- CH9329 工具栏 Baud 下拉框：9600/115200 实时切换并持久化到用户设置；`SerialSession::open_with_ch9329_preference` 供重启/重连沿用用户选择。
+
+- Host Paste：工具栏 Paste 读取主机剪贴板并通过 `openterface-input::paste::PasteJob` 逐字键入 target（30ms hold + 30ms gap，支持换行/Tab，跳过非 ASCII），带进度/Stop/Esc 取消；Windows 使用 Win32 剪贴板 API（UTF-16，已实际验证中文文本），macOS 使用 `pbpaste`。
+
+- CH9329 波特率选择合并进串口图标弹出面板（点击工具栏串口信息块，类似音频图标弹出音量面板），移除独立 Baud 下拉框。

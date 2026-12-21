@@ -1,3 +1,4 @@
+#![cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 //! `--video` diagnostics and shared video report types.
 //!
 //! The host-independent parts (report model, text/JSON rendering, PPM frame
@@ -64,6 +65,13 @@ pub struct AvfDeviceView {
     pub model_id: String,
 }
 
+/// Camera entry as seen by Media Foundation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MfDeviceView {
+    pub unique_id: String,
+    pub name: String,
+}
+
 /// Capture statistics for one `--video` run.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct CaptureCounters {
@@ -102,6 +110,7 @@ pub struct VideoReport {
     pub selection_reason: Option<String>,
     pub platform_cameras: Vec<PlatformCameraView>,
     pub avf_devices: Vec<AvfDeviceView>,
+    pub mf_devices: Vec<MfDeviceView>,
     pub formats: Vec<String>,
     pub negotiated_format: Option<String>,
     pub capture: Option<CaptureCounters>,
@@ -123,6 +132,7 @@ impl VideoReport {
             selection_reason: None,
             platform_cameras: Vec::new(),
             avf_devices: Vec::new(),
+            mf_devices: Vec::new(),
             formats: Vec::new(),
             negotiated_format: None,
             capture: None,
@@ -169,7 +179,11 @@ pub fn set_diagnostic_log_path(path: Option<&Path>) {
     {
         openterface_video::set_avf_log_path(path);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        openterface_video::set_mf_log_path(path);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = path;
     }
@@ -195,14 +209,18 @@ pub fn run(options: &VideoOptions) -> VideoOutcome {
     {
         crate::macos_video::fill_and_capture(&mut report, options);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_video::fill_and_capture(&mut report, options);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = options;
         report.backend = "none".to_string();
         report.fail(
             EXIT_UNSUPPORTED,
             "backend_unsupported",
-            "native video capture is only implemented for macOS in this phase (Windows Media Foundation / Linux V4L2 pending)",
+            "native video capture is not implemented for this platform (Windows Media Foundation / Linux V4L2 pending)",
         );
     }
     let exit_code = report.exit_code;
@@ -245,18 +263,34 @@ pub fn render_text(report: &VideoReport) -> String {
             camera.matched_device.as_deref().unwrap_or("-")
         ));
     }
-    out.push_str(&format!("avf devices: {}\n", report.avf_devices.len()));
-    for device in &report.avf_devices {
-        out.push_str(&format!(
-            "  - {}  unique_id={}  model={}\n",
-            if device.name.is_empty() {
-                "(unnamed)"
-            } else {
-                &device.name
-            },
-            device.unique_id,
-            device.model_id
-        ));
+    if report.backend == "AVFoundation" || !report.avf_devices.is_empty() {
+        out.push_str(&format!("avf devices: {}\n", report.avf_devices.len()));
+        for device in &report.avf_devices {
+            out.push_str(&format!(
+                "  - {}  unique_id={}  model={}\n",
+                if device.name.is_empty() {
+                    "(unnamed)"
+                } else {
+                    &device.name
+                },
+                device.unique_id,
+                device.model_id
+            ));
+        }
+    }
+    if report.backend == "Media Foundation" || !report.mf_devices.is_empty() {
+        out.push_str(&format!("mf devices: {}\n", report.mf_devices.len()));
+        for device in &report.mf_devices {
+            out.push_str(&format!(
+                "  - {}  unique_id={}\n",
+                if device.name.is_empty() {
+                    "(unnamed)"
+                } else {
+                    &device.name
+                },
+                device.unique_id
+            ));
+        }
     }
     if let Some(device) = &report.selected_device {
         out.push_str(&format!(
@@ -389,7 +423,7 @@ pub fn write_ppm(path: &str, frame: &Frame) -> Result<usize, String> {
 }
 
 /// Matched Openterface camera candidate for automatic device selection.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CameraCandidate {
     pub unique_id: String,
@@ -400,7 +434,7 @@ pub struct CameraCandidate {
 
 /// Sort camera candidates so KVM-GO Gen3 / chip-register devices come first,
 /// with a stable device id tie-breaker.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub fn order_camera_candidates(mut candidates: Vec<CameraCandidate>) -> Vec<CameraCandidate> {
     candidates.sort_by_key(|candidate| {
         (
@@ -413,7 +447,6 @@ pub fn order_camera_candidates(mut candidates: Vec<CameraCandidate>) -> Vec<Came
 }
 
 /// Prepared frame source for the `--preview` window.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct PreviewSource {
     pub source: Box<dyn VideoSource>,
     pub format: VideoFormat,
@@ -434,20 +467,64 @@ pub fn prepare_preview(device: Option<&str>) -> Result<PreviewSource, PreviewPre
     {
         crate::macos_video::prepare_preview(device)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_video::prepare_preview(device)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = device;
         Err(PreviewPrepareError {
             exit_code: EXIT_UNSUPPORTED,
             message:
-                "video preview is only implemented for macOS in this phase (Windows Media Foundation / Linux V4L2 pending)"
+                "video preview is only implemented on macOS and Windows in this phase (Linux V4L2 pending)"
                     .to_string(),
         })
     }
 }
 
+/// Native capture-device ids used by the hot-plug poller to detect camera
+/// changes cheaply.
+pub fn native_camera_ids() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        openterface_video::list_avf_devices()
+            .into_iter()
+            .map(|device| device.unique_id)
+            .collect()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        openterface_video::list_mf_devices()
+            .into_iter()
+            .map(|device| device.unique_id)
+            .collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Re-open a source for an already selected preview device.
+pub fn open_preview_source(device_unique_id: &str) -> Result<PreviewSource, String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_video::open_preview_source(device_unique_id)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_video::open_preview_source(device_unique_id)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = device_unique_id;
+        Err("video preview is not supported on this platform".to_string())
+    }
+}
+
 /// Map a [`VideoError`] to `(exit_code, error_kind, message)` for reports.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn map_video_error(error: &openterface_video::VideoError) -> (u8, &'static str, String) {
     use openterface_video::VideoError;
     match error {
@@ -455,10 +532,7 @@ pub(crate) fn map_video_error(error: &openterface_video::VideoError) -> (u8, &'s
         VideoError::PermissionDenied => (
             EXIT_PERMISSION,
             "permission_denied",
-            format!(
-                "{}: grant Camera access in System Settings > Privacy & Security > Camera (or run the bundled app from scripts/macos-bundle.sh)",
-                error
-            ),
+            camera_permission_message(error),
         ),
         VideoError::Busy => (
             EXIT_BACKEND,
@@ -474,6 +548,25 @@ pub(crate) fn map_video_error(error: &openterface_video::VideoError) -> (u8, &'s
         VideoError::Decode(message) => (EXIT_BACKEND, "decode_error", message.clone()),
         VideoError::InvalidFrame(message) => (EXIT_BACKEND, "invalid_frame", message.clone()),
         VideoError::Backend(message) => (EXIT_BACKEND, "backend_error", message.clone()),
+    }
+}
+
+fn camera_permission_message(error: &openterface_video::VideoError) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!(
+            "{error}: grant Camera access in System Settings > Privacy & Security > Camera (or run the bundled app from scripts/macos-bundle.sh)"
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        format!(
+            "{error}: enable camera access for desktop apps in Windows Settings > Privacy & security > Camera"
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        format!("{error}: camera permission is unavailable")
     }
 }
 
@@ -662,6 +755,36 @@ mod tests {
         assert!(!bad_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mf_report_renders_mf_devices_and_json() {
+        let mut report = VideoReport::new();
+        report.backend = "Media Foundation".to_string();
+        report.mf_devices.push(MfDeviceView {
+            unique_id: r"\\?\usb#vid_345f&pid_2132&mi_00#1#{guid}".to_string(),
+            name: "Openterface".to_string(),
+        });
+        report.platform_cameras.push(PlatformCameraView {
+            name: "Openterface".to_string(),
+            unique_id: report.mf_devices[0].unique_id.clone(),
+            vendor_id: Some(0x345F),
+            product_id: Some(0x2132),
+            usb_location: None,
+            matched_device: Some("345f:2132@8&1".to_string()),
+        });
+        report.succeed();
+        let text = render_text(&report);
+        assert!(text.contains("mf devices: 1"));
+        assert!(text.contains("Openterface"));
+        assert!(!text.contains("avf devices:"));
+        let json: serde_json::Value = serde_json::from_str(&render_json(&report)).expect("json");
+        assert_eq!(json["backend"], "Media Foundation");
+        assert_eq!(json["mf_devices"][0]["name"], "Openterface");
+        assert!(json["platform_cameras"][0]["matched_device"]
+            .as_str()
+            .unwrap()
+            .starts_with("345f:2132"));
     }
 
     #[test]

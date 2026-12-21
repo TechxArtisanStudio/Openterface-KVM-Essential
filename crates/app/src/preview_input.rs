@@ -18,14 +18,16 @@
 //! still updates its state but writes are skipped, and the session UI reports
 //! the reconnect state.
 
+use std::time::Instant;
+
 use eframe::egui;
-use openterface_core::input::keyboard_flags;
-use openterface_core::SerialTransport;
+use openterface_core::input::{build_keyboard, keyboard_flags};
+use openterface_core::{SerialChipKind, SerialTransport, UsbMode};
 use openterface_input::{
     GrabMode, HostPlatform, InputPacket, InputRouter, InputStats, ModifierSnapshot, MouseButton,
-    MouseMode, PhysicalKey, PointerCapture, PointerCaptureState, Viewport,
+    MouseMode, PasteJob, PasteProgress, PhysicalKey, PointerCapture, PointerCaptureState, Viewport,
 };
-use openterface_kvm::serial::SerialSession;
+use openterface_kvm::serial::{SerialSession, CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
 
 /// Hotkey toggling pointer capture (Esc releases capture while active).
 pub const CAPTURE_HOTKEY: egui::Key = egui::Key::F9;
@@ -325,6 +327,7 @@ pub struct HostInput {
     /// Drop pointer events for one frame after a toolbar click toggled
     /// capture/mouse mode (the click belonged to the UI, not the target).
     suppress_pointer_frame: bool,
+    paste: Option<PasteJob>,
     sent_packets: u64,
 }
 
@@ -348,6 +351,7 @@ impl HostInput {
             motion_events: 0,
             button_events: 0,
             suppress_pointer_frame: false,
+            paste: None,
             sent_packets: 0,
         }
     }
@@ -371,6 +375,7 @@ impl HostInput {
 
     /// Close and release the serial transport (called by the orchestrator).
     pub fn close_serial(&mut self) {
+        self.paste = None;
         if let Some(mut session) = self.serial.take() {
             let _ = session.close();
         }
@@ -381,9 +386,31 @@ impl HostInput {
         self.serial.as_ref().and_then(|session| session.transport())
     }
 
+    /// Query the CH32V208 USB role through the session's framed parser so
+    /// unrelated keyboard/mouse ACK frames are skipped.
+    pub fn serial_usb_mode(&mut self) -> Result<UsbMode, String> {
+        let session = self
+            .serial
+            .as_mut()
+            .ok_or_else(|| "serial session is not open".to_string())?;
+        session.usb_mode().map_err(|error| error.to_string())
+    }
+
+    /// Switch the CH32V208 USB role through the session's framed parser.
+    pub fn serial_set_usb_mode(&mut self, mode: UsbMode) -> Result<UsbMode, String> {
+        let session = self
+            .serial
+            .as_mut()
+            .ok_or_else(|| "serial session is not open".to_string())?;
+        session
+            .set_usb_mode(mode)
+            .map_err(|error| error.to_string())
+    }
+
     /// Release every target key/button while the serial link is still open
     /// and drop pointer capture. Used on teardown/reconnect.
     pub fn release_input(&mut self) {
+        self.cancel_paste();
         if let Ok(packets) = self.router.release_all() {
             let _ = self.emit(packets);
         }
@@ -400,6 +427,110 @@ impl HostInput {
     /// Configured baudrate of the open serial link, if any.
     pub fn serial_baudrate(&self) -> Option<u32> {
         self.serial.as_ref().map(|session| session.baudrate())
+    }
+
+    /// Serial chip of the open link, if any.
+    pub fn serial_chip(&self) -> Option<SerialChipKind> {
+        self.serial.as_ref().map(SerialSession::chip)
+    }
+
+    /// Switch the CH9329 serial baudrate live and resynchronize the target
+    /// HID state (the chip resets as part of the switch).
+    pub fn set_serial_baudrate(&mut self, target: u32) -> Result<u32, String> {
+        self.cancel_paste();
+        if target != CH9329_BAUDRATE_LOW && target != CH9329_BAUDRATE_HIGH {
+            return Err(format!("unsupported CH9329 baudrate {target}"));
+        }
+        let baudrate = {
+            let session = self
+                .serial
+                .as_mut()
+                .ok_or_else(|| "serial session is not open".to_string())?;
+            if session.chip() != SerialChipKind::Ch9329 {
+                return Err("baudrate selection is only supported on CH9329".to_string());
+            }
+            session
+                .set_baudrate(target)
+                .map_err(|error| error.to_string())?;
+            session.baudrate()
+        };
+        self.serial_error = None;
+        self.send_error = None;
+        if let Ok(packets) = self.router.release_all() {
+            let _ = self.emit(packets);
+        }
+        self.router.set_mode(self.capture.state().mouse_mode);
+        self.wheel.reset();
+        self.last_viewport = None;
+        Ok(baudrate)
+    }
+
+    /// Progress of an active Host Paste job, if any.
+    pub fn paste_progress(&self) -> Option<PasteProgress> {
+        self.paste.as_ref().map(PasteJob::progress)
+    }
+
+    /// Start typing `text` to the target as a Host Paste job.
+    ///
+    /// The clipboard text is mapped to US-layout keyboard reports and sent by
+    /// [`HostInput::pump_paste`] with per-character press/release timing.
+    pub fn start_paste(&mut self, text: &str, now: Instant) -> Result<(), String> {
+        if self.serial.is_none() {
+            return Err("serial session is not open".to_string());
+        }
+        if text.is_empty() {
+            return Err("clipboard is empty".to_string());
+        }
+        let flags = self.router.keyboard_flags();
+        let job = PasteJob::new(text, flags, now);
+        let progress = job.progress();
+        if progress.total_chars == 0 {
+            return Err(if progress.skipped_chars > 0 {
+                format!(
+                    "clipboard has no typeable ASCII characters ({} skipped)",
+                    progress.skipped_chars
+                )
+            } else {
+                "clipboard text is empty".to_string()
+            });
+        }
+        self.cancel_paste();
+        if let Ok(packets) = self.router.release_all() {
+            let _ = self.emit(packets);
+        }
+        self.serial_error = None;
+        self.send_error = None;
+        self.paste = Some(job);
+        Ok(())
+    }
+
+    /// Stop an active Host Paste job and release any held keys.
+    pub fn cancel_paste(&mut self) -> bool {
+        let Some(job) = self.paste.take() else {
+            return false;
+        };
+        let _ = job;
+        if let Ok(packet) = build_keyboard(0, &[], self.router.keyboard_flags()) {
+            let _ = self.emit(vec![InputPacket::Keyboard(packet)]);
+        }
+        true
+    }
+
+    /// Advance the active Host Paste job; returns true when a keyboard report
+    /// was written or the job finished this tick.
+    pub fn pump_paste(&mut self, now: Instant) -> bool {
+        let Some(job) = self.paste.as_mut() else {
+            return false;
+        };
+        let packet = job.poll(now);
+        let finished = job.is_finished();
+        if let Some(packet) = packet {
+            let _ = self.emit(vec![InputPacket::Keyboard(packet)]);
+        }
+        if finished {
+            self.paste = None;
+        }
+        packet.is_some() || finished
     }
 
     pub fn serial_error(&self) -> Option<&str> {
@@ -498,6 +629,7 @@ impl HostInput {
 
     /// Release everything and drop capture (focus loss / window shutdown).
     pub fn focus_lost(&mut self) -> Vec<InputPacket> {
+        self.cancel_paste();
         self.capture.focus_lost();
         let packets = match self.router.release_all() {
             Ok(packets) => self.emit(packets),
@@ -563,11 +695,16 @@ impl HostInput {
             self.pointer = pointer_fallback;
         }
         let mut produced = Vec::new();
+        let mut pending_abs_move: Option<Viewport> = None;
 
+        let pasting = self.paste.is_some();
         // Logical modifier state (egui reports modifiers separately from key
-        // events; modifiers have no Event::Key of their own).
-        if let Ok(Some(packet)) = self.router.sync_modifiers(modifier_snapshot(modifiers)) {
-            produced.extend(self.emit(vec![packet]));
+        // events; modifiers have no Event::Key of their own). Host Paste owns
+        // the keyboard reports while running, so host modifiers are ignored.
+        if !pasting {
+            if let Ok(Some(packet)) = self.router.sync_modifiers(modifier_snapshot(modifiers)) {
+                produced.extend(self.emit(vec![packet]));
+            }
         }
 
         for event in events {
@@ -605,6 +742,9 @@ impl HostInput {
                         }
                         continue;
                     }
+                    if pasting {
+                        continue;
+                    }
                     let mapped = physical_key
                         .and_then(physical_key_from_egui)
                         .or_else(|| physical_key_from_egui(*key));
@@ -618,10 +758,10 @@ impl HostInput {
                         if let Some(viewport) =
                             geometry.and_then(|geometry| geometry.viewport([pos.x, pos.y]))
                         {
+                            // Coalesce bursts of cursor events into one absolute
+                            // report carrying the latest position for this frame.
                             self.last_viewport = Some(viewport);
-                            if let Ok(Some(packet)) = self.router.pointer_move(Some(&viewport)) {
-                                produced.extend(self.emit(vec![packet]));
-                            }
+                            pending_abs_move = Some(viewport);
                         }
                     }
                 }
@@ -638,6 +778,7 @@ impl HostInput {
                     };
                     match self.router.mode() {
                         MouseMode::Absolute => {
+                            pending_abs_move = None;
                             let viewport = geometry
                                 .and_then(|geometry| geometry.viewport([pos.x, pos.y]))
                                 .or_else(|| {
@@ -706,19 +847,26 @@ impl HostInput {
                 }
                 egui::Event::PointerGone => {
                     self.pointer = None;
+                    pending_abs_move = None;
                 }
                 // egui-winit converts Cmd/Ctrl+C/X/V into Copy/Cut/Paste
                 // events instead of `Event::Key`; forward the physical key so
                 // the target still receives the shortcut. The matching release
                 // still arrives as `Event::Key` and clears the key.
                 egui::Event::Copy => {
-                    produced.extend(self.route_key(PhysicalKey::KeyC, true, false));
+                    if !pasting {
+                        produced.extend(self.route_key(PhysicalKey::KeyC, true, false));
+                    }
                 }
                 egui::Event::Cut => {
-                    produced.extend(self.route_key(PhysicalKey::KeyX, true, false));
+                    if !pasting {
+                        produced.extend(self.route_key(PhysicalKey::KeyX, true, false));
+                    }
                 }
                 egui::Event::Paste(_) => {
-                    produced.extend(self.route_key(PhysicalKey::KeyV, true, false));
+                    if !pasting {
+                        produced.extend(self.route_key(PhysicalKey::KeyV, true, false));
+                    }
                 }
                 egui::Event::WindowFocused(false) if self.was_focused => {
                     self.was_focused = false;
@@ -728,7 +876,13 @@ impl HostInput {
             }
         }
 
-        if self.router.mode() == MouseMode::Relative {
+        if self.router.mode() == MouseMode::Absolute {
+            if let Some(viewport) = pending_abs_move {
+                if let Ok(Some(packet)) = self.router.pointer_move(Some(&viewport)) {
+                    produced.extend(self.emit(vec![packet]));
+                }
+            }
+        } else if self.router.mode() == MouseMode::Relative {
             if let Ok(packets) = self.router.flush_relative() {
                 if !packets.is_empty() {
                     produced.extend(self.emit(packets));
@@ -764,8 +918,11 @@ impl HostInput {
     pub fn summary(&self) -> String {
         let state = self.capture.state();
         format!(
-            "connected={} capture={} want_relative={} mouse_mode={} grab={} fallback={} focused={} sent_packets={} serial_error={} send_error={}",
+            "connected={} serial_baudrate={} capture={} want_relative={} mouse_mode={} grab={} fallback={} focused={} sent_packets={} serial_error={} send_error={}",
             self.connected(),
+            self.serial_baudrate()
+                .map(|baudrate| baudrate.to_string())
+                .unwrap_or_else(|| "-".to_string()),
             state.active,
             state.want_relative,
             state.mouse_mode.label(),
@@ -782,9 +939,13 @@ impl HostInput {
     pub fn log_fields(&self) -> String {
         let stats = self.router.stats();
         let state = self.capture.state();
+        let paste = self.paste_progress();
         format!(
-            "input_connected={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_error={}",
+            "input_connected={} input_serial_baudrate={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_pasting={} input_paste_total={} input_paste_typed={} input_paste_skipped={} input_error={}",
             self.connected(),
+            self.serial_baudrate()
+                .map(|baudrate| baudrate.to_string())
+                .unwrap_or_else(|| "-".to_string()),
             state.active,
             state.mouse_mode.label(),
             state.grab.label(),
@@ -800,6 +961,10 @@ impl HostInput {
             stats.repeats_ignored,
             stats.relative_dropped_pixels,
             stats.release_all_count,
+            paste.is_some(),
+            paste.map(|progress| progress.total_chars).unwrap_or(0),
+            paste.map(|progress| progress.typed_chars).unwrap_or(0),
+            paste.map(|progress| progress.skipped_chars).unwrap_or(0),
             if self.serial_error.is_some() || self.send_error.is_some() {
                 "true"
             } else {
@@ -812,6 +977,8 @@ impl HostInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     use openterface_core::input::modifiers;
     use openterface_input::{InputPacket, MouseMode};
 
@@ -935,6 +1102,88 @@ mod tests {
             modifier_snapshot(egui::Modifiers::NONE),
             ModifierSnapshot::default()
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_modifier_mapping_separates_ctrl_and_gui() {
+        // egui-winit on Windows reports Ctrl as `command` (and not `mac_cmd`);
+        // the Windows key is reported as `mac_cmd`.
+        let ctrl = modifier_snapshot(egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        });
+        assert!(ctrl.ctrl && !ctrl.gui);
+        assert_eq!(ctrl.bits(), modifiers::LCTRL);
+
+        let win = modifier_snapshot(egui::Modifiers {
+            mac_cmd: true,
+            ..Default::default()
+        });
+        assert!(win.gui && !win.ctrl);
+        assert_eq!(win.bits(), modifiers::LGUI);
+
+        let combo = modifier_snapshot(egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            command: true,
+            ..Default::default()
+        });
+        assert_eq!(combo.bits(), modifiers::LCTRL | modifiers::LSHIFT);
+    }
+
+    #[test]
+    fn absolute_pointer_moves_are_coalesced_per_frame() {
+        let geometry = panel_geometry();
+        let mut host = HostInput::detached(HostPlatform::Windows);
+        let packets = frame(
+            &mut host,
+            &[
+                egui::Event::PointerMoved(egui::pos2(600.0, 400.0)),
+                egui::Event::PointerMoved(egui::pos2(900.0, 300.0)),
+                egui::Event::PointerMoved(egui::pos2(1099.0, 400.0)),
+            ],
+            Some(geometry),
+        );
+        // Only one absolute report is emitted, carrying the final position.
+        assert_eq!(packets.len(), 1);
+        match &packets[0] {
+            InputPacket::MouseAbsolute(bytes) => {
+                assert_eq!(u16::from_le_bytes([bytes[7], bytes[8]]), 4092);
+                assert_eq!(u16::from_le_bytes([bytes[9], bytes[10]]), 2048);
+            }
+            other => panic!("expected absolute packet, got {}", other.kind()),
+        }
+        assert_eq!(host.stats().mouse_absolute_packets, 1);
+
+        // A button press at the moved position consumes the pending move and
+        // emits only the button packet; a later move is coalesced separately.
+        let packets = frame(
+            &mut host,
+            &[
+                egui::Event::PointerMoved(egui::pos2(600.0, 400.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(700.0, 300.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerMoved(egui::pos2(900.0, 300.0)),
+            ],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 2);
+        let moved_expected = geometry.viewport([900.0, 300.0]).unwrap().map();
+        match (&packets[0], &packets[1]) {
+            (InputPacket::MouseAbsolute(press), InputPacket::MouseAbsolute(moved)) => {
+                assert_eq!(press[6], 0x01);
+                assert_eq!(u16::from_le_bytes([moved[7], moved[8]]), moved_expected.0);
+                assert_eq!(u16::from_le_bytes([moved[9], moved[10]]), moved_expected.1);
+                assert_eq!(moved[6], 0x01);
+            }
+            other => panic!("unexpected coalesced packets: {:?}", other),
+        }
     }
 
     #[test]
@@ -1595,6 +1844,43 @@ mod tests {
             openterface_core::protocol::parse_ch9329_packet(frame)
                 .unwrap_or_else(|error| panic!("invalid ch9329 frame: {error}"));
         }
+
+        // Host Paste: "A中\n" queues A, Enter and skips the unsupported char.
+        let session = SerialSession::open(&device).expect("reopen mock serial session");
+        let mut paste_host = HostInput::detached(HostPlatform::MacOs);
+        paste_host.serial = Some(session);
+        let t0 = Instant::now();
+        paste_host.start_paste("A中\n", t0).expect("start paste");
+        let paste_start = state.lock().unwrap().written.len();
+        let progress = paste_host.paste_progress().expect("paste active");
+        assert_eq!(progress.total_chars, 2);
+        assert_eq!(progress.skipped_chars, 1);
+
+        assert!(paste_host.pump_paste(t0)); // press A (shift)
+        assert_eq!(paste_host.paste_progress().unwrap().typed_chars, 0);
+        assert!(!paste_host.pump_paste(t0 + Duration::from_millis(29)));
+        assert!(paste_host.pump_paste(t0 + Duration::from_millis(30))); // release A
+        assert_eq!(paste_host.paste_progress().unwrap().typed_chars, 1);
+        assert!(paste_host.pump_paste(t0 + Duration::from_millis(60))); // press Enter
+        assert!(paste_host.pump_paste(t0 + Duration::from_millis(90))); // release Enter
+        assert!(paste_host.paste_progress().is_none());
+
+        let written = state.lock().unwrap().written.clone();
+        let paste_frames = split_serial_frames(&written[paste_start..]);
+        assert_eq!(paste_frames.len(), 4);
+        let parsed: Vec<_> = paste_frames
+            .iter()
+            .map(|frame| {
+                openterface_core::protocol::parse_ch9329_packet(frame)
+                    .unwrap_or_else(|error| panic!("invalid paste frame: {error}"))
+            })
+            .collect();
+        assert_eq!(parsed[0].header[3], 0x02);
+        assert_eq!(parsed[0].data[0], 0x02); // LSHIFT
+        assert_eq!(parsed[0].data[2], 0x04); // A
+        assert_eq!(&parsed[1].data[..], &[0u8; 8]);
+        assert_eq!(parsed[2].data[2], 0x28); // Enter
+        assert_eq!(&parsed[3].data[..], &[0u8; 8]);
     }
 
     fn split_serial_frames(bytes: &[u8]) -> Vec<Vec<u8>> {

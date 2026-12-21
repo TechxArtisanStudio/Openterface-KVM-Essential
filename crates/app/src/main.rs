@@ -2,7 +2,7 @@
 //!
 //! Phase 0 exposes diagnostic subcommands only:
 //! - `--probe [--json] [--all]`: Core version + USB enumeration + generation matching
-//! - `--hardware [--json] [--serial-path <dev>]`: real HID/serial backend test (macOS)
+//! - `--hardware [--json] [--serial-path <dev>]`: real HID/serial backend test (macOS/Windows)
 //! - `--video [--json] [--device <uid>] [--frames <n>] [--timeout-ms <n>]
 //!   [--save-frame <path>] [--save-frame-index <n>]`: AVFoundation capture diagnostics (macOS)
 //! - `--audio [--json] [--device <uid>] [--duration-ms <n>] [--volume <0-100>]
@@ -12,22 +12,30 @@
 //! The egui preview window (`--preview`) is added on top of the same video backend.
 
 mod audio;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod clipboard;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod hardware;
 #[cfg(target_os = "macos")]
 mod macos_audio;
 #[cfg(target_os = "macos")]
 mod macos_video;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod preview;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod preview_input;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod preview_session;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod preview_settings;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod preview_theme;
 mod probe;
 mod video;
+#[cfg(target_os = "windows")]
+mod windows_audio;
+#[cfg(target_os = "windows")]
+mod windows_video;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -58,21 +66,21 @@ OPTIONS:
     --probe            Print Core version, enumerate USB devices and identify
                        supported Openterface generations
     --hardware         Run real HID feature-report and serial tests against an
-                       attached device (macOS Phase 1 backend)
-    --video            Capture video frames through AVFoundation (macOS Phase 3
-                       backend), negotiate the best format and report FPS and
-                       frame-wait statistics
+                       attached device (macOS/Windows Phase 1 backends)
+    --video            Capture video frames through AVFoundation (macOS) or
+                       Media Foundation (Windows), negotiate the best format
+                       and report FPS and frame-wait statistics
     --audio            Loop target audio from the matched Openterface USB audio
                        input to the system default output and report loopback
-                       statistics (macOS Phase 4 CoreAudio backend)
+                       statistics (CoreAudio on macOS, WASAPI on Windows)
     --preview          Open the egui preview window streaming the captured video
-                       (macOS AVFoundation backend) with a toolbar (session state,
-                       Retry, device selector, USB host/target switch, mouse
-                       capture, relative/absolute pointer, volume/mute,
+                       (AVFoundation on macOS, Media Foundation on Windows) with a toolbar (session state,
+                       Retry, device selector, CH9329 baudrate selector, USB host/target switch, mouse
+                       capture, relative/absolute pointer, Host Paste, volume/mute,
                        fullscreen), status bar (HDMI/resolution, chip, firmware,
                        serial/video/audio state), error banners, and live
                        hotplug/reconnect handling. Keyboard: F9 captures/releases
-                       the mouse, Esc releases capture, F10/F11 toggles
+                       the mouse, Esc cancels Host Paste / releases capture, F10/F11 toggles
                        fullscreen. Device selection lists matched Openterface
                        devices and AVFoundation cameras on macOS; the full
                        Windows port-chain / multi-user unique pairing is not
@@ -102,7 +110,29 @@ OPTIONS:
     -h, --help         Print this help";
 
 const EXIT_USAGE: u8 = 2;
-#[cfg(not(target_os = "macos"))]
+
+/// Hide the console window created for a double-clicked console-subsystem
+/// binary when opening the GUI preview. If the console is shared with a
+/// parent shell (started from cmd/PowerShell) it is left untouched so CLI
+/// output stays visible.
+#[cfg(target_os = "windows")]
+fn hide_own_console_for_gui() {
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList, GetConsoleWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.0.is_null() {
+            return;
+        }
+        let mut processes = [0u32; 2];
+        let count = GetConsoleProcessList(&mut processes);
+        if count == 1 {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = FreeConsole();
+        }
+    }
+}
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const EXIT_VIDEO_UNSUPPORTED: u8 = 6;
 
 fn parse_u32_arg(flag: &str, value: Option<&String>) -> Result<u32, ()> {
@@ -404,6 +434,8 @@ fn main() -> ExitCode {
         eprintln!("--duration-ms/--volume/--mute only apply to --audio");
         return ExitCode::from(EXIT_USAGE);
     }
+    #[cfg(target_os = "windows")]
+    hide_own_console_for_gui();
     if let Some(path) = log_path.as_deref() {
         video::set_diagnostic_log_path(Some(Path::new(path)));
     }
@@ -425,7 +457,7 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn run_hardware(hardware_mode: bool, serial_path: Option<String>, json: bool) -> ExitCode {
     let _ = hardware_mode;
     let options = hardware::HardwareOptions { serial_path };
@@ -442,14 +474,14 @@ fn run_hardware(hardware_mode: bool, serial_path: Option<String>, json: bool) ->
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn run_hardware(_hardware_mode: bool, _serial_path: Option<String>, _json: bool) -> ExitCode {
-    eprintln!("--hardware is only implemented on macOS in Phase 0");
+    eprintln!("--hardware is only implemented on macOS and Windows");
     ExitCode::from(EXIT_USAGE)
 }
 
 fn run_preview(prepared: video::PreviewSource, log_path: Option<&str>) -> ExitCode {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         match preview::run(prepared, log_path.map(Path::new)) {
             Ok(()) => ExitCode::SUCCESS,
@@ -459,10 +491,10 @@ fn run_preview(prepared: video::PreviewSource, log_path: Option<&str>) -> ExitCo
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (prepared, log_path);
-        eprintln!("--preview is only implemented on macOS in this phase");
+        eprintln!("--preview is only implemented on macOS and Windows in this phase");
         ExitCode::from(EXIT_VIDEO_UNSUPPORTED)
     }
 }

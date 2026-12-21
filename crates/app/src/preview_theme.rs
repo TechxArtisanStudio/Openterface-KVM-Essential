@@ -535,6 +535,80 @@ pub fn two_line_info(
     response
 }
 
+/// Clickable variant of [`two_line_info`] with toolbar hover/active chrome
+/// (used for the CH9329 serial/baudrate item).
+pub fn two_line_info_button(
+    ui: &mut egui::Ui,
+    kind: IconKind,
+    icon_color: Color32,
+    title: &str,
+    subtitle: &str,
+    active: bool,
+    enabled: bool,
+) -> Response {
+    let title_galley =
+        ui.painter()
+            .layout_no_wrap(title.to_owned(), FontId::proportional(11.0), palette::TEXT);
+    let subtitle_galley = ui.painter().layout_no_wrap(
+        subtitle.to_owned(),
+        FontId::proportional(9.5),
+        palette::TEXT_MUTED,
+    );
+    let icon_side = 15.0;
+    let gap = 5.0;
+    let line_gap = 1.0;
+    let pad_x = 5.0;
+    let title_h = title_galley.size().y;
+    let subtitle_h = subtitle_galley.size().y;
+    let text_width = title_galley.size().x.max(subtitle_galley.size().x);
+    let text_height = title_h + line_gap + subtitle_h;
+    let width = icon_side + gap + text_width + pad_x * 2.0;
+    let height = text_height.max(icon_side).max(24.0);
+
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let hovered = enabled && response.hovered();
+    let painter = ui.painter();
+    if active || hovered {
+        let fill = if active {
+            tint(palette::ACCENT, 56)
+        } else {
+            palette::BG_HOVER
+        };
+        painter.rect_filled(rect, 6.0, fill);
+        if active {
+            painter.rect_stroke(
+                rect,
+                6.0,
+                Stroke::new(1.0_f32, tint(palette::ACCENT, 130)),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    let icon_rect = Rect::from_center_size(
+        egui::pos2(rect.min.x + pad_x + icon_side / 2.0, rect.center().y),
+        egui::vec2(icon_side, icon_side),
+    );
+    paint_icon(painter, icon_rect, kind, icon_color);
+    let text_x = rect.min.x + pad_x + icon_side + gap;
+    let text_top = rect.center().y - text_height / 2.0;
+    painter.galley(egui::pos2(text_x, text_top), title_galley, palette::TEXT);
+    painter.galley(
+        egui::pos2(text_x, text_top + title_h + line_gap),
+        subtitle_galley,
+        palette::TEXT_MUTED,
+    );
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 /// macOS toolbar switch: label + pill track with a sliding knob. On = gray
 /// (Target), off = orange (Host), matching the macOS app's `SwitchToggleStyle`.
 pub fn toggle_switch(ui: &mut egui::Ui, on: bool, label: &str, enabled: bool) -> Response {

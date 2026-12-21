@@ -214,10 +214,14 @@ pub fn list_coreaudio_devices() -> Vec<AudioDeviceDescriptor> {
         if unsafe { op_audio_device_get(index, &mut raw) } != OP_AUDIO_OK {
             continue;
         }
+        let model_uid = raw_to_string(&raw.model_uid);
+        let (vendor_id, product_id) = crate::matching::parse_model_uid_vid_pid(&model_uid)
+            .map(|(vendor, product)| (Some(vendor), Some(product)))
+            .unwrap_or((None, None));
         devices.push(AudioDeviceDescriptor {
             uid: raw_to_string(&raw.uid),
             name: raw_to_string(&raw.name),
-            model_uid: raw_to_string(&raw.model_uid),
+            model_uid,
             manufacturer: raw_to_string(&raw.manufacturer),
             transport: fourcc_label(raw.transport),
             input_channels: raw.input_channels.min(u32::from(u16::MAX)) as u16,
@@ -225,6 +229,8 @@ pub fn list_coreaudio_devices() -> Vec<AudioDeviceDescriptor> {
             sample_rate: raw.sample_rate,
             is_default_input: raw.is_default_input != 0,
             is_default_output: raw.is_default_output != 0,
+            vendor_id,
+            product_id,
         });
     }
     devices

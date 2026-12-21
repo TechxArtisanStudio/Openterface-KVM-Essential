@@ -161,7 +161,7 @@ fn video_json_report_is_machine_readable_and_exit_code_matches() {
     // permission/capture step, so they should be present on a camera host.
     if !value["avf_devices"].as_array().unwrap().is_empty() {
         assert!(value["selected_device"].is_string());
-        assert_eq!(value["negotiated_format"], "1920x1080@30.000 YUY2");
+        assert_eq!(value["negotiated_format"], "1920x1080@60.000 YUY2");
     }
 }
 

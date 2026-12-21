@@ -23,6 +23,8 @@ pub mod source;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 pub use format::{
     convert_channels, default_preferences, negotiate_format, resample_linear, AudioFormat,
@@ -44,4 +46,9 @@ pub use source::{AudioError, AudioSink, AudioSource, FakeAudioSink, FakeAudioSou
 pub use macos::{
     authorization_status, default_output_uid, list_coreaudio_devices, request_permission,
     set_log_path as set_audio_log_path, AudioAuthorization, CoreAudioSink, CoreAudioSource,
+};
+
+#[cfg(target_os = "windows")]
+pub use windows::{
+    list_wasapi_devices, set_log_path as set_audio_log_path, WasapiSink, WasapiSource,
 };

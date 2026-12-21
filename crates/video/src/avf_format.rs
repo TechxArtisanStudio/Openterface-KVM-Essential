@@ -185,20 +185,22 @@ mod tests {
     }
 
     #[test]
-    fn negotiation_prefers_yuy2_1080p30_on_macos_without_mjpeg() {
+    fn negotiation_prefers_yuy2_1080p60_on_macos_without_mjpeg() {
         let formats = formats_from_ranges(&kvm_go_ranges());
-        // MJPEG preferences are unavailable on macOS, so YUY2 1080p30 wins.
+        // MJPEG preferences are unavailable on macOS, so YUY2 1080p60 wins
+        // over 50/30/25 fps for smooth preview motion.
         assert_eq!(
             select_format(None, &formats),
-            Some(VideoFormat::new(1920, 1080, 30_000, PixelFormat::Yuy2))
+            Some(VideoFormat::new(1920, 1080, 60_000, PixelFormat::Yuy2))
         );
         let prefs = crate::default_preferences();
         assert_eq!(
             negotiate_format(&formats, &prefs),
-            Some(VideoFormat::new(1920, 1080, 30_000, PixelFormat::Yuy2))
+            Some(VideoFormat::new(1920, 1080, 60_000, PixelFormat::Yuy2))
         );
 
-        // Without YUY2 ranges, NV12 1080p30 is chosen.
+        // Without YUY2 ranges, NV12 1080p30 is chosen (the only advertised
+        // NV12 rate covered by the shared preference table).
         let nv12_only: Vec<AvfFormatRange> = kvm_go_ranges()
             .into_iter()
             .filter(|range| pixel_format_for_fourcc(range.fourcc) == Some(PixelFormat::Nv12))

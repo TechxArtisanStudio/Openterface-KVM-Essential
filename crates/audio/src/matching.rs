@@ -38,6 +38,12 @@ pub struct AudioDeviceDescriptor {
     pub sample_rate: u32,
     pub is_default_input: bool,
     pub is_default_output: bool,
+    /// USB vendor/product id when the host can resolve the endpoint's parent
+    /// device (Windows MMDevices registry instance path).
+    #[serde(default)]
+    pub vendor_id: Option<u16>,
+    #[serde(default)]
+    pub product_id: Option<u16>,
 }
 
 impl AudioDeviceDescriptor {
@@ -107,6 +113,11 @@ pub fn device_mentions_openterface(device: &AudioDeviceDescriptor) -> bool {
 }
 
 fn device_vid_pid(device: &AudioDeviceDescriptor) -> Option<(u16, u16)> {
+    if let (Some(vendor), Some(product)) = (device.vendor_id, device.product_id) {
+        if vendor != 0 && product != 0 {
+            return Some((vendor, product));
+        }
+    }
     parse_model_uid_vid_pid(&device.model_uid).or_else(|| {
         // Some hosts put the id in the UID instead, e.g. `...:345F:2132:...`.
         let lowercase = device.uid.to_ascii_lowercase();
@@ -261,7 +272,37 @@ mod tests {
             sample_rate: 48_000,
             is_default_input: false,
             is_default_output: false,
+            vendor_id: None,
+            product_id: None,
         }
+    }
+
+    #[test]
+    fn matches_windows_endpoint_by_usb_vid_pid_fields() {
+        let mut windows_input = device(
+            r"{0.0.1.00000000}.{146a655c-7333-4d17-b937-26d476dc4975}",
+            "数字音频接口 (OpenterfaceA)",
+            "",
+            "OpenterfaceA",
+            2,
+            0,
+        );
+        windows_input.vendor_id = Some(0x345F);
+        windows_input.product_id = Some(0x2132);
+        let mut built_in = device(
+            r"{0.0.1.00000000}.{08cc88f4-e99e-4909-8aea-bb91d158e564}",
+            "麦克风 (Realtek Audio)",
+            "",
+            "Realtek",
+            2,
+            0,
+        );
+        built_in.vendor_id = Some(0x10EC);
+        built_in.product_id = Some(0x0256);
+        built_in.is_default_input = true;
+        let selected = match_audio_input(&[built_in, windows_input], None).unwrap();
+        assert_eq!(selected.reason, "matched:345f:2132");
+        assert_eq!(selected.matched_vid_pid, Some((0x345F, 0x2132)));
     }
 
     fn kvmgo_audio() -> AudioDeviceDescriptor {

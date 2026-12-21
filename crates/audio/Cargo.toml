@@ -13,3 +13,6 @@ thiserror.workspace = true
 
 [build-dependencies]
 cc = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

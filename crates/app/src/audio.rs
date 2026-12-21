@@ -1,3 +1,4 @@
+#![cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 //! `--audio` diagnostics and shared audio report types.
 //!
 //! Host-independent parts (report model, text/JSON rendering, error mapping,
@@ -218,7 +219,11 @@ pub fn set_diagnostic_log_path(path: Option<&Path>) {
     {
         openterface_audio::set_audio_log_path(path);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        openterface_audio::set_audio_log_path(path);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = path;
     }
@@ -244,14 +249,18 @@ pub fn run(options: &AudioOptions) -> AudioOutcome {
     {
         crate::macos_audio::fill_and_run(&mut report, options);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_audio::fill_and_run(&mut report, options);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = options;
         report.backend = "none".to_string();
         report.fail(
             EXIT_UNSUPPORTED,
             "backend_unsupported",
-            "native audio loopback is only implemented for macOS in this phase (Windows WASAPI / Linux ALSA pending)",
+            "native audio loopback is not implemented for this platform (Linux ALSA pending)",
         );
     }
     let exit_code = report.exit_code;
@@ -267,9 +276,30 @@ pub fn prepare_preview_audio() -> Result<PreviewAudio, String> {
     {
         crate::macos_audio::prepare_preview_audio()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        Err("audio loopback is only implemented for macOS in this phase".to_string())
+        crate::windows_audio::prepare_preview_audio()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err("audio loopback is not supported on this platform".to_string())
+    }
+}
+
+/// Audio input endpoint keys belonging to Openterface devices (hot-plug
+/// presence tracking).
+pub fn present_audio_keys() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_audio::present_audio_keys()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_audio::present_audio_keys()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
     }
 }
 
@@ -280,10 +310,7 @@ pub fn map_audio_error(error: &AudioError) -> (u8, &'static str, String) {
         AudioError::PermissionDenied => (
             EXIT_PERMISSION,
             "permission_denied",
-            format!(
-                "{}: grant Microphone access in System Settings > Privacy & Security > Microphone (or run the bundled app from scripts/macos-bundle.sh); audio stays silent without it",
-                error
-            ),
+            audio_permission_message(error),
         ),
         AudioError::Busy => (
             EXIT_BACKEND,
@@ -297,6 +324,25 @@ pub fn map_audio_error(error: &AudioError) -> (u8, &'static str, String) {
         }
         AudioError::NotStarted => (EXIT_BACKEND, "not_started", error.to_string()),
         AudioError::Backend(message) => (EXIT_BACKEND, "backend_error", message.clone()),
+    }
+}
+
+fn audio_permission_message(error: &AudioError) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!(
+            "{error}: grant Microphone access in System Settings > Privacy & Security > Microphone (or run the bundled app from scripts/macos-bundle.sh); audio stays silent without it"
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        format!(
+            "{error}: enable microphone access for desktop apps in Windows Settings > Privacy & security > Microphone; audio stays silent without it"
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        format!("{error}: microphone permission is unavailable; audio stays silent without it")
     }
 }
 
@@ -319,7 +365,11 @@ pub fn render_text(report: &AudioReport) -> String {
             }
         ));
     }
-    out.push_str(&format!("coreaudio devices: {}\n", report.devices.len()));
+    if report.backend == "CoreAudio" {
+        out.push_str(&format!("coreaudio devices: {}\n", report.devices.len()));
+    } else {
+        out.push_str(&format!("audio devices: {}\n", report.devices.len()));
+    }
     for device in &report.devices {
         let mut flags: Vec<&str> = Vec::new();
         if device.matched_openterface {

@@ -14,6 +14,7 @@
 ## 文档
 
 - [计划方案](docs/Openterface_Rust_Plan.md)
+- [Windows 同代码支持计划方案](docs/Windows_Support_Plan.md)
 - [平台实测笔记（Phase 0 / Phase 1 / Phase 2 / Phase 3 / Phase 4 / Phase 5 / Phase 6）](docs/platform-notes.md)
 
 ## 快速开始（三平台阶段诊断，当前 macOS 后端最完整）
@@ -54,6 +55,26 @@ open target/Openterface.app --args --preview --log /tmp/op_preview.log
 # 运行中拔插 USB/HDMI 由统一 1s 热插拔轮询 + 去抖自动重连并恢复视频/音频/控制
 # 多设备限制：按匹配设备列表 + AVFoundation 摄像头选择，未实现完整 Windows 端口链/多户唯一配对
 ```
+
+## Windows 开发与测试环境
+
+Windows 原生后端按 [Windows 支持计划](docs/Windows_Support_Plan.md) 分阶段补齐（当前 W0–W4：原生枚举 + HID/串口 + Media Foundation 视频 + WASAPI 音频 + `--preview` egui UI；打包 CI 与真机矩阵待 W5/W6）。Windows 与 macOS 共用 `openterface-video::default_preferences()`，优先协商 1080p60/50（MJPEG → YUY2 → NV12 → BGRA），不支持时回退 30fps。本地构建需要 Rust 1.100.1（`rust-toolchain.toml`）、C 编译器（MSYS2 gcc 或 MSVC）与 libclang（bindgen）。Git Bash 示例：
+
+```sh
+git submodule update --init --recursive
+export PATH="$USERPROFILE/.cargo/bin:/c/msys64/mingw64/bin:/c/msys64/mingw64/opt/llvm-21/bin:$PATH"
+export LIBCLANG_PATH='C:\msys64\mingw64\opt\llvm-21\bin'
+
+cargo build --workspace --all-targets
+cargo test --workspace
+cargo run -p openterface-app -- --probe
+cargo run -p openterface-app -- --hardware
+cargo run -p openterface-app -- --video --frames 30
+cargo run -p openterface-app -- --audio --duration-ms 1500
+cargo run -p openterface-app -- --preview
+```
+
+CI：`.github/workflows/package-windows.yml`（windows-latest，fmt/clippy/test/release 并产出 portable zip）。
 
 ## 状态
 

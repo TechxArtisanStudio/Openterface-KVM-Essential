@@ -58,15 +58,29 @@ impl std::fmt::Display for VideoFormat {
     }
 }
 
-/// Negotiation priority list from the plan: MJPEG 1080p30 first, then 720p30,
-/// then YUY2 and NV12 fallbacks.
+/// Negotiation priority list shared by all platforms: 60/50 fps variants come
+/// first for smooth pointer motion (KVM-GO HDMI input is typically 1080p60),
+/// then 30 fps; MJPEG is preferred per tier for lower USB bandwidth, with
+/// YUY2/NV12/BGRA fallbacks.
 pub fn default_preferences() -> Vec<VideoFormat> {
     vec![
+        VideoFormat::new(1920, 1080, 60_000, PixelFormat::Mjpeg),
+        VideoFormat::new(1920, 1080, 50_000, PixelFormat::Mjpeg),
         VideoFormat::new(1920, 1080, 30_000, PixelFormat::Mjpeg),
+        VideoFormat::new(1280, 720, 60_000, PixelFormat::Mjpeg),
+        VideoFormat::new(1280, 720, 50_000, PixelFormat::Mjpeg),
         VideoFormat::new(1280, 720, 30_000, PixelFormat::Mjpeg),
+        VideoFormat::new(1920, 1080, 60_000, PixelFormat::Yuy2),
+        VideoFormat::new(1920, 1080, 50_000, PixelFormat::Yuy2),
         VideoFormat::new(1920, 1080, 30_000, PixelFormat::Yuy2),
+        VideoFormat::new(1280, 720, 60_000, PixelFormat::Yuy2),
+        VideoFormat::new(1280, 720, 50_000, PixelFormat::Yuy2),
         VideoFormat::new(1280, 720, 30_000, PixelFormat::Yuy2),
+        VideoFormat::new(1920, 1080, 60_000, PixelFormat::Nv12),
+        VideoFormat::new(1920, 1080, 50_000, PixelFormat::Nv12),
         VideoFormat::new(1920, 1080, 30_000, PixelFormat::Nv12),
+        VideoFormat::new(1920, 1080, 60_000, PixelFormat::Bgra),
+        VideoFormat::new(1920, 1080, 50_000, PixelFormat::Bgra),
         VideoFormat::new(1920, 1080, 30_000, PixelFormat::Bgra),
     ]
 }
@@ -216,6 +230,16 @@ mod tests {
         assert_eq!(
             negotiate_format(&available, &preferences),
             Some(nv12(1920, 1080))
+        );
+
+        // 60 fps wins over 30 fps when the camera advertises both.
+        let available = vec![
+            VideoFormat::new(1920, 1080, 30_000, PixelFormat::Mjpeg),
+            VideoFormat::new(1920, 1080, 60_000, PixelFormat::Mjpeg),
+        ];
+        assert_eq!(
+            negotiate_format(&available, &preferences),
+            Some(VideoFormat::new(1920, 1080, 60_000, PixelFormat::Mjpeg))
         );
 
         // Odd formats not in the preference list are rejected.

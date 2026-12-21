@@ -1,0 +1,82 @@
+name: Windows CI and portable zip
+
+# Builds and tests the Windows port (MSVC toolchain) and uploads an unsigned
+# portable zip containing the release binary and README.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Build, test and package (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+
+      - name: Configure libclang (bindgen)
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "$env:ProgramFiles\LLVM\bin",
+            "C:\Program Files (x86)\LLVM\bin",
+            "C:\msys64\mingw64\opt\llvm-21\bin"
+          )
+          foreach ($path in $candidates) {
+            if (Test-Path (Join-Path $path "libclang.dll")) {
+              "LIBCLANG_PATH=$path" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              Write-Host "Using libclang from $path"
+              break
+            }
+          }
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build release
+        run: cargo build --release -p openterface-app
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item README.md dist/README.md
+          Copy-Item target/release/openterface.exe dist/openterface.exe
+          Compress-Archive -Path dist/openterface.exe, dist/README.md -DestinationPath dist/Openterface-windows-x64.zip -Force
+          Get-ChildItem dist
+
+      - name: Upload portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Openterface-windows-x64-unsigned-zip
+          path: dist/Openterface-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14

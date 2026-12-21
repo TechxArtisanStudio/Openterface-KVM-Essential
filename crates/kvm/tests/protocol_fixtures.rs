@@ -14,7 +14,7 @@ use openterface_core::stream::StreamParser;
 use openterface_core::{
     register_backends, CoreError, DeviceInfo, SerialTransport, Status, UsbMode,
 };
-use openterface_kvm::serial::{build_set_para_cfg, ChipInfo, SerialSession};
+use openterface_kvm::serial::{build_set_para_cfg, ChipInfo, SerialError, SerialSession};
 use openterface_kvm::serial::{CMD_GET_INFO, CMD_GET_PARA_CFG, CMD_RESET};
 use serde_json::Value;
 
@@ -306,6 +306,7 @@ fn serial_session_drives_protocol_fixture_requests() {
 
     let device = serial_device(0x1A86, 0x7523, 9600);
     let mut session = SerialSession::open(&device).expect("open session");
+    assert_eq!(session.baudrate(), 115200);
     assert_eq!(
         session.info(),
         Some(ChipInfo {
@@ -314,22 +315,22 @@ fn serial_session_drives_protocol_fixture_requests() {
             indicators: 0x07,
         })
     );
-    assert_eq!(session.usb_mode().expect("query host"), UsbMode::Host);
+    // CH9329 does not use serial 0x17 (Core capability: only CH32V208).
     assert_eq!(
-        session
-            .set_usb_mode(UsbMode::Target)
-            .expect("switch target"),
-        UsbMode::Target
+        session.usb_mode(),
+        Err(SerialError::Unsupported(
+            "serial USB switch requires CH32V208".into()
+        ))
     );
-    assert_eq!(session.usb_mode().expect("query target"), UsbMode::Target);
 
     let writes = state.lock().unwrap().writes.clone();
-    assert_eq!(writes.len(), 5);
+    assert_eq!(writes.len(), 6);
     assert_eq!(writes[0], requests["get_para_cfg"]);
     assert_eq!(writes[1], requests["get_info"]);
-    assert_eq!(writes[2], requests["usb_switch_query"]);
-    assert_eq!(writes[3], requests["usb_switch_target"]);
-    assert_eq!(writes[4], requests["usb_switch_query"]);
+    assert_eq!(writes[2], requests["set_para_cfg_115200_mode_02"]);
+    assert_eq!(writes[3], requests["reset"]);
+    assert_eq!(writes[4], requests["get_para_cfg"]);
+    assert_eq!(writes[5], requests["get_info"]);
 
     // The fixture response stream also parses cleanly through StreamParser.
     let mut combined = Vec::new();

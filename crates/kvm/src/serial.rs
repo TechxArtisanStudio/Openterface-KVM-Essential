@@ -30,16 +30,32 @@ pub const CMD_RESET: [u8; 6] = [0x57, 0xAB, 0x00, 0x0F, 0x00, 0x11];
 const RESP_GET_INFO: u8 = 0x81;
 const RESP_GET_PARA_CFG: u8 = 0x88;
 const RESP_SET_PARA_CFG: u8 = 0x89;
-const RESP_RESET: u8 = 0x8F;
 const RESP_USB_SWITCH: u8 = 0x97;
 
 const BAUDRATE_LOW: u32 = 9600;
 const BAUDRATE_HIGH: u32 = 115200;
+/// CH9329 low-speed UART rate (factory default).
+pub const CH9329_BAUDRATE_LOW: u32 = BAUDRATE_LOW;
+/// CH9329 high-speed UART rate.
+pub const CH9329_BAUDRATE_HIGH: u32 = BAUDRATE_HIGH;
+/// Preferred CH9329 operating rate: 9600 saturates under continuous mouse
+/// traffic (each report is 13-14 bytes), while 115200 has ample headroom.
+pub const CH9329_PREFERRED_BAUDRATE: u32 = CH9329_BAUDRATE_HIGH;
 /// CH32V208 CH9329-compatible link baudrate (fixed).
 pub const CH32V208_BAUDRATE: u32 = BAUDRATE_HIGH;
+/// CH9329 keyboard+mouse operating mode used by `SET_PARA_CFG`.
+const CH9329_OPERATING_MODE: u8 = 0x02;
+/// Some firmware reports mode with bit 7 set (e.g. 0x82); compare low bits.
+const CH9329_MODE_MASK: u8 = 0x7F;
 
 const USB_SWITCH_RESPONSE_SIZE: usize = 7;
 const SET_PARA_CFG_FLASH_DELAY: Duration = Duration::from_millis(50);
+/// Let the 6-byte `CMD_RESET` frame leave the UART before closing the port.
+const RESET_TX_SETTLE_DELAY: Duration = Duration::from_millis(20);
+const SET_PARA_ATTEMPTS: usize = 2;
+const REOPEN_ATTEMPTS: usize = 10;
+const REOPEN_RETRY_DELAY: Duration = Duration::from_millis(80);
+const RESTORE_ATTEMPTS: usize = 4;
 
 const SET_PARA_CFG_PREFIX_9600: [u8; 12] = [
     0x57, 0xAB, 0x00, 0x09, 0x32, 0x00, 0x80, 0x00, 0x00, 0x00, 0x25, 0x80,
@@ -137,14 +153,26 @@ impl SerialSession {
     ///
     /// - CH32V208: opens at the fixed 115200 baudrate (platform open performs
     ///   the firmware probe/reset recovery).
-    /// - CH9329 (and unknown serial chips): probes 9600/115200 starting from
-    ///   the device hint with `GET_PARA_CFG`, then opens at the responsive
-    ///   rate.
+    /// - CH9329: probes 9600/115200, verifies the reported mode/baudrate, and
+    ///   configures the preferred 115200 baudrate when needed.
+    /// - Unknown serial chips: probes 9600/115200 without reconfiguration.
     pub fn open(device: &DeviceInfo) -> Result<Self, SerialError> {
+        Self::open_with_ch9329_preference(device, CH9329_PREFERRED_BAUDRATE)
+    }
+
+    /// Like [`SerialSession::open`], but lets the caller choose the CH9329
+    /// operating baudrate (9600 or 115200). Invalid values fall back to
+    /// [`CH9329_PREFERRED_BAUDRATE`]; CH32V208 ignores the preference.
+    pub fn open_with_ch9329_preference(
+        device: &DeviceInfo,
+        preferred_baudrate: u32,
+    ) -> Result<Self, SerialError> {
         let chip = SerialChipKind::from_vid_pid(device.vendor_id(), device.product_id());
         match chip {
             SerialChipKind::Ch32v208 => Self::open_ch32v208(device),
-            SerialChipKind::Ch9329 | SerialChipKind::Unknown => Self::open_ch9329(device, chip),
+            SerialChipKind::Ch9329 | SerialChipKind::Unknown => {
+                Self::open_ch9329(device, chip, preferred_baudrate)
+            }
         }
     }
 
@@ -167,16 +195,18 @@ impl SerialSession {
         Ok(session)
     }
 
-    fn open_ch9329(device: &DeviceInfo, chip: SerialChipKind) -> Result<Self, SerialError> {
+    fn open_ch9329(
+        device: &DeviceInfo,
+        chip: SerialChipKind,
+        preferred_baudrate: u32,
+    ) -> Result<Self, SerialError> {
         let candidates = ch9329_probe_candidates(device);
         let mut last_error: Option<SerialError> = None;
         for baudrate in candidates {
-            let mut candidate_device = device.clone();
-            candidate_device.set_default_baudrate(baudrate);
-            let mut transport = match SerialTransport::init_serial(&candidate_device) {
+            let transport = match Self::open_transport(device, baudrate) {
                 Ok(transport) => transport,
                 Err(error) => {
-                    let error = SerialError::from(error);
+                    // Busy/permission/not-found cannot be fixed by another baudrate.
                     if is_port_level_error(&error) {
                         return Err(error);
                     }
@@ -184,17 +214,8 @@ impl SerialSession {
                     continue;
                 }
             };
-            if let Err(error) = transport.open() {
-                let error = SerialError::from(error);
-                // Busy/permission/not-found cannot be fixed by another baudrate.
-                if is_port_level_error(&error) {
-                    return Err(error);
-                }
-                last_error = Some(error);
-                continue;
-            }
             let mut session = Self {
-                device: candidate_device,
+                device: with_baudrate(device, baudrate),
                 chip,
                 baudrate,
                 transport: Some(transport),
@@ -202,11 +223,24 @@ impl SerialSession {
                 info: None,
             };
             match session.query_para_config() {
-                Ok(_config) => {
+                Ok(config) => {
                     // Confirm the link with GET_INFO before accepting this rate.
                     match session.get_info() {
                         Ok(info) => {
                             session.info = Some(info);
+                            if chip == SerialChipKind::Ch9329 {
+                                if let Err(error) =
+                                    session.apply_ch9329_config(config, preferred_baudrate)
+                                {
+                                    // If the session could not be restored after a failed
+                                    // reconfiguration, surface the error; otherwise keep
+                                    // running at the responsive rate.
+                                    if !session.is_open() {
+                                        last_error = Some(error);
+                                        continue;
+                                    }
+                                }
+                            }
                             return Ok(session);
                         }
                         Err(error) => {
@@ -222,6 +256,149 @@ impl SerialSession {
             // Dropping `session` closes the transport before trying the next rate.
         }
         Err(last_error.unwrap_or(SerialError::Timeout))
+    }
+
+    fn open_transport(device: &DeviceInfo, baudrate: u32) -> Result<SerialTransport, SerialError> {
+        let candidate_device = with_baudrate(device, baudrate);
+        let mut transport =
+            SerialTransport::init_serial(&candidate_device).map_err(SerialError::from)?;
+        transport.open().map_err(SerialError::from)?;
+        Ok(transport)
+    }
+
+    /// Open a fresh transport at `baudrate` and verify both `GET_PARA_CFG`
+    /// and `GET_INFO` replies.
+    fn probe_at(
+        device: &DeviceInfo,
+        chip: SerialChipKind,
+        baudrate: u32,
+    ) -> Result<(Self, ParamConfig), SerialError> {
+        let transport = Self::open_transport(device, baudrate)?;
+        let mut session = Self {
+            device: with_baudrate(device, baudrate),
+            chip,
+            baudrate,
+            transport: Some(transport),
+            parser: StreamParser::new(),
+            info: None,
+        };
+        let config = session.query_para_config()?;
+        let info = session.get_info()?;
+        session.info = Some(info);
+        Ok((session, config))
+    }
+
+    /// Configure CH9329 to the requested baudrate and keyboard+mouse mode
+    /// when the device is on another rate or reports a non-standard mode byte.
+    /// Failure keeps the original working session alive when possible.
+    fn apply_ch9329_config(
+        &mut self,
+        config: ParamConfig,
+        preferred_baudrate: u32,
+    ) -> Result<(), SerialError> {
+        let target = if preferred_baudrate == BAUDRATE_LOW || preferred_baudrate == BAUDRATE_HIGH {
+            preferred_baudrate
+        } else {
+            CH9329_PREFERRED_BAUDRATE
+        };
+        let baud_ok = self.baudrate == target && config.baudrate == target;
+        let mode_ok = (config.mode & CH9329_MODE_MASK) == CH9329_OPERATING_MODE;
+        if baud_ok && mode_ok {
+            return Ok(());
+        }
+        self.reconfigure_baudrate(target, CH9329_OPERATING_MODE)
+    }
+
+    /// Apply `SET_PARA_CFG` + flash delay + `CMD_RESET`, then reopen at the
+    /// requested rate and verify the reported configuration. If the new rate
+    /// cannot be verified, restore the previous working rate when possible.
+    fn reconfigure_baudrate(&mut self, target: u32, mode: u8) -> Result<(), SerialError> {
+        if !self.is_open() {
+            return Err(SerialError::NotOpen);
+        }
+        let previous_baudrate = self.baudrate;
+        let previous_device = self.device.clone();
+
+        let config = build_set_para_cfg(target, mode)?;
+        let mut config_error: Option<SerialError> = None;
+        let mut applied = false;
+        for attempt in 0..SET_PARA_ATTEMPTS {
+            if attempt > 0 {
+                self.parser = StreamParser::new();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if let Err(error) = self.write(&config) {
+                config_error = Some(error);
+                continue;
+            }
+            match self.wait_for_cmd(RESP_SET_PARA_CFG) {
+                Ok(Some(reply)) => match check_command_status(&reply) {
+                    Ok(()) => {
+                        applied = true;
+                        break;
+                    }
+                    Err(error) => config_error = Some(error),
+                },
+                Ok(None) => config_error = Some(SerialError::Timeout),
+                Err(error) => config_error = Some(error),
+            }
+        }
+        if !applied {
+            // Nothing was reset; the existing link is still usable at the old rate.
+            return Err(config_error.unwrap_or(SerialError::Timeout));
+        }
+
+        // Let the chip finish its flash write before asking it to reset.
+        std::thread::sleep(SET_PARA_CFG_FLASH_DELAY);
+        self.write(&CMD_RESET)?;
+        // The reset reply may be cut off by the reboot itself; the reopen probe
+        // below is the authoritative confirmation.
+        std::thread::sleep(RESET_TX_SETTLE_DELAY);
+        self.close_transport_only();
+
+        let mut target_error: Option<SerialError> = None;
+        for attempt in 0..REOPEN_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(REOPEN_RETRY_DELAY);
+            }
+            match Self::probe_at(&previous_device, self.chip, target) {
+                Ok((session, config))
+                    if config.baudrate == target && (config.mode & CH9329_MODE_MASK) == mode =>
+                {
+                    *self = session;
+                    return Ok(());
+                }
+                Ok((_session, config)) => {
+                    target_error = Some(SerialError::Protocol(format!(
+                        "device reports baudrate {} mode 0x{:02x} after switching to {target} mode 0x{mode:02x}",
+                        config.baudrate, config.mode
+                    )));
+                }
+                Err(error) => target_error = Some(error),
+            }
+        }
+
+        // New configuration did not come up; try to recover the previous link.
+        for attempt in 0..RESTORE_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(REOPEN_RETRY_DELAY);
+            }
+            if let Ok((session, _config)) =
+                Self::probe_at(&previous_device, self.chip, previous_baudrate)
+            {
+                *self = session;
+                return Err(target_error.unwrap_or(SerialError::Timeout));
+            }
+        }
+        self.close_transport_only();
+        Err(target_error.unwrap_or(SerialError::Timeout))
+    }
+
+    fn close_transport_only(&mut self) {
+        if let Some(mut transport) = self.transport.take() {
+            let _ = transport.close();
+        }
+        self.parser = StreamParser::new();
     }
 
     pub fn chip(&self) -> SerialChipKind {
@@ -404,41 +581,7 @@ impl SerialSession {
         if target == self.baudrate {
             return Ok(());
         }
-        if !self.is_open() {
-            return Err(SerialError::NotOpen);
-        }
-
-        let config = build_set_para_cfg(target, 0x02)?;
-        self.write(&config)?;
-        let reply = self
-            .wait_for_cmd(RESP_SET_PARA_CFG)?
-            .ok_or(SerialError::Timeout)?;
-        check_command_status(&reply)?;
-
-        // Let the chip finish its flash write before asking it to reset.
-        std::thread::sleep(SET_PARA_CFG_FLASH_DELAY);
-        self.write(&CMD_RESET)?;
-        let reply = self.wait_for_cmd(RESP_RESET)?.ok_or(SerialError::Timeout)?;
-        check_command_status(&reply)?;
-
-        self.close()?;
-        let mut next_device = self.device.clone();
-        next_device.set_default_baudrate(target);
-        let mut transport = SerialTransport::init_serial(&next_device)?;
-        transport.open()?;
-        self.device = next_device;
-        self.baudrate = target;
-        self.transport = Some(transport);
-        self.parser = StreamParser::new();
-
-        let verified = self.query_para_config()?;
-        if verified.baudrate != target {
-            return Err(SerialError::Protocol(format!(
-                "device reports baudrate {} after switching to {target}",
-                verified.baudrate
-            )));
-        }
-        Ok(())
+        self.reconfigure_baudrate(target, CH9329_OPERATING_MODE)
     }
 
     /// Query the current USB role through the `0x17` command (CH32V208).
@@ -461,6 +604,11 @@ impl SerialSession {
     }
 
     fn usb_switch(&mut self, request_type: u8) -> Result<UsbMode, SerialError> {
+        if self.chip != SerialChipKind::Ch32v208 {
+            return Err(SerialError::Unsupported(
+                "serial USB switch requires CH32V208".into(),
+            ));
+        }
         let packet = build_usb_switch_packet(request_type)?;
         self.write(&packet)?;
         let frame = self
@@ -487,6 +635,12 @@ fn is_port_level_error(error: &SerialError) -> bool {
 
 fn is_probe_retryable(error: &SerialError) -> bool {
     matches!(error, SerialError::Timeout | SerialError::Protocol(_))
+}
+
+fn with_baudrate(device: &DeviceInfo, baudrate: u32) -> DeviceInfo {
+    let mut next = device.clone();
+    next.set_default_baudrate(baudrate);
+    next
 }
 
 /// Baudrate probe order for CH9329-compatible chips: device hint if it is a

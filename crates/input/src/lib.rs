@@ -15,11 +15,14 @@
 //!   and relative motion to complete [`InputPacket`]s for the serial link
 //! - [`MediaState`] / [`AppleFnState`]: media bitmap and Apple function-row
 //!   packets
+//! - [`PasteJob`]: Host Paste queue that types clipboard text as keyboard HID
+//!   reports with hold/gap timing
 
 pub mod capture;
 pub mod keymap;
 pub mod media;
 pub mod mouse;
+pub mod paste;
 pub mod physical;
 pub mod router;
 
@@ -36,5 +39,6 @@ pub use mouse::{
     map_absolute_to_range, MouseButton, MouseState, RelativeMotion, Viewport, ABS_MAX,
     DEFAULT_MAX_REL_PACKETS, REL_STEP,
 };
+pub use paste::{PasteJob, PasteProgress, PASTE_KEY_GAP, PASTE_KEY_HOLD};
 pub use physical::{hid_usage, is_modifier, modifier_bit, PhysicalKey, MODIFIER_KEYS};
 pub use router::{InputPacket, InputRouter, InputStats, ModifierSnapshot};

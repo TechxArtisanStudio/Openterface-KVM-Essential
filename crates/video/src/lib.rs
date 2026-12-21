@@ -2,7 +2,7 @@
 //! source abstraction.
 //!
 //! Host-independent core:
-//! - format negotiation decision table (MJPEG 1080p30 → 720p30 → YUY2 → NV12)
+//! - format negotiation decision table (60/50/30 fps MJPEG → YUY2 → NV12 → BGRA, shared by macOS/Windows)
 //! - [`LatestFrameSlot`] keeping only the newest frame (drop old frames)
 //! - [`VideoSource`] trait and a scriptable [`FakeVideoSource`] for tests
 //! - pixel conversion ([`convert_frame`]) and MJPEG decoding ([`decode_mjpeg`])
@@ -17,6 +17,9 @@ pub mod convert;
 pub mod decode;
 pub mod format;
 pub mod layout;
+#[cfg(target_os = "windows")]
+pub mod mf;
+pub mod mf_format;
 pub mod pipeline;
 pub mod slot;
 pub mod source;
@@ -37,11 +40,23 @@ pub use format::{
     VideoError, VideoFormat,
 };
 pub use layout::{letterbox, Rect};
+pub use mf_format::{
+    fps_milli_from_ratio, frame_rate_parts, frame_size_parts, media_type_matches,
+    normalize_formats, parse_mf_video_format, pixel_format_for_subtype, repack_bgra, repack_nv12,
+    repack_yuy2, subtype_for_pixel_format, SUBTYPE_ARGB32, SUBTYPE_MJPG, SUBTYPE_NV12,
+    SUBTYPE_RGB32, SUBTYPE_YUY2,
+};
 pub use pipeline::{
     CapturePipeline, PipelineOptions, PipelineStats, PipelineStatus, SharedFrameSlot,
 };
 pub use slot::{LatestFrameSlot, SlotStats};
 pub use source::{FakeVideoSource, VideoSource};
+
+#[cfg(target_os = "windows")]
+pub use mf::{
+    list_formats as list_mf_formats, list_mf_devices, map_hresult as map_mf_hresult,
+    set_log_path as set_mf_log_path, MfDeviceInfo, MfVideoSource,
+};
 
 #[cfg(target_os = "macos")]
 pub use avf::{

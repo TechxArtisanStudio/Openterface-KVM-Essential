@@ -165,10 +165,21 @@ mod imp {
     use super::UsbDevice;
     use crate::usb_parse::parse_windows_pnp_json;
 
-    pub const BACKEND_NAME: &str = "powershell-cim";
+    pub const BACKEND_NAME: &str = "setupapi";
 
     pub fn enumerate() -> Vec<UsbDevice> {
-        let script = "Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPDeviceID -like 'USB\\VID_*' } | Select-Object Name,PNPDeviceID,Manufacturer | ConvertTo-Json -Compress";
+        // SetupAPI returns whole USB device nodes in the millisecond range and
+        // avoids the PowerShell code-page/localisation pitfalls. Fall back to
+        // CIM only when SetupAPI yields nothing (unusual/driverless hosts).
+        let native = crate::windows::enumerate_usb_devices();
+        if !native.is_empty() {
+            return native;
+        }
+        enumerate_cim_fallback()
+    }
+
+    fn enumerate_cim_fallback() -> Vec<UsbDevice> {
+        let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPDeviceID -like 'USB\\VID_*' } | Select-Object Name,PNPDeviceID,Manufacturer | ConvertTo-Json -Compress";
         let output = match Command::new("powershell")
             .args(["-NoProfile", "-Command", script])
             .output()

@@ -1,8 +1,8 @@
-//! `--hardware` real-device diagnostics (macOS Phase 1 backend).
+//! `--hardware` real-device diagnostics (Phase 1 HID/serial backends).
 //!
 //! The flow mirrors what the future host app will do:
 //! 1. enumerate USB + HID, build a KVM-GO video `DeviceInfo` (`ms2130s-video`);
-//! 2. open an IOKit HID session, detect the chip, read MS2130S registers;
+//! 2. open a HID feature-report session, detect the chip, read MS2130S registers;
 //! 3. poll HDMI input status and query the USB role via the MS21xx provider;
 //! 4. open the CDC-ACM serial port, query USB role via CH32V208 `0x17`;
 //! 5. open a `kvm::serial::SerialSession`, probe chip/baudrate, `GET_INFO`,
@@ -20,19 +20,25 @@ use openterface_core::{
     UsbMode, UsbModeEndpoint, VideoChipController, VideoChipKind, VideoStatusPoller,
 };
 use openterface_kvm::serial::SerialSession;
-use openterface_platform::macos::{self, MacHidDevice};
 use openterface_platform::{
-    enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb, identify,
-    match_devices, Generation, HidInterface, MatchedDevice, UsbDevice,
+    default_serial_port, enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports,
+    enumerate_usb, find_hid_interface, identify, match_devices, Generation, HidInterface,
+    MatchedDevice, UsbDevice,
 };
 use serde::Serialize;
 
+#[cfg(target_os = "macos")]
 const HID_LABEL: &str = "iokit";
+#[cfg(target_os = "macos")]
 const SERIAL_LABEL: &str = "posix";
+#[cfg(target_os = "windows")]
+const HID_LABEL: &str = "win32";
+#[cfg(target_os = "windows")]
+const SERIAL_LABEL: &str = "win32";
 
 #[derive(Debug, Clone, Default)]
 pub struct HardwareOptions {
-    /// Override serial callout device; defaults to the first `/dev/cu.usbmodem*`.
+    /// Override serial device; defaults to the matched serial port (`/dev/cu.*` or `COMx`).
     pub serial_path: Option<String>,
 }
 
@@ -89,12 +95,12 @@ pub struct HidDeviceView {
     pub transport: String,
 }
 
-impl From<&MacHidDevice> for HidDeviceView {
-    fn from(device: &MacHidDevice) -> Self {
+impl From<&HidInterface> for HidDeviceView {
+    fn from(device: &HidInterface) -> Self {
         Self {
-            id: device.id_string(),
-            locator: device.locator(),
-            location_id: format!("{:08x}", device.location_id),
+            id: format!("{:04x}:{:04x}", device.vendor_id, device.product_id),
+            locator: device.path.clone(),
+            location_id: format!("{:08x}", device.location),
             usage_page: format!("{:04x}", device.usage_page),
             usage: format!("{:04x}", device.usage),
             product: device.product.clone(),
@@ -312,7 +318,7 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
         }
     }
 
-    let hid_devices = macos::enumerate_hid_devices();
+    let hid_devices = enumerate_hid_interfaces();
     let video_ids = report
         .video_node
         .as_ref()
@@ -321,9 +327,9 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
         .iter()
         .filter(|device| {
             matches!(device.vendor_id, 0x345F | 0x534D | 0x1A86)
-                || video_ids
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == device.id_string())
+                || video_ids.as_ref().is_some_and(|(id, _)| {
+                    *id == format!("{:04x}:{:04x}", device.vendor_id, device.product_id)
+                })
         })
         .map(HidDeviceView::from)
         .collect();
@@ -337,29 +343,26 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
     );
 
     // ── HID / video chip path ────────────────────────────────────────────
-    let selected_hid = video_match
-        .and_then(|device| device.hid_path.as_deref())
-        .and_then(|path| hid_devices.iter().find(|device| device.locator() == path))
+    let matched_hid_path = video_match.and_then(|device| device.hid_path.as_deref());
+    let selected_hid = matched_hid_path
+        .and_then(|path| hid_devices.iter().find(|device| device.path == path))
         .or_else(|| {
             report.video_node.as_ref().and_then(|node| {
                 let vid = u16::from_str_radix(&node.id[..4], 16).ok()?;
                 let pid = u16::from_str_radix(&node.id[5..9], 16).ok()?;
-                macos::find_hid_device(&hid_devices, vid, pid, "")
+                find_hid_interface(&hid_devices, vid, pid, "")
             })
         });
     if let Some(hid) = selected_hid {
         recorder.pass(
             "hid.select",
             format!(
-                "{} usage_page={:04x} usage={:04x} locator={}",
-                hid.id_string(),
-                hid.usage_page,
-                hid.usage,
-                hid.locator()
+                "{:04x}:{:04x} usage_page={:04x} usage={:04x} locator={}",
+                hid.vendor_id, hid.product_id, hid.usage_page, hid.usage, hid.path
             ),
         );
     } else {
-        recorder.fail("hid.select", "no IOKit HID interface for video node");
+        recorder.fail("hid.select", "no HID interface for video node");
     }
 
     match video_match.and_then(|device| {
@@ -377,7 +380,7 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
             }
             if hid_info.hid_path().is_empty() {
                 if let Some(hid) = selected_hid {
-                    hid_info.set_hid_path(&hid.locator());
+                    hid_info.set_hid_path(&hid.path);
                 }
             }
             recorder.pass(
@@ -404,11 +407,14 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
         .serial_path
         .clone()
         .or_else(|| serial_match.and_then(|device| device.serial_path.clone()))
-        .or_else(macos::default_serial_port);
+        .or_else(default_serial_port);
     report.serial_port = port.clone();
     match &port {
         Some(path) => recorder.pass("serial.port", path),
-        None => recorder.fail("serial.port", "no /dev/cu.usbmodem* callout device"),
+        None => recorder.fail(
+            "serial.port",
+            "no serial port found (macOS /dev/cu.usbmodem* or Windows COM)",
+        ),
     }
 
     match (port.as_deref(), serial_match) {
@@ -500,7 +506,7 @@ fn run_hid_checks(hid_info: &DeviceInfo, report: &mut HardwareReport, recorder: 
         }
     };
     match session.open() {
-        Ok(()) => recorder.pass("hid.open", "IOHIDDeviceOpen succeeded"),
+        Ok(()) => recorder.pass("hid.open", "HID feature-report session opened"),
         Err(error) => {
             recorder.fail("hid.open", error.to_string());
             // Still dump attempts below for diagnostics.
@@ -791,6 +797,21 @@ fn run_serial_checks(
     report: &mut HardwareReport,
     recorder: &mut Recorder,
 ) {
+    let chip = SerialChipKind::from_vid_pid(serial_info.vendor_id(), serial_info.product_id());
+    if chip != SerialChipKind::Ch32v208 {
+        // Legacy CH9329 switches USB role via MS21xx register + DTR pulse; the
+        // serial 0x17 command is CH32V208-only and would desync the parser.
+        recorder.pass(
+            "serial.usb_switch_query",
+            "skipped: legacy CH9329 uses MS21xx register + DTR switch",
+        );
+        recorder.pass(
+            "serial.usb_mode",
+            "skipped: legacy CH9329 has no serial USB role command",
+        );
+        run_serial_session_checks(serial_info, report, recorder);
+        return;
+    }
     let mut transport = match SerialTransport::init_serial(serial_info) {
         Ok(transport) => {
             recorder.pass("serial.transport_init", "serial transport initialized");
@@ -942,12 +963,19 @@ fn run_serial_session_checks(
         None => recorder.fail("serial.session_info", "GET_INFO returned no info"),
     }
 
-    match session.usb_mode() {
-        Ok(mode) => {
-            view.usb_mode = Some(mode.label().to_string());
-            recorder.pass("serial.session_usb_mode", mode.label());
+    if session.chip() == SerialChipKind::Ch32v208 {
+        match session.usb_mode() {
+            Ok(mode) => {
+                view.usb_mode = Some(mode.label().to_string());
+                recorder.pass("serial.session_usb_mode", mode.label());
+            }
+            Err(error) => recorder.fail("serial.session_usb_mode", error.to_string()),
         }
-        Err(error) => recorder.fail("serial.session_usb_mode", error.to_string()),
+    } else {
+        recorder.pass(
+            "serial.session_usb_mode",
+            "skipped: legacy CH9329 path uses MS21xx register + DTR pulse",
+        );
     }
 
     // Harmless input write probe: all-zero keyboard report releases every key
