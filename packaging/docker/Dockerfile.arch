@@ -5,8 +5,15 @@
 FROM archlinux:latest
 
 ARG HOST_UID=1000
+# Optional Arch mirror base URL (e.g. https://mirrors.aliyun.com/archlinux)
+# for restricted networks; empty keeps the image's default mirrorlist.
+ARG ARCH_MIRROR=
 
-RUN pacman -Syu --noconfirm \
+RUN if [ -n "${ARCH_MIRROR:-}" ]; then \
+        printf 'Server = %s/%crepo/os/%carch\n' "$ARCH_MIRROR" '$' '$' > /etc/pacman.d/mirrorlist; \
+        cat /etc/pacman.d/mirrorlist; \
+    fi \
+ && pacman -Syu --noconfirm \
  && pacman -S --noconfirm --needed \
       base-devel git sudo clang cargo gcc pkgconf \
       mesa libxcb libx11 libxcursor libxi libxrandr libxkbcommon wayland alsa-lib \

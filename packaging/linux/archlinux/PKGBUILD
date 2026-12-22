@@ -37,6 +37,11 @@ sha256sums=(
     'SKIP'
 )
 install="${pkgname}.install"
+# Arch makepkg's default 'lto' option injects -flto into CFLAGS/CXXFLAGS/
+# LDFLAGS. That turns the cc-built Openterface_Core static library into GCC LTO
+# bytecode, which rustc's ld.lld link step cannot resolve (undefined op_*
+# symbols). Rust's own thin LTO comes from [profile.release] and is unaffected.
+options=('!lto')
 
 build() {
     cd "${pkgname}-${pkgver}"

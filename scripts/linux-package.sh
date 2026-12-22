@@ -13,6 +13,10 @@
 # Environment:
 #   OPENTERFACE_DIST_DIR    override the output directory
 #   OPENTERFACE_SKIP_BUILD  set to 1 to reuse target/release/openterface
+#   OPENTERFACE_APPIMAGETOOL_URL  custom download URL for appimagetool (tried
+#                           before the official GitHub URLs; useful behind mirrors)
+#   OPENTERFACE_APPIMAGE_RUNTIME_URL  custom download URL for the AppImage
+#                           type2 runtime (runtime-<arch>)
 #
 # Requirements: Rust toolchain from rust-toolchain.toml, dpkg-deb (dpkg-dev),
 # rpmbuild (rpm), mksquashfs (squashfs-tools) and curl for appimagetool.
@@ -145,24 +149,56 @@ build_rpm() {
     echo "    -> $out"
 }
 
+download() {
+    local url="$1" dest="$2"
+    echo "    downloading $url"
+    rm -f "$dest.part"
+    if curl -fsSL --connect-timeout 15 --max-time 600 --retry 2 --retry-delay 2 \
+        -o "$dest.part" "$url" && [ -s "$dest.part" ]; then
+        mv -f "$dest.part" "$dest"
+        return 0
+    fi
+    rm -f "$dest.part"
+    return 1
+}
+
 fetch_appimagetool() {
     local tool="$1"
     if [ -x "$tool" ]; then
         return 0
     fi
 
+    local urls=()
+    if [ -n "${OPENTERFACE_APPIMAGETOOL_URL:-}" ]; then
+        urls+=("$OPENTERFACE_APPIMAGETOOL_URL")
+    fi
+    urls+=(
+        "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage"
+        "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage"
+    )
+
     local url
-    for url in \
-        "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage" \
-        "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage"; do
-        echo "    downloading $url"
-        if curl -fsSL --retry 3 --retry-delay 2 -o "$tool" "$url"; then
+    for url in "${urls[@]}"; do
+        if download "$url" "$tool"; then
             chmod +x "$tool"
             return 0
         fi
     done
-    echo "failed to download appimagetool" >&2
+    echo "failed to download appimagetool (set OPENTERFACE_APPIMAGETOOL_URL to a reachable mirror)" >&2
     return 1
+}
+
+fetch_appimage_runtime() {
+    local runtime="$1"
+    if [ -s "$runtime" ]; then
+        return 0
+    fi
+    local url="${OPENTERFACE_APPIMAGE_RUNTIME_URL:-https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${APPIMAGE_ARCH}}"
+    download "$url" "$runtime" || {
+        echo "failed to download AppImage runtime (set OPENTERFACE_APPIMAGE_RUNTIME_URL to a reachable mirror)" >&2
+        return 1
+    }
+    chmod +x "$runtime"
 }
 
 build_appimage() {
@@ -178,6 +214,8 @@ build_appimage() {
 
     local tool="$WORK_DIR/appimagetool-${APPIMAGE_ARCH}.AppImage"
     fetch_appimagetool "$tool"
+    local runtime="$WORK_DIR/runtime-${APPIMAGE_ARCH}"
+    fetch_appimage_runtime "$runtime"
 
     local out="$DIST_DIR/Openterface-${VERSION}-linux-${APPIMAGE_ARCH}.AppImage"
     rm -f "$out"
@@ -186,10 +224,10 @@ build_appimage() {
     rm -rf "$WORK_DIR/squashfs-root"
     if (cd "$WORK_DIR" && "$tool" --appimage-extract >/dev/null 2>&1); then
         ARCH="$APPIMAGE_ARCH" "$WORK_DIR/squashfs-root/AppRun" \
-            --no-appstream "$appdir" "$out"
+            --no-appstream --runtime-file "$runtime" "$appdir" "$out"
     else
         ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$tool" \
-            --no-appstream "$appdir" "$out"
+            --no-appstream --runtime-file "$runtime" "$appdir" "$out"
     fi
     chmod +x "$out"
     echo "    -> $out"

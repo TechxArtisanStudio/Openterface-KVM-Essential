@@ -36,9 +36,9 @@ RPM="$(ls "$DIST_DIR"/openterface-*-1.x86_64.rpm | head -n1)"
 APPIMAGE="$(ls "$DIST_DIR"/Openterface-*-linux-x86_64.AppImage | head -n1)"
 
 dpkg-deb -I "$DEB" >/dev/null
-dpkg-deb -c "$DEB" | grep -q 'usr/bin/openterface'
+dpkg-deb -c "$DEB" | grep -F 'usr/bin/openterface' >/dev/null
 rpm -qip "$RPM" >/dev/null
-rpm -qlp "$RPM" | grep -q '/usr/bin/openterface'
+rpm -qlp "$RPM" | grep -F '/usr/bin/openterface' >/dev/null
 
 # Runtime deps are installed in the image, so `dpkg -i` is sufficient here.
 # The container runs as the unprivileged builder user; sudo is NOPASSWD.

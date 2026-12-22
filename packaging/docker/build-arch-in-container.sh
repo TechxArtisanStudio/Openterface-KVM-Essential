@@ -40,7 +40,7 @@ sudo -H -u builder makepkg -s --noconfirm --skipchecksums
 PKG="$(ls "$BUILD_DIR"/*.pkg.tar.zst | head -n1)"
 echo "==> Smoke testing $PKG"
 pacman -Qip "$PKG" >/dev/null
-pacman -Qlp "$PKG" | grep -q 'usr/bin/openterface'
+pacman -Qlp "$PKG" | grep -F 'usr/bin/openterface' >/dev/null
 
 VERIFY_DIR="$(mktemp -d)"
 trap 'rm -rf "$VERIFY_DIR"' EXIT
