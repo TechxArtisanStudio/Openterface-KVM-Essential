@@ -181,13 +181,14 @@
 - 测试：chord 解析表、坐标钳制与归一化、拖拽插值、类型输入 skipped 统计、按住超时释放、`release_all`。
 - 实现位置：`crates/input/src/command.rs`（chord 解析/键名/坐标/拖拽/`plan_text`）、`router.rs`（`press_chord`/`release_chord`/`pointer_absolute`/`pointer_button_injected`）、`crates/app/src/preview_input.rs`（`HostInput::inject_*`、5 s 自动释放、文本注入）、`crates/app/src/kvm_host.rs`（`KvmHost`：发现轮询/`tick`/状态轮询/视频失败重启/音频淡入/`pump_injection`/最近帧 `latest_frame`+`wait_newer_frame`/`HostStatus`/`inject_*`）、`preview.rs` 与 `preview/screenshot.rs` 迁移到 `host.session`/`host.latest_snapshot`。测试：`input` 72、`app` 114 + CLI 12；mock 串口逐字节验证 `ctrl+c`/`alt+F4`/鼠标点击拖拽，4 布局文本计划与跳过统计（DE `@ä`、FR `éàç€`、JP `¥`、US）；`fmt`/`clippy -D warnings`/`workspace test` 全绿。MCP 专用 `KvmHost::inject_*`/`status` 暂以 `allow(dead_code)` 保留供 Phase 4。
 
-### Phase 3 — MCP 协议核心 crate（`crates/mcp`）
+### Phase 3 — MCP 协议核心 crate（`crates/mcp`） ✅ 已完成（2026-12-22）
 
 - JSON-RPC 2.0 编解码与错误码、单行 framing（容忍半行/多行粘包）、`initialize` 版本协商、`ping`、`notifications/initialized`、`tools/list`、`tools/call` 分发；`KvmController` trait 与内存 fake。
 - 工具 schema 表（§3 的 16 个工具 + 可选 `usb_switch`），参数校验与友好错误；`capture_screen` 文本/图像 content 组装。
 - stdio 传输（读线程 + 串行处理写回）。
 - 验收：纯逻辑 crate 无平台依赖，Linux/Windows/macOS 都能编译测试；`tools/list` 快照稳定。
 - 测试：各协议版本 `initialize` golden；`tools/list` 快照；`tools/call` 成功/未知工具/非法参数/后端错误；解析错误、未知方法、notification 不回包、batch 拒绝、超长行上限；stdio 半包/粘包/EOF。
+- 实现位置：`crates/mcp`（加入 workspace members，纯协议 crate 仅依赖 `serde_json`，无平台/硬件依赖）：`src/jsonrpc.rs`（错误码、`Message`/`RpcError`、`parse_line`、`LineDecoder` 单行 framing）、`src/base64.rs`（RFC 4648 编码/严格解码，图像 content 内联）、`src/controller.rs`（`KvmController` trait、`CaptureRequest`/`ScreenCapture`/`SavedImage`/鼠标键盘请求类型、`ToolError`、`Content`/`ToolResult`、`FakeController` 调用记录）、`src/tools.rs`（17 个工具 schema 与参数校验、`ToolConfig` 白名单/`usb_switch` opt-in、`capture_screen`/`capture_last_image` 图像+元数据 content、控制器错误转 `isError:true`）、`src/protocol.rs`（`McpServer`：3 个协议版本协商与未知回退 `2025-06-18`、`ping`、`notifications/initialized`、未初始化 `-32002`、`tools/list`/`tools/call` 分发）、`src/transport.rs`（`serve`：读线程有界通道 + 调用线程串行解码/处理/写回、超长行/非法 UTF-8/解析错回 JSON-RPC 错误、EOF 刷新尾行；`write_response`）、`src/transport/stdio.rs`（`run_stdio` 绑定 stdin/stdout，stdout 仅协议帧）、`src/lib.rs`、`tests/golden.rs` + `tests/golden/*.json`（`initialize` 3 版本+未知回退、`tools/list` 默认与 `usb_switch`）、`tests/stdio_flow.rs`（11 字节分片下的完整会话流与 framing/协议错误恢复）。测试：`mcp` 37 单元 + 2 golden + 2 流程 = 41；`fmt`/`clippy -D warnings`/`cargo test --workspace` 全绿（`app` 114 + CLI 12 等既有测试无回归）。
 
 ### Phase 4 — Headless MCP 宿主与工具实现（`--mcp-stdio` / `--mcp-http`）
 

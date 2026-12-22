@@ -1,0 +1,482 @@
+{
+  "tools": [
+    {
+      "description": "Return KVM session status: connection state, device/profile, video format and resolution, HDMI status, chip/firmware, serial port, keyboard layout, input counters and last saved screenshot.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "system_status"
+    },
+    {
+      "description": "Capture the current target screen as an image (JPEG by default, PNG optional). Returns base64 image content plus JSON metadata. With fresh=true (default) waits for a new frame after the request; set save=true to also write the screenshot to the configured directory.",
+      "inputSchema": {
+        "properties": {
+          "format": {
+            "default": "jpeg",
+            "enum": [
+              "jpeg",
+              "png"
+            ],
+            "type": "string"
+          },
+          "fresh": {
+            "default": true,
+            "description": "Wait for a frame captured after this request.",
+            "type": "boolean"
+          },
+          "max_width": {
+            "description": "Scale the image down to at most this width (never upscales).",
+            "maximum": 4096,
+            "minimum": 320,
+            "type": "integer"
+          },
+          "quality": {
+            "default": 85,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "region": {
+            "description": "Crop rectangle in source video pixels.",
+            "properties": {
+              "height": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "width": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "x": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "y": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x",
+              "y",
+              "width",
+              "height"
+            ],
+            "type": "object"
+          },
+          "save": {
+            "default": false,
+            "description": "Also save the screenshot to the screenshot directory and report saved_path.",
+            "type": "boolean"
+          },
+          "timeout_ms": {
+            "default": 1500,
+            "maximum": 60000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "capture_screen"
+    },
+    {
+      "description": "Return the most recently saved screenshot file as an image (base64) with its path and dimensions.",
+      "inputSchema": {
+        "properties": {
+          "format": {
+            "description": "Optionally convert the saved image to this format.",
+            "enum": [
+              "jpeg",
+              "png"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "capture_last_image"
+    },
+    {
+      "description": "Move the target pointer to an absolute position. Coordinates default to video pixels (space='pixels'); space='normalized' uses the 0-4096 range of the CH9329 absolute mouse. Out-of-range values are clamped.",
+      "inputSchema": {
+        "properties": {
+          "space": {
+            "default": "pixels",
+            "description": "Coordinate space: 'pixels' (video pixels, default) or 'normalized' (0-4096, Qt compatible).",
+            "enum": [
+              "pixels",
+              "normalized"
+            ],
+            "type": "string"
+          },
+          "x": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
+      "name": "mouse_move_absolute"
+    },
+    {
+      "description": "Move the pointer (when x/y are given), then click the selected mouse button count times with hold and interval timing.",
+      "inputSchema": {
+        "properties": {
+          "button": {
+            "default": "left",
+            "enum": [
+              "left",
+              "right",
+              "middle"
+            ],
+            "type": "string"
+          },
+          "count": {
+            "default": 1,
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "hold_ms": {
+            "default": 30,
+            "maximum": 5000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "interval_ms": {
+            "default": 80,
+            "maximum": 5000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "space": {
+            "default": "pixels",
+            "description": "Coordinate space: 'pixels' (video pixels, default) or 'normalized' (0-4096, Qt compatible).",
+            "enum": [
+              "pixels",
+              "normalized"
+            ],
+            "type": "string"
+          },
+          "x": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "mouse_click"
+    },
+    {
+      "description": "Press a mouse button at (from_x, from_y), move to (to_x, to_y) through linear steps, then release.",
+      "inputSchema": {
+        "properties": {
+          "button": {
+            "default": "left",
+            "enum": [
+              "left",
+              "right",
+              "middle"
+            ],
+            "type": "string"
+          },
+          "duration_ms": {
+            "default": 300,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from_x": {
+            "type": "integer"
+          },
+          "from_y": {
+            "type": "integer"
+          },
+          "space": {
+            "default": "pixels",
+            "description": "Coordinate space: 'pixels' (video pixels, default) or 'normalized' (0-4096, Qt compatible).",
+            "enum": [
+              "pixels",
+              "normalized"
+            ],
+            "type": "string"
+          },
+          "steps": {
+            "default": 12,
+            "maximum": 128,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "to_x": {
+            "type": "integer"
+          },
+          "to_y": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from_x",
+          "from_y",
+          "to_x",
+          "to_y"
+        ],
+        "type": "object"
+      },
+      "name": "mouse_drag"
+    },
+    {
+      "description": "Scroll the mouse wheel up or down by a number of lines, optionally moving to x/y first.",
+      "inputSchema": {
+        "properties": {
+          "direction": {
+            "enum": [
+              "up",
+              "down"
+            ],
+            "type": "string"
+          },
+          "lines": {
+            "default": 3,
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "space": {
+            "default": "pixels",
+            "description": "Coordinate space: 'pixels' (video pixels, default) or 'normalized' (0-4096, Qt compatible).",
+            "enum": [
+              "pixels",
+              "normalized"
+            ],
+            "type": "string"
+          },
+          "x": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "direction"
+        ],
+        "type": "object"
+      },
+      "name": "mouse_scroll"
+    },
+    {
+      "description": "Move the pointer by a relative pixel delta (relative mouse mode).",
+      "inputSchema": {
+        "properties": {
+          "dx": {
+            "type": "integer"
+          },
+          "dy": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dx",
+          "dy"
+        ],
+        "type": "object"
+      },
+      "name": "mouse_move_relative"
+    },
+    {
+      "description": "Type text on the target using the active keyboard layout (Shift/AltGr/dead-key sequences). Newlines and tabs map to Enter and Tab; characters the layout cannot produce are skipped and reported. Maximum 4000 characters.",
+      "inputSchema": {
+        "properties": {
+          "interval_ms": {
+            "default": 8,
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "keyboard_type_text"
+    },
+    {
+      "description": "Press and release a key or chord such as 'Enter', 'ctrl+c', 'alt+F4' or 'cmd+space', optionally repeating it.",
+      "inputSchema": {
+        "properties": {
+          "hold_ms": {
+            "default": 0,
+            "maximum": 5000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "repeat": {
+            "default": 1,
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "keyboard_press_key"
+    },
+    {
+      "description": "Send a sequence of key chords in order, e.g. ['ctrl+a', 'ctrl+c'].",
+      "inputSchema": {
+        "properties": {
+          "hold_ms": {
+            "default": 0,
+            "maximum": 5000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "keys": {
+            "oneOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
+              }
+            ]
+          }
+        },
+        "required": [
+          "keys"
+        ],
+        "type": "object"
+      },
+      "name": "keyboard_send_keys"
+    },
+    {
+      "description": "Press a function key F1-F12.",
+      "inputSchema": {
+        "properties": {
+          "hold_ms": {
+            "default": 0,
+            "maximum": 5000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "enum": [
+              "F1",
+              "F2",
+              "F3",
+              "F4",
+              "F5",
+              "F6",
+              "F7",
+              "F8",
+              "F9",
+              "F10",
+              "F11",
+              "F12"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "keyboard_function_key"
+    },
+    {
+      "description": "Send Ctrl+Alt+Delete to the target.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "keyboard_ctrl_alt_del"
+    },
+    {
+      "description": "Hold a key or modifier down across tool calls (auto-released after 5 seconds or by keyboard_release_all).",
+      "inputSchema": {
+        "properties": {
+          "key": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "keyboard_key_down"
+    },
+    {
+      "description": "Release a key previously held with keyboard_key_down.",
+      "inputSchema": {
+        "properties": {
+          "key": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "keyboard_key_up"
+    },
+    {
+      "description": "Release all held keys and mouse buttons and cancel any in-progress text typing.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "keyboard_release_all"
+    },
+    {
+      "description": "Switch the target keyboard layout (for example qwerty_us, qwertz_de, azerty_fr, japanese) and persist it.",
+      "inputSchema": {
+        "properties": {
+          "layout": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "layout"
+        ],
+        "type": "object"
+      },
+      "name": "keyboard_set_layout"
+    }
+  ]
+}

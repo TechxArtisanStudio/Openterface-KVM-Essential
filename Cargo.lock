@@ -1724,6 +1724,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "openterface-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "openterface-platform"
 version = "0.1.0"
 dependencies = [

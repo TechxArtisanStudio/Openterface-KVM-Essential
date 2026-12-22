@@ -8,6 +8,7 @@ members = [
     "crates/video",
     "crates/audio",
     "crates/kvm",
+    "crates/mcp",
     "crates/app",
 ]
 
