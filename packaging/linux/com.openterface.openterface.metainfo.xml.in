@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.openterface.openterface</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Openterface</name>
+  <summary>KVM over USB host application for Openterface devices</summary>
+  <description>
+    <p>
+      Openterface is a lightweight cross-platform KVM host application for
+      Openterface Mini-KVM, KVM-GO and V3 devices. It captures video from the
+      target computer over HDMI, plays the target audio on the host speakers,
+      and forwards keyboard and mouse input over USB HID.
+    </p>
+    <ul>
+      <li>Native video capture (V4L2 on Linux, Media Foundation on Windows, AVFoundation on macOS)</li>
+      <li>Target audio loopback playback</li>
+      <li>Target keyboard layouts and host clipboard paste</li>
+      <li>USB host/target mode switching and chip diagnostics</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">com.openterface.openterface.desktop</launchable>
+  <url type="bugtracker">https://github.com/TechxArtisanStudio/Openterface_Rust/issues</url>
+  <url type="homepage">https://openterface.com/</url>
+  <url type="vcs-browser">https://github.com/TechxArtisanStudio/Openterface_Rust</url>
+  <developer id="com.openterface">
+    <name>TechxArtisan</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

@@ -1,0 +1,13 @@
+Package: openterface
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: @DEB_ARCH@
+Maintainer: TechxArtisan <info@techxartisan.com>
+Depends: libc6, libgcc-s1, libx11-6, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libwayland-client0, libgl1, libegl1
+Recommends: libasound2 | libasound2t64, wl-clipboard | xclip
+Description: Openterface KVM host application
+ Openterface is a lightweight cross-platform KVM host application for
+ Openterface Mini-KVM, KVM-GO and V3 devices. It captures video from the
+ target computer over HDMI, plays the target audio on the host speakers,
+ and forwards keyboard and mouse input over USB HID.

@@ -1,0 +1,241 @@
+name: Package Linux (.deb, .rpm, AppImage, Arch)
+
+# Builds and tests the Linux port and uploads unsigned packages:
+#   - build-shared: .deb, .rpm and .AppImage on Ubuntu 22.04 (x86_64 baseline)
+#   - build-arch:   Arch Linux .pkg.tar.zst from packaging/linux/archlinux/PKGBUILD
+#                  in a clean archlinux container (via makepkg)
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-shared:
+    name: Build .deb, .rpm and AppImage (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev \
+            dpkg-dev rpm file squashfs-tools curl
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build packages (.deb, .rpm, .AppImage)
+        run: |
+          set -euo pipefail
+          chmod +x scripts/linux-package.sh
+          scripts/linux-package.sh deb rpm appimage
+          ls -lh dist/linux
+
+      - name: Smoke test packages
+        run: |
+          set -euo pipefail
+          DEB="$(ls dist/linux/openterface_*_amd64.deb | head -n1)"
+          RPM="$(ls dist/linux/openterface-*-1.x86_64.rpm | head -n1)"
+          APPIMAGE="$(ls dist/linux/Openterface-*-linux-x86_64.AppImage | head -n1)"
+
+          echo "== deb metadata =="
+          dpkg-deb -I "$DEB"
+          echo "== deb contents =="
+          dpkg-deb -c "$DEB"
+
+          echo "== rpm metadata =="
+          rpm -qip "$RPM"
+          echo "== rpm contents =="
+          rpm -qlp "$RPM"
+
+          echo "== install deb and run CLI =="
+          sudo apt-get install -y "./$DEB"
+          openterface --version
+          test -f /usr/bin/openterface
+          test -f /usr/lib/udev/rules.d/99-openterface.rules
+          test -f /usr/share/applications/com.openterface.openterface.desktop
+          test -f /usr/share/metainfo/com.openterface.openterface.metainfo.xml
+          test -f /usr/share/icons/hicolor/1024x1024/apps/openterface.png
+          dpkg -L openterface
+
+          echo "== run AppImage =="
+          chmod +x "$APPIMAGE"
+          "./$APPIMAGE" --appimage-extract-and-run --version
+
+      - name: Upload .deb
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-linux-amd64-deb
+          path: dist/linux/*.deb
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload .rpm
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-linux-x86_64-rpm
+          path: dist/linux/*.rpm
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload .AppImage
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-linux-x86_64-AppImage
+          path: dist/linux/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
+
+  build-arch:
+    name: Build Arch Linux package (.pkg.tar.zst)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    env:
+      LANG: C.UTF-8
+    steps:
+      - name: Update system and install base tools
+        run: |
+          pacman -Syu --noconfirm
+          # Runtime libraries are installed up front so the extracted binary can
+          # be smoke-tested (openterface --version) in the verify step.
+          pacman -S --noconfirm --needed base-devel git sudo \
+            mesa libxkbcommon libx11 libxcursor libxi libxrandr libxcb wayland alsa-lib
+
+      - name: Create non-root builder (makepkg refuses root)
+        run: |
+          useradd -m -G wheel builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Prepare source tarball and packaging files
+        id: prepare
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$VERSION" ]; then
+            echo "could not read version from Cargo.toml" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          BUILD_DIR=/home/builder/archpkg
+          sudo -H -u builder mkdir -p "${BUILD_DIR}"
+
+          # Source tarball from the current checkout (submodule sources included).
+          tar czf "${BUILD_DIR}/openterface-${VERSION}.tar.gz" \
+            --transform "s,^\.,openterface-${VERSION}," \
+            --exclude='./.git' \
+            --exclude='./target' \
+            --exclude='./dist' \
+            --exclude='./.github' \
+            --exclude='./.workbuddy-ai' \
+            .
+
+          cp packaging/linux/archlinux/PKGBUILD "${BUILD_DIR}/PKGBUILD"
+          cp packaging/linux/archlinux/openterface.install "${BUILD_DIR}/openterface.install"
+          cp packaging/linux/openterface-udev.rules "${BUILD_DIR}/openterface-udev.rules"
+          sed -i "s/@VERSION@/${VERSION}/g" "${BUILD_DIR}/PKGBUILD"
+          chown -R builder:builder "${BUILD_DIR}"
+          ls -lh "${BUILD_DIR}"
+
+      - name: Build package with makepkg
+        run: |
+          set -euo pipefail
+          cd /home/builder/archpkg
+          sudo -H -u builder makepkg -s --noconfirm --skipchecksums
+
+      - name: Validate package with namcap
+        if: always()
+        run: |
+          pacman -S --noconfirm --needed namcap || true
+          cd /home/builder/archpkg
+          sudo -H -u builder namcap PKGBUILD || true
+          for pkg in /home/builder/archpkg/*.pkg.tar.zst; do
+            [ -f "$pkg" ] || continue
+            sudo -H -u builder namcap "$pkg" || true
+          done
+
+      - name: Verify package contents
+        run: |
+          set -euo pipefail
+          pkg="$(ls /home/builder/archpkg/*.pkg.tar.zst | head -n1)"
+          echo "Package: $pkg"
+          pacman -Qip "$pkg"
+          pacman -Qlp "$pkg"
+          # The archive is a tar (with .zst members); use bsdtar from libarchive.
+          bsdtar -tf "$pkg" | grep -E 'usr/bin/openterface|usr/lib/udev/rules.d/99-openterface.rules|usr/share/applications/com.openterface.openterface.desktop|usr/share/metainfo/com.openterface.openterface.metainfo.xml'
+          mkdir -p /tmp/archpkg-root
+          bsdtar -xf "$pkg" -C /tmp/archpkg-root
+          /tmp/archpkg-root/usr/bin/openterface --version
+
+      - name: Upload Arch Linux package
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-linux-x86_64-arch-pkg
+          path: /home/builder/archpkg/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 14
+
+  summary:
+    name: Build summary
+    runs-on: ubuntu-latest
+    needs: [build-shared, build-arch]
+    if: always()
+    steps:
+      - name: Summary
+        run: |
+          {
+            echo "## Linux Build Summary"
+            echo ""
+            echo "| Package | Status |"
+            echo "| --- | --- |"
+            if [ "${{ needs.build-shared.result }}" = "success" ]; then
+              echo "| .deb / .rpm / .AppImage (x86_64) | ✅ success |"
+            else
+              echo "| .deb / .rpm / .AppImage (x86_64) | ❌ ${{ needs.build-shared.result }} |"
+            fi
+            if [ "${{ needs.build-arch.result }}" = "success" ]; then
+              echo "| Arch Linux .pkg.tar.zst | ✅ success |"
+            else
+              echo "| Arch Linux .pkg.tar.zst | ❌ ${{ needs.build-arch.result }} |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

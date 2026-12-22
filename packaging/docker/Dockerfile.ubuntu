@@ -1,0 +1,50 @@
+# Ubuntu 22.04 packaging environment for Openterface Linux packages.
+#
+# Mirrors .github/workflows/package-linux.yml (build-shared):
+#   docker build -f packaging/docker/Dockerfile.ubuntu \
+#     --build-arg HOST_UID=$(id -u) -t openterface-pkg-ubuntu:22.04 packaging/docker
+#   docker run --rm --user $(id -u):$(id -g) ... openterface-pkg-ubuntu:22.04
+# Usually invoked through packaging/docker/build-in-docker.sh.
+FROM ubuntu:22.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG RUST_VERSION=1.100.1
+ARG HOST_UID=1000
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates clang curl file libclang-dev pkg-config \
+    sudo \
+    libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev \
+    libxi-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+    libgl1-mesa-dev libegl1-mesa-dev \
+    dpkg-dev rpm squashfs-tools \
+    libasound2 libegl1 libgl1 libwayland-client0 libx11-6 libxcursor1 \
+    libxi6 libxkbcommon0 libxrandr2 wl-clipboard xclip \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
+ && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+      --default-toolchain "${RUST_VERSION}" --component rustfmt --component clippy \
+ && rm -f /tmp/rustup-init.sh \
+ && rustc --version && cargo --version
+
+RUN if getent passwd "${HOST_UID}" >/dev/null; then \
+        useradd -m -o -u "${HOST_UID}" -s /bin/bash builder; \
+    else \
+        useradd -m -u "${HOST_UID}" -s /bin/bash builder; \
+    fi \
+ && echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder \
+ && chmod 0440 /etc/sudoers.d/builder
+
+ENV HOME=/home/builder \
+    CARGO_HOME=/home/builder/.cargo \
+    CARGO_TARGET_DIR=/build/target \
+    OPENTERFACE_DIST_DIR=/out
+
+USER builder
+WORKDIR /src
+
+ENTRYPOINT ["bash", "/src/packaging/docker/build-ubuntu-in-container.sh"]

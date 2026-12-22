@@ -102,6 +102,38 @@ xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 cargo run -p openterface-app -- --previe
 - 没有 PipeWire/PulseAudio 会话时，ALSA `default` 播放不可用会自动回退到首个可用的硬件播放 PCM（如 `hw:0,0`），诊断日志写 `[alsa] playback falling back to ...`。
 - 音频回环对采集停摆（超过 1.2s 无帧）自动重开设备，`--audio` 若捕获帧数不足预期 75% 会以 `capture_stalled`（退出码 4）报错；MS2109 固件/内核 quirk 相关的长时间稳定性说明见 [平台实测笔记](docs/platform-notes.md) §6。
 
+## Linux 打包（deb / rpm / AppImage / Arch）
+
+打包配置位于 `packaging/linux/`（桌面入口、AppStream metainfo、1024 图标、udev 规则、deb/rpm 模板、AppImage `AppRun` 与 Arch `PKGBUILD`），CI 工作流 `.github/workflows/package-linux.yml` 在手动触发或推送 `v*` tag 时运行：
+
+- `build-shared`（ubuntu-22.04，x86_64）：fmt/clippy/test 后执行 `scripts/linux-package.sh deb rpm appimage`，产出 `openterface_<version>_amd64.deb`、`openterface-<version>-1.x86_64.rpm`、`Openterface-<version>-linux-x86_64.AppImage`，并做 `dpkg -I/-c`、`rpm -qip/-qlp`、apt 安装后 `openterface --version` 与 AppImage 冒烟运行验证。
+- `build-arch`（`archlinux:latest` 容器）：按 `packaging/linux/archlinux/PKGBUILD` 用 `makepkg -s` 从源码构建 `openterface-<version>-1-x86_64.pkg.tar.zst`，输出目录用 `pacman -Qip/-Qlp` 与 `--version` 冒烟验证，并附 `namcap` 检查（仅提示）。
+
+本地也可直接打包（Ubuntu 22.04 上已用于 CI；需要 `dpkg-dev`、`rpm`、`squashfs-tools`、`curl` 与 Rust 1.100.1）：
+
+```sh
+scripts/linux-package.sh                # 输出到 dist/linux/：.deb、.rpm、.AppImage
+scripts/linux-package.sh deb appimage   # 只构建指定格式
+OPENTERFACE_SKIP_BUILD=1 scripts/linux-package.sh deb   # 复用已有 target/release/openterface
+```
+
+### 用 Docker 复现打包环境
+
+`packaging/docker/` 提供与 CI 等价的本地容器化打包环境（在装有 Docker 的 Linux 主机上运行，源码只读挂载、缓存与产物在宿主机）：
+
+```sh
+packaging/docker/build-in-docker.sh all      # 依次跑 Ubuntu 22.04 与 Arch 两个容器
+packaging/docker/build-in-docker.sh ubuntu   # 只出 .deb / .rpm / .AppImage
+packaging/docker/build-in-docker.sh arch     # 只出 Arch .pkg.tar.zst
+OPENTERFACE_RUN_TESTS=1 packaging/docker/build-in-docker.sh ubuntu   # 先跑 fmt/clippy/test
+```
+
+- `Dockerfile.ubuntu`（`ubuntu:22.04`，Rust 1.100.1 + `clang`/`libclang-dev`、X11/Wayland/GL 开发库、`dpkg-dev`/`rpm`/`squashfs-tools`）运行 `build-ubuntu-in-container.sh`：可选 fmt/clippy/test，调用 `scripts/linux-package.sh deb rpm appimage`，再在容器内做 `dpkg-deb -I/-c`、`rpm -qip/-qlp`、`dpkg -i` 后 `openterface --version` 与 udev/desktop/metainfo/图标文件检查、AppImage `--appimage-extract-and-run --version` 冒烟。
+- `Dockerfile.arch`（`archlinux:latest`）以 `builder` 用户运行 `makepkg -s`，按 `PKGBUILD` 构建并用 `pacman -Qip/-Qlp`、解包后 `--version` 与文件检查验证。
+- 产物写入 `dist/linux/`；`OPENTERFACE_DOCKER_CACHE` 可改缓存根目录（默认 `~/.cache/openterface-docker`），`OPENTERFACE_DOCKER="sudo docker"` 适配当前用户不在 `docker` 组的情况，`--rebuild` 强制重建镜像。`OPENTERFACE_RUN_TESTS=1` 时 Ubuntu 镜像需可访问 crates.io 下载依赖。
+
+包内统一安装 `/usr/bin/openterface`、`/usr/share/applications/com.openterface.openterface.desktop`（`Exec=openterface --preview`）、`/usr/share/icons/hicolor/1024x1024/apps/openterface.png`、`/usr/share/metainfo/com.openterface.openterface.metainfo.xml`、`/usr/share/doc/openterface/README.md` 与 `/usr/lib/udev/rules.d/99-openterface.rules`（Openterface `345f`/`534d` 的 USB/hidraw/video4linux/sound 与 `1a86` 串口 `uaccess`）。deb/rpm/Arch 包安装时脚本会自动重载 udev 规则；使用 AppImage 时如需免 root 访问设备，将 AppImage 内 `usr/lib/udev/rules.d/99-openterface.rules` 复制到 `/etc/udev/rules.d/` 并执行 `sudo udevadm control --reload-rules && sudo udevadm trigger`，必要时将用户加入 `audio,video` 组（`sudo usermod -aG audio,video $USER` 后重新登录）。
+
 ## Windows 开发与测试环境
 
 Windows 原生后端按 [Windows 支持计划](docs/Windows_Support_Plan.md) 分阶段补齐（当前 W0–W4：原生枚举 + HID/串口 + Media Foundation 视频 + WASAPI 音频 + `--preview` egui UI；打包 CI 与真机矩阵待 W5/W6）。Windows 与 macOS 共用 `openterface-video::default_preferences()`，优先协商 1080p60/50（MJPEG → YUY2 → NV12 → BGRA），不支持时回退 30fps。本地构建需要 Rust 1.100.1（`rust-toolchain.toml`）、C 编译器（MSYS2 gcc 或 MSVC）与 libclang（bindgen）。Git Bash 示例：
@@ -120,7 +152,7 @@ cargo run -p openterface-app -- --audio --duration-ms 1500
 cargo run -p openterface-app -- --preview
 ```
 
-CI：`.github/workflows/package-windows.yml`（windows-latest，fmt/clippy/test/release 并产出 portable zip）。
+CI：`.github/workflows/package-windows.yml`（windows-latest，fmt/clippy/test/release，产出 `Openterface-<version>-windows-x64-portable.zip` 与 Inno Setup 安装包 `Openterface-<version>-windows-x64-setup.exe`，均未签名；安装包脚本位于 `packaging/windows/installer.iss`，按用户安装到 `%LOCALAPPDATA%\Programs\Openterface`）。
 
 ## 状态
 

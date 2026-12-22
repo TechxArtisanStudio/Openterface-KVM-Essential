@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Runs as root inside the Arch Linux packaging container
+# (see packaging/docker/Dockerfile.arch).
+set -euo pipefail
+
+OUT_DIR="${OPENTERFACE_DIST_DIR:-/out}"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' /src/Cargo.toml | head -n1)"
+if [ -z "$VERSION" ]; then
+    echo "could not read version from /src/Cargo.toml" >&2
+    exit 1
+fi
+
+BUILD_DIR=/home/builder/archpkg
+rm -rf "$BUILD_DIR"
+mkdir -p "$BUILD_DIR"
+
+echo "==> Creating source tarball (version ${VERSION})"
+cd /src
+# Submodule sources (third_party/Openterface_Core) are part of the checkout.
+tar czf "$BUILD_DIR/openterface-${VERSION}.tar.gz" \
+    --transform "s,^\.,openterface-${VERSION}," \
+    --exclude='./.git' \
+    --exclude='./target' \
+    --exclude='./dist' \
+    --exclude='./.github' \
+    --exclude='./.workbuddy-ai' \
+    --exclude='./.docker-cache' \
+    .
+
+cp packaging/linux/archlinux/PKGBUILD "$BUILD_DIR/PKGBUILD"
+cp packaging/linux/archlinux/openterface.install "$BUILD_DIR/openterface.install"
+cp packaging/linux/openterface-udev.rules "$BUILD_DIR/openterface-udev.rules"
+sed -i "s/@VERSION@/${VERSION}/g" "$BUILD_DIR/PKGBUILD"
+chown -R builder:builder "$BUILD_DIR"
+
+echo "==> Running makepkg"
+cd "$BUILD_DIR"
+sudo -H -u builder makepkg -s --noconfirm --skipchecksums
+
+PKG="$(ls "$BUILD_DIR"/*.pkg.tar.zst | head -n1)"
+echo "==> Smoke testing $PKG"
+pacman -Qip "$PKG" >/dev/null
+pacman -Qlp "$PKG" | grep -q 'usr/bin/openterface'
+
+VERIFY_DIR="$(mktemp -d)"
+trap 'rm -rf "$VERIFY_DIR"' EXIT
+bsdtar -xf "$PKG" -C "$VERIFY_DIR"
+"$VERIFY_DIR/usr/bin/openterface" --version
+test -f "$VERIFY_DIR/usr/lib/udev/rules.d/99-openterface.rules"
+test -f "$VERIFY_DIR/usr/share/applications/com.openterface.openterface.desktop"
+
+sudo -H -u builder cp -f "$PKG" "$OUT_DIR/"
+echo "==> Package ready: $OUT_DIR/$(basename "$PKG")"

@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Build Linux packages for Openterface: .deb, .rpm and .AppImage.
+#
+# Usage:
+#   scripts/linux-package.sh [deb] [rpm] [appimage]
+#   scripts/linux-package.sh                 # build all three
+#
+# Output (default dist/linux/):
+#   openterface_<version>_<deb-arch>.deb
+#   openterface-<version>-1.<rpm-arch>.rpm
+#   Openterface-<version>-linux-<arch>.AppImage
+#
+# Environment:
+#   OPENTERFACE_DIST_DIR    override the output directory
+#   OPENTERFACE_SKIP_BUILD  set to 1 to reuse target/release/openterface
+#
+# Requirements: Rust toolchain from rust-toolchain.toml, dpkg-deb (dpkg-dev),
+# rpmbuild (rpm), mksquashfs (squashfs-tools) and curl for appimagetool.
+# The Arch Linux package is built separately with packaging/linux/archlinux/PKGBUILD.
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+FORMATS=("$@")
+if [ "${#FORMATS[@]}" -eq 0 ]; then
+    FORMATS=(deb rpm appimage)
+fi
+
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)"
+VERSION="${VERSION:-0.1.0}"
+DATE_UTC="$(date -u +%F)"
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in
+    x86_64 | amd64)
+        DEB_ARCH="amd64"
+        RPM_ARCH="x86_64"
+        APPIMAGE_ARCH="x86_64"
+        ;;
+    aarch64 | arm64)
+        DEB_ARCH="arm64"
+        RPM_ARCH="aarch64"
+        APPIMAGE_ARCH="aarch64"
+        ;;
+    *)
+        echo "unsupported architecture: $HOST_ARCH" >&2
+        exit 2
+        ;;
+esac
+
+DIST_DIR="${OPENTERFACE_DIST_DIR:-$ROOT/dist/linux}"
+case "$DIST_DIR" in
+    /*) ;;
+    *) DIST_DIR="$ROOT/$DIST_DIR" ;;
+esac
+WORK_DIR="$DIST_DIR/.work"
+STAGE_DIR="$WORK_DIR/stage"
+mkdir -p "$DIST_DIR"
+rm -rf "$WORK_DIR"
+mkdir -p "$STAGE_DIR"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+BIN="$TARGET_DIR/release/openterface"
+if [ "${OPENTERFACE_SKIP_BUILD:-0}" != "1" ] || [ ! -x "$BIN" ]; then
+    echo "==> Building release binary"
+    cargo build --release --locked -p openterface-app
+fi
+if [ ! -x "$BIN" ]; then
+    echo "missing release binary: $BIN" >&2
+    exit 1
+fi
+
+render() {
+    sed -e "s/@VERSION@/${VERSION}/g" -e "s/@DATE@/${DATE_UTC}/g" "$1"
+}
+
+echo "==> Assembling common staging tree (version ${VERSION})"
+install -Dm755 "$BIN" "$STAGE_DIR/usr/bin/openterface"
+install -Dm644 packaging/linux/com.openterface.openterface.desktop \
+    "$STAGE_DIR/usr/share/applications/com.openterface.openterface.desktop"
+install -Dm644 crates/app/assets/AppIcon.png \
+    "$STAGE_DIR/usr/share/icons/hicolor/1024x1024/apps/openterface.png"
+mkdir -p "$STAGE_DIR/usr/share/metainfo"
+render packaging/linux/com.openterface.openterface.metainfo.xml.in \
+    > "$STAGE_DIR/usr/share/metainfo/com.openterface.openterface.metainfo.xml"
+install -Dm644 packaging/linux/openterface-udev.rules \
+    "$STAGE_DIR/usr/lib/udev/rules.d/99-openterface.rules"
+install -Dm644 README.md "$STAGE_DIR/usr/share/doc/openterface/README.md"
+
+build_deb() {
+    echo "==> Building .deb"
+    if ! command -v dpkg-deb >/dev/null 2>&1; then
+        echo "dpkg-deb not found (install dpkg-dev)" >&2
+        return 1
+    fi
+
+    local root="$WORK_DIR/deb/openterface_${VERSION}_${DEB_ARCH}"
+    rm -rf "$root"
+    mkdir -p "$root/DEBIAN"
+    cp -a "$STAGE_DIR/." "$root/"
+
+    sed -e "s/@VERSION@/${VERSION}/g" -e "s/@DEB_ARCH@/${DEB_ARCH}/g" \
+        packaging/linux/debian/control.in > "$root/DEBIAN/control"
+    install -Dm755 packaging/linux/debian/postinst "$root/DEBIAN/postinst"
+    install -Dm755 packaging/linux/debian/postrm "$root/DEBIAN/postrm"
+
+    local out="$DIST_DIR/openterface_${VERSION}_${DEB_ARCH}.deb"
+    rm -f "$out"
+    dpkg-deb --root-owner-group -Zxz --build "$root" "$out" >/dev/null
+    echo "    -> $out"
+}
+
+build_rpm() {
+    echo "==> Building .rpm"
+    if ! command -v rpmbuild >/dev/null 2>&1; then
+        echo "rpmbuild not found (install rpm)" >&2
+        return 1
+    fi
+
+    local topdir="$WORK_DIR/rpmbuild"
+    rm -rf "$topdir"
+    mkdir -p "$topdir/BUILD" "$topdir/RPMS" "$topdir/SOURCES" "$topdir/SPECS" "$topdir/SRPMS"
+
+    local spec="$topdir/SPECS/openterface.spec"
+    sed -e "s/@VERSION@/${VERSION}/g" -e "s/@RPM_ARCH@/${RPM_ARCH}/g" \
+        packaging/linux/rpm/openterface.spec.in > "$spec"
+
+    rpmbuild -bb --quiet \
+        --define "_topdir $topdir" \
+        --define "stage_dir $STAGE_DIR" \
+        "$spec"
+
+    local built
+    built="$(find "$topdir/RPMS" -type f -name '*.rpm' | head -n1)"
+    if [ -z "$built" ]; then
+        echo "rpmbuild produced no package" >&2
+        return 1
+    fi
+
+    local out="$DIST_DIR/openterface-${VERSION}-1.${RPM_ARCH}.rpm"
+    rm -f "$out"
+    mv "$built" "$out"
+    echo "    -> $out"
+}
+
+fetch_appimagetool() {
+    local tool="$1"
+    if [ -x "$tool" ]; then
+        return 0
+    fi
+
+    local url
+    for url in \
+        "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage" \
+        "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage"; do
+        echo "    downloading $url"
+        if curl -fsSL --retry 3 --retry-delay 2 -o "$tool" "$url"; then
+            chmod +x "$tool"
+            return 0
+        fi
+    done
+    echo "failed to download appimagetool" >&2
+    return 1
+}
+
+build_appimage() {
+    echo "==> Building AppImage"
+    local appdir="$WORK_DIR/AppDir"
+    rm -rf "$appdir"
+    cp -a "$STAGE_DIR" "$appdir"
+    install -Dm755 packaging/linux/appimage/AppRun "$appdir/AppRun"
+    install -Dm644 packaging/linux/com.openterface.openterface.desktop \
+        "$appdir/com.openterface.openterface.desktop"
+    install -Dm644 crates/app/assets/AppIcon.png "$appdir/openterface.png"
+    ln -sf openterface.png "$appdir/.DirIcon"
+
+    local tool="$WORK_DIR/appimagetool-${APPIMAGE_ARCH}.AppImage"
+    fetch_appimagetool "$tool"
+
+    local out="$DIST_DIR/Openterface-${VERSION}-linux-${APPIMAGE_ARCH}.AppImage"
+    rm -f "$out"
+
+    # GitHub runners may lack FUSE; extract the tool and run it from there.
+    rm -rf "$WORK_DIR/squashfs-root"
+    if (cd "$WORK_DIR" && "$tool" --appimage-extract >/dev/null 2>&1); then
+        ARCH="$APPIMAGE_ARCH" "$WORK_DIR/squashfs-root/AppRun" \
+            --no-appstream "$appdir" "$out"
+    else
+        ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$tool" \
+            --no-appstream "$appdir" "$out"
+    fi
+    chmod +x "$out"
+    echo "    -> $out"
+}
+
+for fmt in "${FORMATS[@]}"; do
+    case "$fmt" in
+        deb) build_deb ;;
+        rpm) build_rpm ;;
+        appimage) build_appimage ;;
+        *)
+            echo "unknown format: $fmt (expected deb, rpm or appimage)" >&2
+            exit 2
+            ;;
+    esac
+done
+
+rm -rf "$WORK_DIR"
+echo "==> Packages written to $DIST_DIR"
+ls -lh "$DIST_DIR"

@@ -1,0 +1,24 @@
+# Openterface USB device access rules.
+# Grants the locally logged-in desktop user access to the KVM hardware without
+# running as root (systemd-logind uaccess ACL). After updating rules run:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# Mini-KVM (MS2109 capture bridge / composite USB device)
+SUBSYSTEM=="usb", ATTRS{idVendor}=="534d", ATTRS{idProduct}=="2109", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="534d", ATTRS{idProduct}=="2109", TAG+="uaccess"
+SUBSYSTEM=="video4linux", ATTRS{idVendor}=="534d", ATTRS{idProduct}=="2109", TAG+="uaccess"
+SUBSYSTEM=="sound", ATTRS{idVendor}=="534d", ATTRS{idProduct}=="2109", TAG+="uaccess"
+
+# KVM-GO / V3 (MS2130S / MS2109S based devices, e.g. 345f:2132 and 345f:2109)
+SUBSYSTEM=="usb", ATTRS{idVendor}=="345f", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="345f", TAG+="uaccess"
+SUBSYSTEM=="video4linux", ATTRS{idVendor}=="345f", TAG+="uaccess"
+SUBSYSTEM=="sound", ATTRS{idVendor}=="345f", TAG+="uaccess"
+
+# Serial / control link: CH32V208 CDC ACM (1a86:fe0c) and CH340 (1a86:7523).
+# The tty rule is required: /dev/ttyACM* and /dev/ttyUSB* are separate device
+# nodes from the parent USB device and stay root-only without it.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="fe0c", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="fe0c", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", TAG+="uaccess"

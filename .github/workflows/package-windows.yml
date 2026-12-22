@@ -1,7 +1,8 @@
-name: Windows CI and portable zip
+name: Package Windows (portable zip + installer)
 
-# Builds and tests the Windows port (MSVC toolchain) and uploads an unsigned
-# portable zip containing the release binary and README.
+# Builds and tests the Windows port (MSVC toolchain) and uploads unsigned
+# packages: a portable zip and an Inno Setup installer containing the release
+# binary and README.
 on:
   workflow_dispatch:
   push:
@@ -21,7 +22,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           submodules: recursive
 
@@ -30,6 +31,15 @@ jobs:
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $version) { throw "could not read version from Cargo.toml" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $version"
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -62,21 +72,60 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release
-        run: cargo build --release -p openterface-app
+        run: cargo build --release --locked -p openterface-app
+
+      - name: Smoke test CLI
+        run: .\target\release\openterface.exe --version
 
       - name: Package portable zip
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item README.md dist/README.md
-          Copy-Item target/release/openterface.exe dist/openterface.exe
-          Compress-Archive -Path dist/openterface.exe, dist/README.md -DestinationPath dist/Openterface-windows-x64.zip -Force
-          Get-ChildItem dist
+          $version = "${{ steps.version.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+          Copy-Item README.md dist/portable/README.md
+          Copy-Item target/release/openterface.exe dist/portable/openterface.exe
+          $zip = "dist/Openterface-$version-windows-x64-portable.zip"
+          Compress-Archive -Path dist/portable/openterface.exe, dist/portable/README.md -DestinationPath $zip -Force
+          Get-Item $zip | Format-List Name, Length
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not found, installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after install" }
+          Write-Host "Using $iscc"
+          $root = (Get-Location).Path
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$root" "/DOutputDir=$root\dist" "packaging\windows\installer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $setup = "dist/Openterface-$version-windows-x64-setup.exe"
+          if (-not (Test-Path $setup)) { throw "installer not produced: $setup" }
+          Get-Item $setup | Format-List Name, Length
+
+      - name: List dist
+        shell: pwsh
+        run: Get-ChildItem dist -File | Format-Table Name, Length
 
       - name: Upload portable zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
-          name: Openterface-windows-x64-unsigned-zip
-          path: dist/Openterface-windows-x64.zip
+          name: Openterface-windows-x64-portable-zip
+          path: dist/Openterface-*-windows-x64-portable.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-windows-x64-installer
+          path: dist/Openterface-*-windows-x64-setup.exe
           if-no-files-found: error
           retention-days: 14
