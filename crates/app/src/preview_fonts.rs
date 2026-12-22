@@ -179,9 +179,10 @@ fn candidate_path(candidate: &FontCandidate) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(windir) = std::env::var_os("WINDIR") {
-            return PathBuf::from(windir).join("Fonts").join(candidate.file);
+            PathBuf::from(windir).join("Fonts").join(candidate.file)
+        } else {
+            PathBuf::from(WINDOWS_FONT_DIR).join(candidate.file)
         }
-        return PathBuf::from(WINDOWS_FONT_DIR).join(candidate.file);
     }
     #[cfg(target_os = "macos")]
     {
