@@ -32,6 +32,16 @@ const SND_PCM_FORMAT_S16_LE: c_int = 2;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 /// Requested hardware buffer latency in microseconds.
 const PCM_LATENCY_US: c_uint = 50_000;
+/// Capture stall window: no frames for this long means the stream stopped
+/// delivering data (e.g. MS2109 firmware stopping its isochronous endpoint)
+/// and the loopback should reopen the device.
+const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(1_200);
+/// Playback write budget before treating the output as stalled; bounds the
+/// loopback thread so a wedged sound server cannot hang shutdown.
+const PLAYBACK_WRITE_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Repeated identical diagnostics (xrun recoveries, failed reopens) are only
+/// logged once per interval to keep long preview sessions from flooding logs.
+const LOG_THROTTLE_INTERVAL: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // Dynamically loaded libasound
@@ -161,6 +171,46 @@ pub fn set_log_path(path: Option<&Path>) {
     }
 }
 
+/// Log a message at most once per `interval` when it repeats verbatim.
+///
+/// The first occurrence is always emitted; suppressed repeats are counted
+/// and reported with the next emitted line.
+fn log_line_throttled(message: &str, interval: Duration) {
+    static STATE: OnceLock<Mutex<Option<(String, Instant, u32)>>> = OnceLock::new();
+    let now = Instant::now();
+    let mut guard = match STATE.get_or_init(|| Mutex::new(None)).lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let emit = match guard.as_mut() {
+        Some((last, at, suppressed)) if last == message => {
+            if now.saturating_duration_since(*at) >= interval {
+                let count = *suppressed;
+                *at = now;
+                *suppressed = 0;
+                Some(count)
+            } else {
+                *suppressed = suppressed.saturating_add(1);
+                None
+            }
+        }
+        _ => {
+            *guard = Some((message.to_string(), now, 0));
+            Some(0)
+        }
+    };
+    drop(guard);
+    if let Some(suppressed) = emit {
+        if suppressed > 0 {
+            log_line(&format!(
+                "{message} ({suppressed} similar messages suppressed)"
+            ));
+        } else {
+            log_line(message);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pure errno / format helpers
 // ---------------------------------------------------------------------------
@@ -214,7 +264,12 @@ pub fn map_setup_errno(errno: i32) -> AudioError {
 /// `snd_pcm_recover`; reaching this function means recovery itself failed.
 pub fn map_stream_errno(errno: i32) -> AudioError {
     match errno {
-        libc::ENODEV | libc::ENXIO | libc::EIO | libc::ESHUTDOWN => AudioError::Disconnected,
+        // EIO is what snd-usb-audio reports when a capture stream stops
+        // delivering packets and the PCM wait times out; EBADFD means the
+        // substream lost its prepared/running state.
+        libc::ENODEV | libc::ENXIO | libc::EIO | libc::ESHUTDOWN | libc::EBADFD => {
+            AudioError::Disconnected
+        }
         libc::EACCES | libc::EPERM => AudioError::PermissionDenied,
         libc::EBUSY => AudioError::Busy,
         libc::EINVAL | libc::ENOTTY | libc::EOPNOTSUPP | libc::ENOSYS => {
@@ -238,10 +293,13 @@ fn open_pcm(
     let mut pcm: *mut c_void = std::ptr::null_mut();
     let rc = unsafe { (api.snd_pcm_open)(&mut pcm, name.as_ptr(), stream, mode) };
     if rc < 0 {
-        log_line(&format!(
-            "snd_pcm_open({device}, stream={stream}) failed: {}",
-            alsa_error_text(api, rc)
-        ));
+        log_line_throttled(
+            &format!(
+                "snd_pcm_open({device}, stream={stream}) failed: {}",
+                alsa_error_text(api, rc)
+            ),
+            LOG_THROTTLE_INTERVAL,
+        );
         return Err(map_open_errno(-rc));
     }
     if pcm.is_null() {
@@ -272,11 +330,14 @@ fn configure_pcm(
         )
     };
     if rc < 0 {
-        log_line(&format!(
-            "snd_pcm_set_params({}) failed: {}",
-            format_label(format),
-            alsa_error_text(api, rc)
-        ));
+        log_line_throttled(
+            &format!(
+                "snd_pcm_set_params({}) failed: {}",
+                format_label(format),
+                alsa_error_text(api, rc)
+            ),
+            LOG_THROTTLE_INTERVAL,
+        );
         return Err(map_setup_errno(-rc));
     }
     Ok(())
@@ -300,13 +361,13 @@ fn start_capture(api: &AlsaApi, pcm: *mut c_void) {
     }
 }
 
-fn close_pcm(api: &AlsaApi, pcm: *mut c_void, stream: c_int, device: &str) {
+fn close_pcm(api: &AlsaApi, pcm: *mut c_void, _stream: c_int, device: &str) {
     if pcm.is_null() {
         return;
     }
-    if stream == SND_PCM_STREAM_PLAYBACK {
-        let _ = unsafe { (api.snd_pcm_drop)(pcm) };
-    }
+    // Dropping first stops the stream and releases the USB alt-setting even
+    // when the device is in an error state; ignore errors from wedged devices.
+    let _ = unsafe { (api.snd_pcm_drop)(pcm) };
     let rc = unsafe { (api.snd_pcm_close)(pcm) };
     if rc < 0 {
         log_line(&format!(
@@ -328,6 +389,8 @@ pub struct AlsaSource {
     format: AudioFormat,
     device: String,
     pcm: *mut c_void,
+    /// When capture last delivered frames; used to detect a stalled stream.
+    last_data: Instant,
 }
 
 // The raw ALSA handle is owned by exactly one thread (the loopback thread).
@@ -349,6 +412,7 @@ impl AlsaSource {
             format,
             device: device.to_string(),
             pcm,
+            last_data: Instant::now(),
         })
     }
 
@@ -397,6 +461,22 @@ impl AudioSource for AlsaSource {
             if filled_frames >= total_frames {
                 break;
             }
+            // A stream that delivered nothing for CAPTURE_STALL_TIMEOUT is
+            // treated as disconnected so the loopback reopens the device
+            // instead of waiting forever on a silent endpoint.
+            if Instant::now().saturating_duration_since(self.last_data) >= CAPTURE_STALL_TIMEOUT {
+                if filled_frames > 0 {
+                    break;
+                }
+                log_line_throttled(
+                    &format!(
+                        "capture {} stalled: no frames for {:?}, reopening",
+                        self.device, CAPTURE_STALL_TIMEOUT
+                    ),
+                    LOG_THROTTLE_INTERVAL,
+                );
+                return Err(AudioError::Disconnected);
+            }
             let remaining_frames = total_frames - filled_frames;
             let dst = unsafe { out.as_mut_ptr().add(filled_frames * channels) };
             let rc = unsafe {
@@ -405,6 +485,7 @@ impl AudioSource for AlsaSource {
             if rc > 0 {
                 let got = (rc as usize).min(remaining_frames);
                 filled_frames += got;
+                self.last_data = Instant::now();
                 if filled_frames >= total_frames {
                     break;
                 }
@@ -418,27 +499,33 @@ impl AudioSource for AlsaSource {
                     libc::EPIPE | libc::ESTRPIPE => {
                         let recovered = unsafe { (api.snd_pcm_recover)(pcm, rc as c_int, 1) };
                         if recovered < 0 {
-                            log_line(&format!(
-                                "capture recover failed: {}",
-                                alsa_error_text(api, recovered)
-                            ));
+                            log_line_throttled(
+                                &format!(
+                                    "capture recover failed: {}",
+                                    alsa_error_text(api, recovered)
+                                ),
+                                LOG_THROTTLE_INTERVAL,
+                            );
                             if filled_frames > 0 {
                                 break;
                             }
                             return Err(map_stream_errno(-recovered));
                         }
-                        log_line(&format!(
-                            "capture recovered from {}",
-                            alsa_error_text(api, rc as c_int)
-                        ));
+                        log_line_throttled(
+                            &format!(
+                                "capture recovered from {}",
+                                alsa_error_text(api, rc as c_int)
+                            ),
+                            LOG_THROTTLE_INTERVAL,
+                        );
                         start_capture(api, pcm);
                         continue;
                     }
                     other => {
-                        log_line(&format!(
-                            "capture read failed: {}",
-                            alsa_error_text(api, rc as c_int)
-                        ));
+                        log_line_throttled(
+                            &format!("capture read failed: {}", alsa_error_text(api, rc as c_int)),
+                            LOG_THROTTLE_INTERVAL,
+                        );
                         if filled_frames > 0 {
                             break;
                         }
@@ -455,7 +542,13 @@ impl AudioSource for AlsaSource {
                 return Err(AudioError::Timeout);
             }
             let remaining = deadline.saturating_duration_since(now);
-            let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as c_int;
+            let stall_remaining =
+                CAPTURE_STALL_TIMEOUT.saturating_sub(now.saturating_duration_since(self.last_data));
+            if stall_remaining.is_zero() {
+                continue;
+            }
+            let budget = remaining.min(stall_remaining);
+            let wait_ms = budget.as_millis().clamp(1, i32::MAX as u128) as c_int;
             let waited = unsafe { (api.snd_pcm_wait)(pcm, wait_ms) };
             if waited < 0 {
                 let errno = -(waited as i32);
@@ -473,10 +566,10 @@ impl AudioSource for AlsaSource {
                         continue;
                     }
                     other => {
-                        log_line(&format!(
-                            "capture wait failed: {}",
-                            alsa_error_text(api, waited)
-                        ));
+                        log_line_throttled(
+                            &format!("capture wait failed: {}", alsa_error_text(api, waited)),
+                            LOG_THROTTLE_INTERVAL,
+                        );
                         if filled_frames > 0 {
                             break;
                         }
@@ -503,6 +596,7 @@ impl AudioSource for AlsaSource {
         }
         start_capture(api, pcm);
         self.pcm = pcm;
+        self.last_data = Instant::now();
         log_line(&format!(
             "reopened capture {} ({})",
             self.device,
@@ -516,7 +610,13 @@ impl AudioSource for AlsaSource {
 // Playback sink
 // ---------------------------------------------------------------------------
 
-/// ALSA PCM playback sink (blocking `snd_pcm_writei` loop with xrun recovery).
+/// ALSA PCM playback sink (nonblocking `snd_pcm_writei` loop with bounded
+/// waits and automatic xrun recovery).
+///
+/// The handle is opened nonblocking so a wedged sound server (for example a
+/// suspended PipeWire/PulseAudio session) can never block the loopback thread
+/// inside `snd_pcm_writei`; every write is bounded by
+/// [`PLAYBACK_WRITE_TIMEOUT`] and reported as a disconnect for reconnect.
 pub struct AlsaSink {
     format: AudioFormat,
     device: String,
@@ -527,13 +627,44 @@ unsafe impl Send for AlsaSink {}
 
 impl AlsaSink {
     /// Open `device_uid` (defaults to the ALSA `default` PCM) for playback.
+    ///
+    /// When the logical `default` PCM cannot be configured (for example on a
+    /// headless host without a running PipeWire/PulseAudio session), fall back
+    /// to the first hardware playback PCM that accepts the format.
     pub fn open(device_uid: Option<&str>, format: AudioFormat) -> Result<Self, AudioError> {
         validate_format(format)?;
-        let device = device_uid
+        let requested = device_uid
             .filter(|name| !name.is_empty())
             .unwrap_or("default");
+        match Self::open_named(requested, format) {
+            Ok(sink) => Ok(sink),
+            Err(error) if requested == "default" => {
+                log_line_throttled(
+                    &format!("playback default unavailable ({error}); trying hardware PCMs"),
+                    LOG_THROTTLE_INTERVAL,
+                );
+                let mut last_error = error;
+                for device in list_alsa_devices() {
+                    if !device.has_output() || device.uid == "default" {
+                        continue;
+                    }
+                    match Self::open_named(&device.uid, format) {
+                        Ok(sink) => {
+                            log_line(&format!("playback falling back to {}", device.uid));
+                            return Ok(sink);
+                        }
+                        Err(error) => last_error = error,
+                    }
+                }
+                Err(last_error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open_named(device: &str, format: AudioFormat) -> Result<Self, AudioError> {
         let api = api()?;
-        let pcm = open_pcm(api, device, SND_PCM_STREAM_PLAYBACK, 0)?;
+        let pcm = open_pcm(api, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK)?;
         if let Err(error) = configure_pcm(api, pcm, format, PCM_LATENCY_US) {
             close_pcm(api, pcm, SND_PCM_STREAM_PLAYBACK, device);
             return Err(error);
@@ -588,8 +719,19 @@ impl AudioSink for AlsaSink {
         let pcm = self.pcm;
         let mut written_frames = 0usize;
         let mut zero_retries = 0u32;
+        let started = Instant::now();
 
         while written_frames < total_frames {
+            if started.elapsed() >= PLAYBACK_WRITE_TIMEOUT {
+                log_line_throttled(
+                    &format!(
+                        "playback {} stalled: write made no progress for {:?}",
+                        self.device, PLAYBACK_WRITE_TIMEOUT
+                    ),
+                    LOG_THROTTLE_INTERVAL,
+                );
+                return Err(AudioError::Disconnected);
+            }
             let remaining_frames = total_frames - written_frames;
             let src = unsafe { samples.as_ptr().add(written_frames * channels) };
             let rc = unsafe {
@@ -615,39 +757,54 @@ impl AudioSink for AlsaSink {
                 libc::EPIPE | libc::ESTRPIPE => {
                     let recovered = unsafe { (api.snd_pcm_recover)(pcm, rc as c_int, 1) };
                     if recovered < 0 {
-                        log_line(&format!(
-                            "playback recover failed: {}",
-                            alsa_error_text(api, recovered)
-                        ));
+                        log_line_throttled(
+                            &format!(
+                                "playback recover failed: {}",
+                                alsa_error_text(api, recovered)
+                            ),
+                            LOG_THROTTLE_INTERVAL,
+                        );
                         return Err(map_stream_errno(-recovered));
                     }
-                    log_line(&format!(
-                        "playback recovered from {}",
-                        alsa_error_text(api, rc as c_int)
-                    ));
+                    log_line_throttled(
+                        &format!(
+                            "playback recovered from {}",
+                            alsa_error_text(api, rc as c_int)
+                        ),
+                        LOG_THROTTLE_INTERVAL,
+                    );
                     continue;
                 }
                 libc::EAGAIN => {
-                    // Blocking handles should not return EAGAIN, but wait
-                    // defensively if one ever does.
-                    let waited = unsafe { (api.snd_pcm_wait)(pcm, 100) };
+                    // Nonblocking playback buffer is full: wait for writable,
+                    // bounded by the remaining write budget.
+                    let elapsed = started.elapsed();
+                    if elapsed >= PLAYBACK_WRITE_TIMEOUT {
+                        continue;
+                    }
+                    let remaining =
+                        (PLAYBACK_WRITE_TIMEOUT - elapsed).as_millis().clamp(1, 100) as c_int;
+                    let waited = unsafe { (api.snd_pcm_wait)(pcm, remaining) };
                     if waited < 0 {
                         let wait_errno = -(waited as i32);
                         if wait_errno != libc::EINTR {
-                            log_line(&format!(
-                                "playback wait failed: {}",
-                                alsa_error_text(api, waited)
-                            ));
+                            log_line_throttled(
+                                &format!("playback wait failed: {}", alsa_error_text(api, waited)),
+                                LOG_THROTTLE_INTERVAL,
+                            );
                             return Err(map_stream_errno(wait_errno));
                         }
                     }
                     continue;
                 }
                 other => {
-                    log_line(&format!(
-                        "playback write failed: {}",
-                        alsa_error_text(api, rc as c_int)
-                    ));
+                    log_line_throttled(
+                        &format!(
+                            "playback write failed: {}",
+                            alsa_error_text(api, rc as c_int)
+                        ),
+                        LOG_THROTTLE_INTERVAL,
+                    );
                     return Err(map_stream_errno(other));
                 }
             }
@@ -661,13 +818,11 @@ impl AudioSink for AlsaSink {
 
     fn reconnect(&mut self) -> Result<(), AudioError> {
         self.close_handle();
-        let api = api()?;
-        let pcm = open_pcm(api, &self.device, SND_PCM_STREAM_PLAYBACK, 0)?;
-        if let Err(error) = configure_pcm(api, pcm, self.format, PCM_LATENCY_US) {
-            close_pcm(api, pcm, SND_PCM_STREAM_PLAYBACK, &self.device);
-            return Err(error);
-        }
-        self.pcm = pcm;
+        // Reuse `open` so a logical `default` sink can fall back to a hardware
+        // PCM again if the sound server state changed while disconnected.
+        let mut replacement = Self::open(Some(&self.device), self.format)?;
+        self.device = replacement.device.clone();
+        self.pcm = std::mem::replace(&mut replacement.pcm, std::ptr::null_mut());
         log_line(&format!(
             "reopened playback {} ({})",
             self.device,
@@ -1415,6 +1570,7 @@ Capture:
 
         assert_eq!(map_stream_errno(libc::ENODEV), AudioError::Disconnected);
         assert_eq!(map_stream_errno(libc::EIO), AudioError::Disconnected);
+        assert_eq!(map_stream_errno(libc::EBADFD), AudioError::Disconnected);
         assert_eq!(map_stream_errno(libc::ETIMEDOUT), AudioError::Timeout);
         assert!(matches!(
             map_stream_errno(libc::EPIPE),

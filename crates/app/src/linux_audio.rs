@@ -77,6 +77,22 @@ fn permission_message() -> String {
         .to_string()
 }
 
+/// Whether captured frames cover at least three quarters of the nominal
+/// stream duration.
+///
+/// The loopback pads playback with silence on underruns, so `frames_written`
+/// alone cannot tell a working capture from a silent one; genuine capture
+/// (even of silence) delivers one frame per sample period. Allowing 25% slack
+/// absorbs startup latency and scheduling jitter while still catching a USB
+/// capture stream that stalls part-way through the run.
+fn capture_is_continuous(elapsed_ms: u64, sample_rate: u32, frames_read: u64) -> bool {
+    let expected = elapsed_ms.saturating_mul(u64::from(sample_rate)) / 1_000;
+    if expected < 480 {
+        return frames_read > 0;
+    }
+    frames_read.saturating_mul(4) >= expected.saturating_mul(3)
+}
+
 /// Fill `report` with enumeration/loopback results from ALSA.
 pub fn fill_and_run(report: &mut AudioReport, options: &AudioOptions) {
     report.backend = "ALSA".to_string();
@@ -202,15 +218,33 @@ pub fn fill_and_run(report: &mut AudioReport, options: &AudioOptions) {
                 report.fail(EXIT_BACKEND, "loopback_failed", message.clone());
             }
         }
-        _ if stats.frames_written == 0 => {
+        _ if stats.frames_read == 0 || stats.frames_written == 0 => {
             report.fail(
                 EXIT_NO_SIGNAL,
                 "timeout",
                 format!(
-                    "no audio frames were looped back within {} ms (frames_read={}, status={})",
+                    "no audio frames were captured within {} ms (frames_read={}, frames_written={}, timeouts={}, status={})",
                     options.duration_ms,
                     stats.frames_read,
+                    stats.frames_written,
+                    stats.timeouts,
                     stats.status.label()
+                ),
+            );
+        }
+        _ if !capture_is_continuous(elapsed_ms, input_format.sample_rate, stats.frames_read) => {
+            let expected = elapsed_ms.saturating_mul(u64::from(input_format.sample_rate)) / 1_000;
+            report.fail(
+                EXIT_NO_SIGNAL,
+                "capture_stalled",
+                format!(
+                    "audio capture stalled during the {} ms run: captured {} of about {} expected frames (timeouts={}, disconnects={}, reconnects={})",
+                    options.duration_ms,
+                    stats.frames_read,
+                    expected,
+                    stats.timeouts,
+                    stats.disconnects,
+                    stats.reconnects
                 ),
             );
         }
@@ -356,5 +390,18 @@ mod tests {
             EXIT_BACKEND
         );
         assert!(map_loopback_failure(&LoopbackStatus::Streaming).is_none());
+    }
+
+    #[test]
+    fn continuity_check_accepts_normal_capture_and_rejects_stalls() {
+        // 1.5 s at 48 kHz -> 72000 frames expected; allow startup latency.
+        assert!(capture_is_continuous(1_500, 48_000, 68_000));
+        assert!(capture_is_continuous(6_000, 48_000, 240_000));
+        // A stream that dies after ~3.5 s of a 6 s run only captures ~58%.
+        assert!(!capture_is_continuous(6_000, 48_000, 168_000));
+        // No frames at all never counts as continuous, even for tiny runs.
+        assert!(!capture_is_continuous(1, 48_000, 0));
+        assert!(capture_is_continuous(1, 48_000, 1));
+        assert!(!capture_is_continuous(1_500, 48_000, 0));
     }
 }
