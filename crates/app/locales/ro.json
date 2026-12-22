@@ -182,5 +182,9 @@
   "diagnostics.layout": "layout",
   "paste.layout": "Layout: {name} ({id})",
   "layout.switched": "Layout tastatură: {name} ({id})",
-  "serial.reset_done": "CH9329 resetat"
+  "serial.reset_done": "CH9329 resetat",
+  "toolbar.snapshot_tip": "Salvează o captură de ecran ({shortcut})",
+  "screenshot.saved": "Captură de ecran salvată: {path}",
+  "screenshot.no_frame": "Nu sunt încă disponibile cadre video",
+  "banner.screenshot": "Captură de ecran: {error}"
 }

@@ -4,7 +4,7 @@
 //! integer fixed-point arithmetic (matching the common libyuv "YUV to RGB"
 //! constants) so the output is deterministic across platforms.
 
-use crate::format::{FrameFormat, PixelFormat, VideoError};
+use crate::format::{Frame, FrameFormat, PixelFormat, VideoError};
 
 /// Convert one raw capture buffer (YUY2, NV12 or BGRA) into `target`.
 ///
@@ -23,6 +23,60 @@ pub fn convert_frame(
         PixelFormat::Bgra => convert_bgra(source, width, height, target),
         PixelFormat::Mjpeg => Err(VideoError::UnsupportedFormat),
     }
+}
+
+/// Convert a decoded [`Frame`] into tightly packed RGBA8 pixels.
+pub fn frame_to_rgba(frame: &Frame) -> Result<Vec<u8>, VideoError> {
+    let mut out = Vec::new();
+    frame_to_rgba_into(
+        frame.format,
+        &frame.data,
+        frame.width,
+        frame.height,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Convert pixel data in `format` into tightly packed RGBA8 written to `out`.
+///
+/// `out` is cleared first and its capacity reused. Bgra8 keeps the source
+/// alpha; Rgb24 gets opaque alpha (`255`).
+pub fn frame_to_rgba_into(
+    format: FrameFormat,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), VideoError> {
+    check_non_zero(width, height)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(format.bytes_per_pixel()))
+        .ok_or_else(|| VideoError::InvalidFrame("frame dimensions overflow".to_string()))?;
+    if data.len() != expected {
+        return Err(VideoError::InvalidFrame(format!(
+            "{format:?} frame buffer is {} bytes, expected {expected}",
+            data.len()
+        )));
+    }
+    out.clear();
+    match format {
+        FrameFormat::Rgba8 => out.extend_from_slice(data),
+        FrameFormat::Bgra8 => {
+            out.reserve(data.len());
+            for pixel in data.chunks_exact(4) {
+                out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+            }
+        }
+        FrameFormat::Rgb24 => {
+            out.reserve(data.len() / 3 * 4);
+            for pixel in data.chunks_exact(3) {
+                out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Convert packed YUY2 (YCbCr 4:2:2, `Y0 U Y1 V`) into `target`.
@@ -383,6 +437,31 @@ mod tests {
             convert_frame(PixelFormat::Mjpeg, &yuy2, 2, 1, FrameFormat::Rgba8),
             Err(VideoError::UnsupportedFormat)
         );
+    }
+
+    #[test]
+    fn frame_to_rgba_converts_all_frame_formats() {
+        let rgba = Frame::new(1, 1, 1, FrameFormat::Rgba8, vec![1, 2, 3, 4]);
+        assert_eq!(frame_to_rgba(&rgba).unwrap(), vec![1, 2, 3, 4]);
+
+        let bgra = Frame::new(1, 1, 1, FrameFormat::Bgra8, vec![30, 20, 10, 255]);
+        assert_eq!(frame_to_rgba(&bgra).unwrap(), vec![10, 20, 30, 255]);
+
+        let rgb24 = Frame::new(1, 2, 1, FrameFormat::Rgb24, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            frame_to_rgba(&rgb24).unwrap(),
+            vec![1, 2, 3, 255, 4, 5, 6, 255]
+        );
+
+        let mut scratch = vec![9u8; 8];
+        frame_to_rgba_into(FrameFormat::Bgra8, &[30, 20, 10, 40], 1, 1, &mut scratch).unwrap();
+        assert_eq!(scratch, vec![10, 20, 30, 40]);
+
+        let bad = Frame::new(1, 2, 2, FrameFormat::Rgb24, vec![0; 5]);
+        assert!(matches!(
+            frame_to_rgba(&bad),
+            Err(VideoError::InvalidFrame(_))
+        ));
     }
 
     #[test]

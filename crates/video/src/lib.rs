@@ -22,6 +22,7 @@ pub mod mf;
 pub mod mf_format;
 pub mod pipeline;
 pub mod slot;
+pub mod snapshot;
 pub mod source;
 
 #[cfg(target_os = "macos")]
@@ -35,7 +36,8 @@ pub use avf_format::{
     AvfFormatRange, FOURCC_BGRA, FOURCC_NV12_FULL_RANGE, FOURCC_NV12_VIDEO_RANGE, FOURCC_YUY2,
 };
 pub use convert::{
-    convert_bgra, convert_bgra_strided, convert_frame, convert_nv12, convert_yuy2, ycbcr_to_rgb,
+    convert_bgra, convert_bgra_strided, convert_frame, convert_nv12, convert_yuy2, frame_to_rgba,
+    frame_to_rgba_into, ycbcr_to_rgb,
 };
 pub use decode::{decode_mjpeg, decode_mjpeg_frame, DecodedImage};
 pub use format::{
@@ -53,6 +55,10 @@ pub use pipeline::{
     CapturePipeline, PipelineOptions, PipelineStats, PipelineStatus, SharedFrameSlot,
 };
 pub use slot::{LatestFrameSlot, SlotStats};
+pub use snapshot::{
+    encode_snapshot, encode_snapshot_with_age, Snapshot, SnapshotError, SnapshotFormat,
+    SnapshotRegion, SnapshotRequest, DEFAULT_JPEG_QUALITY, MAX_SNAPSHOT_MAX_WIDTH,
+};
 pub use source::{FakeVideoSource, VideoSource};
 
 #[cfg(target_os = "windows")]

@@ -182,5 +182,9 @@
   "diagnostics.layout": "раскладка",
   "paste.layout": "Раскладка: {name} ({id})",
   "layout.switched": "Раскладка клавиатуры: {name} ({id})",
-  "serial.reset_done": "CH9329 сброшен"
+  "serial.reset_done": "CH9329 сброшен",
+  "toolbar.snapshot_tip": "Сохранить снимок экрана ({shortcut})",
+  "screenshot.saved": "Снимок экрана сохранён: {path}",
+  "screenshot.no_frame": "Видеокадр пока недоступен",
+  "banner.screenshot": "Снимок экрана: {error}"
 }

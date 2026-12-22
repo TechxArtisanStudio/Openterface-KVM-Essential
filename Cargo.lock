@@ -1030,6 +1030,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1659,6 +1661,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "image",
+ "libc",
  "openterface-audio",
  "openterface-core",
  "openterface-input",
@@ -1737,6 +1740,7 @@ name = "openterface-video"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "image",
  "libc",
  "thiserror 2.0.21",
  "windows",

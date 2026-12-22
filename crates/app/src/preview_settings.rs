@@ -27,6 +27,11 @@ pub struct PreviewSettings {
     /// layout (`qwerty_us`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_layout: Option<String>,
+    /// Optional explicit screenshot directory. `None` uses the platform
+    /// default (`<Pictures>/Openterface`). A leading `~/` is expanded to
+    /// `$HOME` when saving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_dir: Option<String>,
 }
 
 impl PreviewSettings {
@@ -99,6 +104,19 @@ impl PreviewSettings {
                 self.keyboard_layout = None;
             }
         }
+        if let Some(raw) = self.screenshot_dir.take() {
+            let trimmed = raw.trim();
+            self.screenshot_dir = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+    }
+
+    /// Saved explicit screenshot directory, if one was configured.
+    pub fn screenshot_dir_setting(&self) -> Option<&str> {
+        self.screenshot_dir.as_deref()
     }
 
     /// Directory scanned for user keyboard layouts (`<config>/keyboards`).
@@ -110,7 +128,7 @@ impl PreviewSettings {
         Self::config_dir().map(|dir| dir.join("settings.json"))
     }
 
-    fn config_dir() -> Option<PathBuf> {
+    pub(crate) fn config_dir() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         {
             let base = std::env::var_os("APPDATA")
@@ -187,6 +205,7 @@ mod tests {
             ch9329_baudrate: Some(CH9329_BAUDRATE_LOW),
             ui_language: None,
             keyboard_layout: None,
+            screenshot_dir: None,
         };
         settings.save_to(&path).expect("save settings");
         assert_eq!(
@@ -224,6 +243,7 @@ mod tests {
             ch9329_baudrate: Some(CH9329_BAUDRATE_HIGH),
             ui_language: Some("zh".to_string()),
             keyboard_layout: None,
+            screenshot_dir: None,
         };
         settings.save_to(&path).expect("save settings");
         let loaded = PreviewSettings::load_from(&path).expect("load settings");
@@ -277,6 +297,7 @@ mod tests {
             ch9329_baudrate: Some(CH9329_BAUDRATE_HIGH),
             ui_language: Some("zh".to_string()),
             keyboard_layout: Some("qwertz_de".to_string()),
+            screenshot_dir: None,
         };
         settings.save_to(&path).expect("save settings");
         let loaded = PreviewSettings::load_from(&path).expect("load settings");

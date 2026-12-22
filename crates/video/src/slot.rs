@@ -1,4 +1,14 @@
-//! Latest-frame slot: producers overwrite, UI always reads the newest frame.
+//! Latest-frame slot: producers overwrite, consumers share the newest frame.
+//!
+//! The slot keeps the latest published frame in two forms:
+//! - `latest`: the pending frame consumed by the legacy [`LatestFrameSlot::take`]
+//!   API (cleared on take, overwritten by the next publish);
+//! - `retained`: the newest frame as an `Arc<Frame>`, kept after `take` so
+//!   several readers (GUI render, screenshot and MCP capture) can share the
+//!   same frame without stealing it from each other.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::format::Frame;
 
@@ -14,7 +24,9 @@ pub struct SlotStats {
 /// Single-slot frame buffer that drops old frames when the consumer is slow.
 #[derive(Debug, Default)]
 pub struct LatestFrameSlot {
-    latest: Option<Frame>,
+    latest: Option<Arc<Frame>>,
+    retained: Option<Arc<Frame>>,
+    published_at: Option<Instant>,
     stats: SlotStats,
 }
 
@@ -29,34 +41,73 @@ impl LatestFrameSlot {
             self.stats.dropped += 1;
         }
         self.stats.published += 1;
-        self.latest = Some(frame);
+        let shared = Arc::new(frame);
+        self.published_at = Some(Instant::now());
+        self.latest = Some(Arc::clone(&shared));
+        self.retained = Some(shared);
     }
 
-    /// Borrow the latest frame without consuming it.
+    /// Borrow the latest unconsumed frame without consuming it.
     pub fn latest(&self) -> Option<&Frame> {
-        self.latest.as_ref()
+        self.latest.as_deref()
     }
 
-    /// Take the latest frame (consumer side), leaving the slot empty.
-    pub fn take(&mut self) -> Option<Frame> {
-        let frame = self.latest.take();
-        if frame.is_some() {
-            self.stats.taken += 1;
+    /// Share the newest published frame (kept after [`take`](Self::take)).
+    pub fn latest_arc(&self) -> Option<Arc<Frame>> {
+        self.retained.clone()
+    }
+
+    /// Share the newest published frame together with its age.
+    pub fn latest_arc_with_age(&self) -> Option<(Arc<Frame>, Duration)> {
+        let frame = self.retained.clone()?;
+        let age = self.published_at.map(|at| at.elapsed()).unwrap_or_default();
+        Some((frame, age))
+    }
+
+    /// Sequence number of the newest published frame.
+    pub fn sequence(&self) -> Option<u64> {
+        self.retained.as_ref().map(|frame| frame.sequence)
+    }
+
+    /// Share the newest frame only when it is newer than `after_sequence`.
+    ///
+    /// `None` accepts any published frame (used before the first frame is
+    /// observed). Returns the frame and its age.
+    pub fn newer_arc(&self, after_sequence: Option<u64>) -> Option<(Arc<Frame>, Duration)> {
+        let frame = self.retained.as_ref()?;
+        if let Some(after) = after_sequence {
+            if frame.sequence <= after {
+                return None;
+            }
         }
-        frame
+        let age = self.published_at.map(|at| at.elapsed()).unwrap_or_default();
+        Some((Arc::clone(frame), age))
+    }
+
+    /// Take the latest unconsumed frame, leaving the pending slot empty.
+    ///
+    /// The retained copy stays available to other readers; `take` clones the
+    /// pixels only when another reader still holds a reference.
+    pub fn take(&mut self) -> Option<Frame> {
+        let frame = self.latest.take()?;
+        self.stats.taken += 1;
+        Some(Arc::try_unwrap(frame).unwrap_or_else(|shared| (*shared).clone()))
     }
 
     pub fn stats(&self) -> SlotStats {
         self.stats
     }
 
+    /// Whether an unconsumed frame is pending for [`take`](Self::take).
     pub fn is_empty(&self) -> bool {
         self.latest.is_none()
     }
 
-    /// Clear whatever is left without counting it as taken.
+    /// Clear pending and retained frames without counting them as taken.
     pub fn clear(&mut self) {
         self.latest = None;
+        self.retained = None;
+        self.published_at = None;
     }
 }
 
@@ -107,7 +158,44 @@ mod tests {
         slot.publish(frame(7));
         slot.clear();
         assert!(slot.latest().is_none());
+        assert!(slot.latest_arc().is_none());
+        assert_eq!(slot.sequence(), None);
         assert_eq!(slot.stats().taken, 0);
         assert_eq!(slot.stats().published, 1);
+    }
+
+    #[test]
+    fn retained_frame_survives_take_and_is_shared() {
+        let mut slot = LatestFrameSlot::new();
+        slot.publish(frame(4));
+        let shared = slot.latest_arc().expect("retained frame");
+        assert_eq!(shared.sequence, 4);
+
+        let taken = slot.take().expect("pending frame");
+        assert_eq!(taken, *shared, "take clones while a reader holds the Arc");
+
+        // The retained frame is still available after the pending slot emptied.
+        assert!(slot.is_empty());
+        assert!(slot.take().is_none());
+        let still = slot.latest_arc().expect("retained after take");
+        assert!(Arc::ptr_eq(&shared, &still));
+        assert!(Arc::strong_count(&shared) >= 2);
+        assert_eq!(slot.sequence(), Some(4));
+        assert_eq!(slot.stats().taken, 1);
+    }
+
+    #[test]
+    fn newer_arc_only_returns_frames_after_the_requested_sequence() {
+        let mut slot = LatestFrameSlot::new();
+        assert!(slot.newer_arc(None).is_none());
+        slot.publish(frame(5));
+        assert_eq!(slot.newer_arc(None).unwrap().0.sequence, 5);
+        assert!(slot.newer_arc(Some(4)).is_some());
+        assert!(slot.newer_arc(Some(5)).is_none());
+        assert!(slot.newer_arc(Some(6)).is_none());
+        slot.publish(frame(6));
+        let (newer, age) = slot.newer_arc(Some(5)).expect("newer frame");
+        assert_eq!(newer.sequence, 6);
+        assert!(age <= Duration::from_secs(5));
     }
 }

@@ -146,6 +146,86 @@ fn help_mentions_video_and_preview_modes() {
     assert!(stdout.contains("--mute"));
     assert!(stdout.contains("--language"));
     assert!(stdout.contains("--keyboard-layout"));
+    assert!(stdout.contains("--screenshot"));
+    assert!(stdout.contains("--output"));
+    assert!(stdout.contains("--format"));
+    assert!(stdout.contains("--quality"));
+    assert!(stdout.contains("--region"));
+    assert!(stdout.contains("--max-width"));
+}
+
+#[test]
+fn screenshot_usage_errors_exit_with_code_two() {
+    let cases: &[&[&str]] = &[
+        &["--screenshot", "--video"],
+        &["--screenshot", "--output"],
+        &["--screenshot", "--output", "   "],
+        &["--screenshot", "--format", "gif"],
+        &["--screenshot", "--format"],
+        &["--screenshot", "--quality", "0"],
+        &["--screenshot", "--quality", "101"],
+        &["--screenshot", "--quality", "abc"],
+        &["--screenshot", "--quality"],
+        &["--screenshot", "--region", "1,2,3"],
+        &["--screenshot", "--region", "1,2,0,4"],
+        &["--screenshot", "--region", "-1,0,2,2"],
+        &["--screenshot", "--region", "a,b,c,d"],
+        &["--screenshot", "--region"],
+        &["--screenshot", "--max-width", "0"],
+        &["--screenshot", "--max-width", "999999"],
+        &["--screenshot", "--max-width", "abc"],
+        &["--screenshot", "--max-width"],
+        &["--video", "--output", "/tmp/x.png"],
+        &["--preview", "--format", "jpg"],
+        &["--probe", "--region", "0,0,1,1"],
+        &["--audio", "--max-width", "100"],
+        &["--screenshot", "--frames", "1"],
+        &["--screenshot", "--save-frame", "/tmp/x.ppm"],
+        &["--screenshot", "--duration-ms", "100"],
+        &["--screenshot", "--volume", "50"],
+        &["--screenshot", "--serial-path", "/dev/null"],
+        &["--hardware", "--output", "/tmp/x.png"],
+        &["--screenshot", "--language", "zh"],
+        &["--screenshot", "--keyboard-layout", "qwerty_us"],
+    ];
+    for args in cases {
+        let output = binary().args(*args).output().expect("run usage error");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn screenshot_json_report_is_machine_readable_and_exit_code_matches() {
+    // Short timeout keeps the smoke test fast when permission is denied or no
+    // Openterface camera/signal is available.
+    let output = binary()
+        .args([
+            "--screenshot",
+            "--json",
+            "--timeout-ms",
+            "150",
+            "--device",
+            "openterface-test-missing-camera",
+        ])
+        .output()
+        .expect("run --screenshot --json");
+    let code = output.status.code().expect("exit code");
+    assert_ne!(code, 2, "unexpected usage error: {:?}", output.stderr);
+    assert!(!output.stdout.is_empty(), "expected JSON on stdout");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("screenshot JSON output");
+    assert!(value["ok"].is_boolean());
+    assert_eq!(value["exit_code"], code);
+    if !value["ok"].as_bool().unwrap() {
+        assert!(value["error_kind"].is_string());
+        assert!(value["error"].is_string());
+    }
 }
 
 #[test]

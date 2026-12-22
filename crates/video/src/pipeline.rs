@@ -3,7 +3,7 @@
 //! [`SharedFrameSlot`], while reporting status and diagnostics.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use crate::source::VideoSource;
 #[derive(Debug, Clone, Default)]
 pub struct SharedFrameSlot {
     inner: Arc<Mutex<LatestFrameSlot>>,
+    changed: Arc<Condvar>,
 }
 
 impl SharedFrameSlot {
@@ -25,18 +26,68 @@ impl SharedFrameSlot {
 
     /// Publish a frame, overwriting any frame the consumer has not taken yet.
     pub fn publish(&self, frame: Frame) {
-        lock_slot(&self.inner).publish(frame);
+        let mut guard = lock_slot(&self.inner);
+        guard.publish(frame);
+        drop(guard);
+        self.changed.notify_all();
     }
 
     /// Clone the newest available frame without consuming it.
     ///
     /// The clone copies the pixel buffer; callers that render each frame
-    /// should prefer [`take`](Self::take) or [`take_timeout`](Self::take_timeout).
+    /// should prefer [`latest_arc`](Self::latest_arc),
+    /// [`wait_newer`](Self::wait_newer) or [`take`](Self::take).
     pub fn latest(&self) -> Option<Frame> {
         lock_slot(&self.inner).latest().cloned()
     }
 
-    /// Take the newest frame, leaving the slot empty.
+    /// Share the newest published frame as an `Arc` without consuming it.
+    ///
+    /// Unlike [`take`](Self::take), the retained frame stays available, so a
+    /// renderer and a screenshot reader can hold the same frame concurrently.
+    pub fn latest_arc(&self) -> Option<Arc<Frame>> {
+        lock_slot(&self.inner).latest_arc()
+    }
+
+    /// Share the newest published frame together with its age.
+    pub fn latest_arc_with_age(&self) -> Option<(Arc<Frame>, Duration)> {
+        lock_slot(&self.inner).latest_arc_with_age()
+    }
+
+    /// Sequence number of the newest published frame.
+    pub fn sequence(&self) -> Option<u64> {
+        lock_slot(&self.inner).sequence()
+    }
+
+    /// Share the newest frame only when it is newer than `after_sequence`.
+    pub fn newer_arc(&self, after_sequence: Option<u64>) -> Option<(Arc<Frame>, Duration)> {
+        lock_slot(&self.inner).newer_arc(after_sequence)
+    }
+
+    /// Wait up to `timeout` for a frame newer than `after_sequence`.
+    ///
+    /// `None` accepts any published frame. Returns the shared frame without
+    /// consuming it; `None` means no such frame arrived before the timeout.
+    pub fn wait_newer(&self, after_sequence: Option<u64>, timeout: Duration) -> Option<Arc<Frame>> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock_slot(&self.inner);
+        loop {
+            if let Some((frame, _)) = guard.newer_arc(after_sequence) {
+                return Some(frame);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+    }
+
+    /// Take the newest frame, leaving the pending slot empty.
     pub fn take(&self) -> Option<Frame> {
         lock_slot(&self.inner).take()
     }
@@ -44,15 +95,20 @@ impl SharedFrameSlot {
     /// Wait up to `timeout` for a frame to be published, then take it.
     pub fn take_timeout(&self, timeout: Duration) -> Option<Frame> {
         let deadline = Instant::now() + timeout;
+        let mut guard = lock_slot(&self.inner);
         loop {
-            if let Some(frame) = self.take() {
+            if let Some(frame) = guard.take() {
                 return Some(frame);
             }
             let now = Instant::now();
             if now >= deadline {
                 return None;
             }
-            thread::sleep((deadline - now).min(Duration::from_millis(2)));
+            let (next, _) = self
+                .changed
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
         }
     }
 
@@ -65,7 +121,10 @@ impl SharedFrameSlot {
     }
 
     pub fn clear(&self) {
-        lock_slot(&self.inner).clear();
+        let mut guard = lock_slot(&self.inner);
+        guard.clear();
+        drop(guard);
+        self.changed.notify_all();
     }
 }
 
@@ -833,5 +892,56 @@ mod tests {
         let frame = second.slot().take_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!((frame.width, frame.height), (32, 24));
         second.stop();
+    }
+
+    #[test]
+    fn wait_newer_wakes_for_new_frames_and_shares_them_between_readers() {
+        let slot = SharedFrameSlot::new();
+        assert!(slot.wait_newer(None, Duration::from_millis(10)).is_none());
+        assert!(slot
+            .wait_newer(Some(0), Duration::from_millis(10))
+            .is_none());
+
+        let producer_slot = slot.clone();
+        let producer = thread::spawn(move || {
+            for sequence in 0..3u64 {
+                thread::sleep(Duration::from_millis(5));
+                producer_slot.publish(Frame::new(
+                    sequence,
+                    1,
+                    1,
+                    FrameFormat::Rgba8,
+                    vec![sequence as u8; 4],
+                ));
+            }
+        });
+
+        let first = slot
+            .wait_newer(None, Duration::from_secs(2))
+            .expect("first frame");
+        assert_eq!(first.sequence, 0);
+        // A second reader observes the same retained frame without stealing it.
+        let same = slot.latest_arc().expect("retained frame");
+        assert!(Arc::ptr_eq(&first, &same));
+
+        let next = slot
+            .wait_newer(Some(first.sequence), Duration::from_secs(2))
+            .expect("newer frame");
+        assert!(next.sequence > first.sequence);
+        // Frames already newer than the requested sequence return immediately.
+        let immediate = slot
+            .newer_arc(Some(0))
+            .map(|(frame, _)| frame)
+            .expect("newer arc");
+        assert!(immediate.sequence > 0);
+
+        producer.join().unwrap();
+        assert_eq!(slot.sequence(), Some(2));
+        // Legacy take still drains the pending copy while retained stays shared.
+        let taken = slot.take().expect("pending frame");
+        assert_eq!(taken.sequence, 2);
+        assert!(slot.take().is_none());
+        assert_eq!(slot.sequence(), Some(2));
+        assert_eq!(slot.stats().published, 3);
     }
 }

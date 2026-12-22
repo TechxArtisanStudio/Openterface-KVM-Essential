@@ -14,6 +14,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
@@ -23,7 +24,10 @@ use openterface_input::{LayoutCatalog, DEFAULT_LAYOUT_ID};
 use openterface_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
 use openterface_kvm::{ErrorClass, SessionConfig, SessionOrchestrator, SessionState, Subsystem};
 use openterface_platform::Generation;
-use openterface_video::{letterbox, Frame, FrameFormat, PipelineStatus, VideoFormat};
+use openterface_video::{
+    encode_snapshot_with_age, frame_to_rgba_into, letterbox, Frame, FrameFormat, PipelineStatus,
+    SnapshotRequest, VideoFormat,
+};
 
 use crate::clipboard::read_clipboard_text;
 use crate::i18n::{resolve_language, Catalog, Language, LanguagePreference};
@@ -33,6 +37,14 @@ use crate::preview_session::{spawn_discovery_poll, DiscoveryPoller, PreviewBacke
 use crate::preview_settings::PreviewSettings;
 use crate::preview_theme::{self, palette, IconKind};
 use crate::video::PreviewSource;
+
+/// Display label for the screenshot shortcut (`⌘⇧S` on macOS, Ctrl+Shift+S elsewhere).
+#[cfg(target_os = "macos")]
+const SCREENSHOT_SHORTCUT_LABEL: &str = "⌘⇧S";
+/// Display label for the screenshot shortcut (`⌘⇧S` on macOS, Ctrl+Shift+S elsewhere).
+#[cfg(not(target_os = "macos"))]
+const SCREENSHOT_SHORTCUT_LABEL: &str = "Ctrl+Shift+S";
+const SCREENSHOT_NOTICE_DURATION: Duration = Duration::from_millis(2200);
 
 const REPAINT_INTERVAL: Duration = Duration::from_millis(8);
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
@@ -529,6 +541,10 @@ struct PreviewApp {
     serial_baud_error: Option<String>,
     serial_reset_error: Option<String>,
     paste_error: Option<String>,
+    screenshot_error: Option<String>,
+    /// Most recent frame rendered to the preview texture (identity check keeps
+    /// the shared slot untouched while avoiding redundant texture uploads).
+    last_consumed_frame: Option<Arc<Frame>>,
     notice: Option<(String, Instant)>,
     paste_overlay_rect: Option<egui::Rect>,
     i18n: Catalog,
@@ -722,6 +738,8 @@ impl PreviewApp {
             serial_baud_error: None,
             serial_reset_error: None,
             paste_error: None,
+            screenshot_error: None,
+            last_consumed_frame: None,
             notice: None,
             paste_overlay_rect: None,
             i18n,
@@ -844,13 +862,22 @@ impl PreviewApp {
     }
 
     fn consume_latest_frame(&mut self, ctx: &egui::Context) {
+        // Read the retained shared frame without consuming it, so screenshot
+        // and MCP capture readers can share the same frame.
         let frame = match self.session.backend().pipeline() {
-            Some(pipeline) => pipeline.slot().take(),
+            Some(pipeline) => pipeline.slot().latest_arc(),
             None => None,
         };
         let Some(frame) = frame else {
             return;
         };
+        if self
+            .last_consumed_frame
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, &frame))
+        {
+            return;
+        }
         let width = frame.width as usize;
         let height = frame.height as usize;
         if width == 0 || height == 0 {
@@ -861,16 +888,22 @@ impl PreviewApp {
             return;
         }
 
-        // Rgba8 is used directly; Bgra8/Rgb24 are expanded into the scratch
+        // Rgba8 is used directly; Bgra8/Rgb24 are normalized into the scratch
         // buffer so the texture upload always receives tightly packed RGBA.
         let rgba: &[u8] = match frame.format {
             FrameFormat::Rgba8 => &frame.data,
-            FrameFormat::Bgra8 => {
-                expand_bgra(&frame, &mut self.rgba_scratch);
-                &self.rgba_scratch
-            }
-            FrameFormat::Rgb24 => {
-                expand_rgb24(&frame.data, &mut self.rgba_scratch);
+            FrameFormat::Bgra8 | FrameFormat::Rgb24 => {
+                if frame_to_rgba_into(
+                    frame.format,
+                    &frame.data,
+                    frame.width,
+                    frame.height,
+                    &mut self.rgba_scratch,
+                )
+                .is_err()
+                {
+                    return;
+                }
                 &self.rgba_scratch
             }
         };
@@ -895,6 +928,63 @@ impl PreviewApp {
         self.frame_size = Some([width, height]);
         self.frame_format = Some(frame.format);
         self.frames_shown += 1;
+        self.last_consumed_frame = Some(frame);
+    }
+
+    /// Encode the newest preview frame as PNG and save it under the screenshot
+    /// directory, showing a toast on success and an error banner on failure.
+    fn capture_screenshot(&mut self) {
+        self.screenshot_error = None;
+        let latest = self
+            .session
+            .backend()
+            .pipeline()
+            .and_then(|pipeline| pipeline.slot().latest_arc_with_age());
+        let Some((frame, age)) = latest else {
+            let error = self.t("screenshot.no_frame").to_string();
+            self.log.line(&format!("screenshot failed error={error}"));
+            self.screenshot_error = Some(error);
+            return;
+        };
+        let request = SnapshotRequest::default();
+        let snapshot = match encode_snapshot_with_age(&frame, Some(age), &request) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let error = error.to_string();
+                self.log.line(&format!("screenshot failed error={error}"));
+                self.screenshot_error = Some(error);
+                return;
+            }
+        };
+        let dir = crate::snapshots::resolve_screenshot_dir(self.settings.screenshot_dir_setting());
+        let now_ms = crate::snapshots::now_unix_ms();
+        let saved = match crate::snapshots::save_screenshot(
+            &snapshot.bytes,
+            snapshot.format,
+            &dir,
+            snapshot.width,
+            snapshot.height,
+            now_ms,
+        ) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.log.line(&format!("screenshot failed error={error}"));
+                self.screenshot_error = Some(error);
+                return;
+            }
+        };
+        if let Some(config_dir) = PreviewSettings::config_dir() {
+            if let Err(error) = crate::snapshots::record_last_screenshot(&config_dir, &saved) {
+                self.log
+                    .line(&format!("screenshot record failed error={error}"));
+            }
+        }
+        self.log.line(&format!(
+            "screenshot saved path={} bytes={} format={} width={} height={} sequence={}",
+            saved.path, saved.bytes, saved.format, saved.width, saved.height, snapshot.sequence
+        ));
+        let notice = self.tf("screenshot.saved", &[("path", saved.path.as_str())]);
+        self.notice = Some((notice, Instant::now() + SCREENSHOT_NOTICE_DURATION));
     }
 
     fn refresh_stats(&mut self) {
@@ -1192,6 +1282,9 @@ impl PreviewApp {
             let detail = localize_error(&self.i18n, error);
             lines.push(self.tf("banner.paste", &[("error", &detail)]));
         }
+        if let Some(error) = &self.screenshot_error {
+            lines.push(self.tf("banner.screenshot", &[("error", error)]));
+        }
         lines
     }
 
@@ -1206,6 +1299,7 @@ impl PreviewApp {
         self.serial_baud_error = None;
         self.serial_reset_error = None;
         self.paste_error = None;
+        self.screenshot_error = None;
         self.notice = None;
         self.audio_stats = None;
         self.log.line("session restart requested (retry)");
@@ -1217,8 +1311,10 @@ impl PreviewApp {
         self.serial_baud_error = None;
         self.serial_reset_error = None;
         self.paste_error = None;
+        self.screenshot_error = None;
         self.notice = None;
         self.texture = None;
+        self.last_consumed_frame = None;
         self.frame_size = None;
         self.frame_format = None;
         self.stats = PreviewStats::default();
@@ -1397,6 +1493,7 @@ impl PreviewApp {
         let mut request_reset_serial = false;
         let mut requested_usb_mode: Option<UsbMode> = None;
         let mut request_toggle_diagnostics = false;
+        let mut request_screenshot = false;
         let mut request_paste = false;
         let mut request_cancel_paste = false;
         let mut audio_popup_toggle = false;
@@ -1680,6 +1777,24 @@ impl PreviewApp {
                         .clicked()
                         {
                             request_fullscreen = true;
+                        }
+
+                        // Screenshot: save the current target frame as an image.
+                        let snapshot_tip = self.tf(
+                            "toolbar.snapshot_tip",
+                            &[("shortcut", SCREENSHOT_SHORTCUT_LABEL)],
+                        );
+                        if preview_theme::icon_button(
+                            ui,
+                            IconKind::Snapshot,
+                            palette::TEXT,
+                            false,
+                            !capturing,
+                        )
+                        .on_hover_text(snapshot_tip)
+                        .clicked()
+                        {
+                            request_screenshot = true;
                         }
 
                         // Diagnostics drawer toggle.
@@ -2048,6 +2163,9 @@ impl PreviewApp {
         }
         if request_toggle_diagnostics {
             self.diagnostics_open = !self.diagnostics_open;
+        }
+        if request_screenshot {
+            self.capture_screenshot();
         }
 
         if self.audio_popup_open {
@@ -3263,6 +3381,14 @@ impl PreviewApp {
         if self.fullscreen && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.toggle_fullscreen(ctx);
         }
+        if ctx.input_mut(|input| {
+            input.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::S,
+            )
+        }) {
+            self.capture_screenshot();
+        }
 
         // 1. Drain the latest discovery snapshot and drive the session.
         let mut got_snapshot = false;
@@ -3538,22 +3664,6 @@ fn frame_hash(data: &[u8]) -> u64 {
     hash ^ data.len() as u64
 }
 
-fn expand_bgra(frame: &Frame, scratch: &mut Vec<u8>) {
-    scratch.clear();
-    scratch.reserve(frame.data.len());
-    for pixel in frame.data.chunks_exact(4) {
-        scratch.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-    }
-}
-
-fn expand_rgb24(data: &[u8], scratch: &mut Vec<u8>) {
-    scratch.clear();
-    scratch.reserve(data.len() / 3 * 4);
-    for pixel in data.chunks_exact(3) {
-        scratch.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-    }
-}
-
 #[cfg(test)]
 mod screenshot;
 
@@ -3571,13 +3681,21 @@ mod tests {
     }
 
     #[test]
-    fn expanders_convert_bgra_and_rgb24_to_rgba() {
+    fn frame_to_rgba_normalizes_bgra_and_rgb24_for_preview() {
         let mut scratch = Vec::new();
         let bgra = Frame::new(1, 1, 1, FrameFormat::Bgra8, vec![30, 20, 10, 255]);
-        expand_bgra(&bgra, &mut scratch);
+        frame_to_rgba_into(
+            bgra.format,
+            &bgra.data,
+            bgra.width,
+            bgra.height,
+            &mut scratch,
+        )
+        .expect("convert BGRA frame");
         assert_eq!(scratch, vec![10, 20, 30, 255]);
 
-        expand_rgb24(&[1, 2, 3, 4, 5, 6], &mut scratch);
+        frame_to_rgba_into(FrameFormat::Rgb24, &[1, 2, 3, 4, 5, 6], 2, 1, &mut scratch)
+            .expect("convert RGB24 frame");
         assert_eq!(scratch, vec![1, 2, 3, 255, 4, 5, 6, 255]);
     }
 

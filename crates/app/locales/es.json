@@ -182,5 +182,9 @@
   "diagnostics.layout": "distribución",
   "paste.layout": "Distribución: {name} ({id})",
   "layout.switched": "Distribución de teclado: {name} ({id})",
-  "serial.reset_done": "CH9329 reiniciado"
+  "serial.reset_done": "CH9329 reiniciado",
+  "toolbar.snapshot_tip": "Guardar captura de pantalla ({shortcut})",
+  "screenshot.saved": "Captura de pantalla guardada: {path}",
+  "screenshot.no_frame": "Todavía no hay ningún fotograma de vídeo disponible",
+  "banner.screenshot": "Captura de pantalla: {error}"
 }

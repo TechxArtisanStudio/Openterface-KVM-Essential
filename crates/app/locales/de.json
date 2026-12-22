@@ -182,5 +182,9 @@
   "diagnostics.layout": "Layout",
   "paste.layout": "Layout: {name} ({id})",
   "layout.switched": "Tastaturlayout: {name} ({id})",
-  "serial.reset_done": "CH9329 zurückgesetzt"
+  "serial.reset_done": "CH9329 zurückgesetzt",
+  "toolbar.snapshot_tip": "Screenshot speichern ({shortcut})",
+  "screenshot.saved": "Screenshot gespeichert: {path}",
+  "screenshot.no_frame": "Noch kein Videobild verfügbar",
+  "banner.screenshot": "Screenshot: {error}"
 }

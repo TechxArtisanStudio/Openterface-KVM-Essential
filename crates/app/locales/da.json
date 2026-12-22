@@ -182,5 +182,9 @@
   "diagnostics.layout": "layout",
   "paste.layout": "Layout: {name} ({id})",
   "layout.switched": "Tastaturlayout: {name} ({id})",
-  "serial.reset_done": "CH9329 nulstillet"
+  "serial.reset_done": "CH9329 nulstillet",
+  "toolbar.snapshot_tip": "Gem skærmbillede ({shortcut})",
+  "screenshot.saved": "Skærmbillede gemt: {path}",
+  "screenshot.no_frame": "Ingen videoramme tilgængelige endnu",
+  "banner.screenshot": "Skærmbillede: {error}"
 }

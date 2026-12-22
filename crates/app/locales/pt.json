@@ -182,5 +182,9 @@
   "diagnostics.layout": "layout",
   "paste.layout": "Layout: {name} ({id})",
   "layout.switched": "Layout do teclado: {name} ({id})",
-  "serial.reset_done": "CH9329 redefinido"
+  "serial.reset_done": "CH9329 redefinido",
+  "toolbar.snapshot_tip": "Salvar captura de tela ({shortcut})",
+  "screenshot.saved": "Captura de tela salva: {path}",
+  "screenshot.no_frame": "Nenhum quadro de vídeo disponível ainda",
+  "banner.screenshot": "Captura de tela: {error}"
 }

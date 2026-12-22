@@ -182,5 +182,9 @@
   "diagnostics.layout": "레이아웃",
   "paste.layout": "레이아웃: {name} ({id})",
   "layout.switched": "키보드 레이아웃: {name} ({id})",
-  "serial.reset_done": "CH9329 재설정 완료"
+  "serial.reset_done": "CH9329 재설정 완료",
+  "toolbar.snapshot_tip": "스크린샷 저장 ({shortcut})",
+  "screenshot.saved": "스크린샷 저장됨: {path}",
+  "screenshot.no_frame": "아직 사용 가능한 비디오 프레임이 없습니다",
+  "banner.screenshot": "스크린샷: {error}"
 }

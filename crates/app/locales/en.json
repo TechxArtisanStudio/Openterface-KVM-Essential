@@ -182,5 +182,9 @@
   "diagnostics.layout": "layout",
   "paste.layout": "Layout: {name} ({id})",
   "layout.switched": "Keyboard layout: {name} ({id})",
-  "serial.reset_done": "CH9329 reset"
+  "serial.reset_done": "CH9329 reset",
+  "toolbar.snapshot_tip": "Save a screenshot ({shortcut})",
+  "screenshot.saved": "Screenshot saved: {path}",
+  "screenshot.no_frame": "No video frame available yet",
+  "banner.screenshot": "Screenshot: {error}"
 }

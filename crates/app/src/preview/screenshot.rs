@@ -534,7 +534,8 @@ impl Fixture {
         let t0 = Instant::now();
         let presence = app.session.backend().presence();
         app.session.poll(t0, presence.clone());
-        app.session.poll(t0 + debounce + Duration::from_millis(100), presence);
+        app.session
+            .poll(t0 + debounce + Duration::from_millis(100), presence);
         Self {
             ctx,
             app,
@@ -626,6 +627,7 @@ fn default_settings() -> PreviewSettings {
         ch9329_baudrate: None,
         ui_language: None,
         keyboard_layout: Some("qwertz_de".to_string()),
+        screenshot_dir: None,
     }
 }
 
@@ -786,10 +788,7 @@ fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
     let absent_presence = fixture.app.session.backend().presence();
     fixture.app.session.poll(t0, absent_presence.clone());
     let loss_committed = t0 + debounce + Duration::from_millis(20);
-    fixture
-        .app
-        .session
-        .poll(loss_committed, absent_presence);
+    fixture.app.session.poll(loss_committed, absent_presence);
     assert_eq!(
         fixture.app.session.state(),
         SessionState::Reconnecting,
@@ -813,10 +812,7 @@ fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
     let observed = loss_committed + Duration::from_millis(10);
     fixture.app.session.poll(observed, present.clone());
     let restored_committed = observed + debounce + Duration::from_millis(10);
-    fixture
-        .app
-        .session
-        .poll(restored_committed, present);
+    fixture.app.session.poll(restored_committed, present);
     // On Linux the debounce (1.5 s) outlasts the reconnect interval (1 s), so
     // committing the restored device already triggers the first retry. Elsewhere
     // the retry is due after the interval and driven explicitly with `tick`.

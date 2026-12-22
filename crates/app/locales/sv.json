@@ -182,5 +182,9 @@
   "diagnostics.layout": "layout",
   "paste.layout": "Layout: {name} ({id})",
   "layout.switched": "Tangentbordslayout: {name} ({id})",
-  "serial.reset_done": "CH9329 återställd"
+  "serial.reset_done": "CH9329 återställd",
+  "toolbar.snapshot_tip": "Spara skärmbild ({shortcut})",
+  "screenshot.saved": "Skärmbild sparat: {path}",
+  "screenshot.no_frame": "Ingen videobildruta tillgänglig ännu",
+  "banner.screenshot": "Skärmbild: {error}"
 }

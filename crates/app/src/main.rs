@@ -38,6 +38,9 @@ mod preview_settings;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod preview_theme;
 mod probe;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod screenshot_mode;
+mod snapshots;
 mod video;
 #[cfg(target_os = "windows")]
 mod windows_audio;
@@ -52,6 +55,7 @@ use openterface_input::LayoutCatalog;
 use openterface_platform::{
     enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
 };
+use openterface_video::{SnapshotFormat, SnapshotRegion};
 
 use crate::i18n::LanguagePreference;
 use crate::probe::{build_report, render_json, render_text};
@@ -67,6 +71,10 @@ USAGE:
                         [--save-frame-index <n>] [--log <path>]
     openterface --audio [--json] [--device <input-uid>] [--duration-ms <n>]
                         [--volume <0-100>] [--mute] [--log <path>]
+    openterface --screenshot [--json] [--device <unique-id>]
+                        [--output <path>] [--format <png|jpg>]
+                        [--quality <1-100>] [--region <x,y,w,h>]
+                        [--max-width <px>] [--timeout-ms <n>] [--log <path>]
     openterface --preview [--device <unique-id>] [--log <path>]
                         [--language <auto|code>] [--keyboard-layout <id>]
     openterface --version
@@ -83,6 +91,22 @@ OPTIONS:
     --audio            Loop target audio from the matched Openterface USB audio
                        input to the system default output and report loopback
                        statistics (CoreAudio on macOS, WASAPI on Windows)
+    --screenshot       Capture one video frame without opening a window and
+                       save it as PNG or JPEG. Default output is
+                       <Pictures>/Openterface/openterface_<YYYYMMDD-HHMMSS-mmm>.png
+                       (or the configured screenshot_dir). Exit codes follow
+                       --video: 0 success, 2 usage, 3 permission, 4 no signal /
+                       timeout, 5 device not found, 6 unsupported
+    --output           Explicit output file path for --screenshot (overwritten
+                       atomically). A .jpg/.jpeg extension selects JPEG unless
+                       --format is given
+    --format           Screenshot image format for --screenshot: png or jpg
+                       (default: png, or inferred from the --output extension)
+    --quality          JPEG quality for --screenshot: 1-100 (default: 85)
+    --region           Crop region for --screenshot in video pixels:
+                       x,y,width,height (default: the full frame)
+    --max-width        Scale the --screenshot output down to at most this
+                       width in pixels (preserves aspect ratio, never upscales)
     --preview          Open the egui preview window streaming the captured video
                        (AVFoundation on macOS, Media Foundation on Windows) with a toolbar (session state,
                        Retry, device selector, CH9329 baudrate selector, USB host/target switch, mouse
@@ -111,13 +135,13 @@ OPTIONS:
                        preference (default: saved preference, then qwerty_us).
                        Runtime switching is also available from the toolbar
                        keyboard layout button
-    --device           Video device unique id / camera path for --video/--preview,
-                       or audio input unique id for --audio (default: the matched
-                       Openterface device; audio never falls back to the default
-                       microphone)
+    --device           Video device unique id / camera path for
+                       --video/--preview/--screenshot, or audio input unique id
+                       for --audio (default: the matched Openterface device;
+                       audio never falls back to the default microphone)
     --frames           Number of frames to measure with --video (default: 30)
-    --timeout-ms       Overall capture deadline for --video in milliseconds
-                       (default: 5000)
+    --timeout-ms       Overall capture deadline for --video/--screenshot in
+                       milliseconds (default: 5000)
     --duration-ms      How long --audio runs the loopback before reporting
                        (default: 1500)
     --volume           Output volume percentage for --audio (0-100, default: 80)
@@ -131,7 +155,8 @@ OPTIONS:
     --serial-path      Override the serial port used by --hardware
                        (default: first /dev/cu.usbmodem* on macOS, first
                        /dev/ttyUSB*/ttyACM* on Linux, or COM on Windows)
-    --json             JSON output (with --probe, --hardware, --video or --audio)
+    --json             JSON output (with --probe, --hardware, --video,
+                       --screenshot or --audio)
     --all              Include unrelated USB devices in --probe output
     -V, --version      Print app and Core versions
     -h, --help         Print this help";
@@ -224,6 +249,7 @@ fn main() -> ExitCode {
     let mut video_mode = false;
     let mut audio_mode = false;
     let mut preview_mode = false;
+    let mut screenshot_mode = false;
     let mut json = false;
     let mut all = false;
     let mut serial_path: Option<String> = None;
@@ -232,6 +258,11 @@ fn main() -> ExitCode {
     let mut timeout_ms: u64 = 5_000;
     let mut save_frame: Option<String> = None;
     let mut save_frame_index: u32 = 0;
+    let mut output: Option<String> = None;
+    let mut format: Option<SnapshotFormat> = None;
+    let mut quality: u32 = 85;
+    let mut region: Option<SnapshotRegion> = None;
+    let mut max_width: Option<u32> = None;
     let mut duration_ms: u64 = 1_500;
     let mut volume: u32 = 80;
     let mut mute = false;
@@ -247,6 +278,7 @@ fn main() -> ExitCode {
             "--video" => video_mode = true,
             "--audio" => audio_mode = true,
             "--preview" => preview_mode = true,
+            "--screenshot" => screenshot_mode = true,
             "--mute" => mute = true,
             "--json" => json = true,
             "--all" => all = true,
@@ -289,6 +321,64 @@ fn main() -> ExitCode {
             },
             "--save-frame-index" => match parse_u32_arg("--save-frame-index", iter.next()) {
                 Ok(value) => save_frame_index = value,
+                Err(()) => return ExitCode::from(EXIT_USAGE),
+            },
+            "--output" => match iter.next() {
+                Some(value) if !value.trim().is_empty() => output = Some(value.clone()),
+                Some(_) => {
+                    eprintln!("--output requires a non-empty file path");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                None => {
+                    eprintln!("--output requires a file path");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            },
+            "--format" => match iter.next() {
+                Some(value) => match SnapshotFormat::parse(value) {
+                    Some(parsed) => format = Some(parsed),
+                    None => {
+                        eprintln!("--format expects png or jpg (got '{value}')");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                },
+                None => {
+                    eprintln!("--format requires a value (png or jpg)");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            },
+            "--quality" => match parse_u32_arg("--quality", iter.next()) {
+                Ok(value) if (1..=100).contains(&value) => quality = value,
+                Ok(_) => {
+                    eprintln!("--quality must be between 1 and 100");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                Err(()) => return ExitCode::from(EXIT_USAGE),
+            },
+            "--region" => match iter.next() {
+                Some(value) => match crate::snapshots::parse_region(value) {
+                    Ok(parsed) => region = Some(parsed),
+                    Err(error) => {
+                        eprintln!("--region: {error}");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                },
+                None => {
+                    eprintln!("--region requires x,y,width,height");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            },
+            "--max-width" => match parse_u32_arg("--max-width", iter.next()) {
+                Ok(value) if (1..=openterface_video::MAX_SNAPSHOT_MAX_WIDTH).contains(&value) => {
+                    max_width = Some(value)
+                }
+                Ok(value) => {
+                    eprintln!(
+                        "--max-width must be between 1 and {} (got {value})",
+                        openterface_video::MAX_SNAPSHOT_MAX_WIDTH
+                    );
+                    return ExitCode::from(EXIT_USAGE);
+                }
                 Err(()) => return ExitCode::from(EXIT_USAGE),
             },
             "--duration-ms" => match parse_u64_arg("--duration-ms", iter.next()) {
@@ -384,15 +474,24 @@ fn main() -> ExitCode {
         video_mode,
         preview_mode,
         audio_mode,
+        screenshot_mode,
     ];
     if modes.iter().filter(|selected| **selected).count() > 1 {
-        eprintln!("--probe, --hardware, --video, --preview and --audio are mutually exclusive");
+        eprintln!(
+            "--probe, --hardware, --video, --preview, --audio and --screenshot are mutually exclusive"
+        );
         return ExitCode::from(EXIT_USAGE);
     }
 
-    if !probe_mode && !hardware_mode && !video_mode && !preview_mode && !audio_mode {
+    if !probe_mode
+        && !hardware_mode
+        && !video_mode
+        && !preview_mode
+        && !audio_mode
+        && !screenshot_mode
+    {
         eprintln!(
-            "no command given; try --probe, --hardware, --video, --audio, --preview or --help"
+            "no command given; try --probe, --hardware, --video, --audio, --preview, --screenshot or --help"
         );
         return ExitCode::from(EXIT_USAGE);
     }
@@ -408,13 +507,19 @@ fn main() -> ExitCode {
     }
 
     let audio_option_used = duration_ms != 1_500 || volume != 80 || mute;
+    let screenshot_option_used = output.is_some()
+        || format.is_some()
+        || quality != 85
+        || region.is_some()
+        || max_width.is_some();
     let video_option_used = device.is_some()
         || frames != 30
         || timeout_ms != 5_000
         || save_frame.is_some()
         || save_frame_index != 0
         || log_path.is_some()
-        || audio_option_used;
+        || audio_option_used
+        || screenshot_option_used;
     let audio_only_used = audio_option_used;
 
     if probe_mode {
@@ -424,7 +529,7 @@ fn main() -> ExitCode {
         }
         if video_option_used {
             eprintln!(
-                "--device/--frames/--timeout-ms/--save-frame/--duration-ms/--volume/--mute/--log only apply to --video, --preview or --audio"
+                "--device/--frames/--timeout-ms/--save-frame/--duration-ms/--volume/--mute/--log/--output/--format/--quality/--region/--max-width only apply to --video, --preview, --audio or --screenshot"
             );
             return ExitCode::from(EXIT_USAGE);
         }
@@ -444,7 +549,7 @@ fn main() -> ExitCode {
     if hardware_mode {
         if video_option_used {
             eprintln!(
-                "--device/--frames/--timeout-ms/--save-frame/--duration-ms/--volume/--mute/--log only apply to --video, --preview or --audio"
+                "--device/--frames/--timeout-ms/--save-frame/--duration-ms/--volume/--mute/--log/--output/--format/--quality/--region/--max-width only apply to --video, --preview, --audio or --screenshot"
             );
             return ExitCode::from(EXIT_USAGE);
         }
@@ -458,6 +563,12 @@ fn main() -> ExitCode {
         }
         if audio_only_used {
             eprintln!("--duration-ms/--volume/--mute only apply to --audio");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        if screenshot_option_used {
+            eprintln!(
+                "--output/--format/--quality/--region/--max-width only apply to --screenshot"
+            );
             return ExitCode::from(EXIT_USAGE);
         }
         if let Some(path) = log_path.as_deref() {
@@ -489,6 +600,61 @@ fn main() -> ExitCode {
         return ExitCode::from(outcome.exit_code);
     }
 
+    if screenshot_mode {
+        if serial_path.is_some() {
+            eprintln!("--serial-path only applies to --hardware");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        if frames != 30 || save_frame.is_some() || save_frame_index != 0 {
+            eprintln!("--frames/--save-frame/--save-frame-index only apply to --video");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        if audio_only_used {
+            eprintln!("--duration-ms/--volume/--mute only apply to --audio");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            if let Some(path) = log_path.as_deref() {
+                video::set_diagnostic_log_path(Some(Path::new(path)));
+            }
+            let options = screenshot_mode::ScreenshotOptions {
+                device,
+                timeout_ms,
+                output,
+                format,
+                quality: quality as u8,
+                region,
+                max_width,
+            };
+            let outcome = screenshot_mode::run(&options);
+            let rendered = if json {
+                screenshot_mode::render_json(&outcome.report)
+            } else {
+                screenshot_mode::render_text(&outcome.report)
+            };
+            if let Some(path) = log_path.as_deref() {
+                if let Err(error) = video::append_log(Path::new(path), &rendered) {
+                    eprintln!("warning: {error}");
+                }
+            }
+            if json {
+                println!("{rendered}");
+            } else {
+                print!("{rendered}");
+            }
+            return ExitCode::from(outcome.exit_code);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (
+                device, timeout_ms, output, format, quality, region, max_width, log_path, json,
+            );
+            eprintln!("--screenshot is only implemented on macOS, Linux and Windows in this phase");
+            return ExitCode::from(video::EXIT_UNSUPPORTED);
+        }
+    }
+
     if audio_mode {
         if serial_path.is_some() {
             eprintln!("--serial-path only applies to --hardware");
@@ -496,6 +662,12 @@ fn main() -> ExitCode {
         }
         if frames != 30 || timeout_ms != 5_000 || save_frame.is_some() || save_frame_index != 0 {
             eprintln!("--frames/--timeout-ms/--save-frame only apply to --video");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        if screenshot_option_used {
+            eprintln!(
+                "--output/--format/--quality/--region/--max-width only apply to --screenshot"
+            );
             return ExitCode::from(EXIT_USAGE);
         }
         if let Some(path) = log_path.as_deref() {
@@ -537,6 +709,10 @@ fn main() -> ExitCode {
     }
     if frames != 30 || timeout_ms != 5_000 || save_frame.is_some() || save_frame_index != 0 {
         eprintln!("--frames/--timeout-ms/--save-frame only apply to --video");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    if screenshot_option_used {
+        eprintln!("--output/--format/--quality/--region/--max-width only apply to --screenshot");
         return ExitCode::from(EXIT_USAGE);
     }
     if audio_only_used {

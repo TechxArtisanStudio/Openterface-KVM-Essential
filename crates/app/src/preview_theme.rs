@@ -157,6 +157,8 @@ pub enum IconKind {
     Warning,
     /// Globe (interface language picker).
     Language,
+    /// Camera (save a screenshot of the current preview frame).
+    Snapshot,
 }
 
 /// Paint `kind` centered inside `rect`, scaling strokes with `rect.width()`.
@@ -275,6 +277,19 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
                 .collect();
             painter.add(line(meridian));
             painter.add(line(vec![p(0.14, 0.50), p(0.86, 0.50)]));
+        }
+        IconKind::Snapshot => {
+            // Camera body with a raised viewfinder bump and a lens ring.
+            painter.add(rounded(p(0.08, 0.28), p(0.92, 0.84), 0.10, w));
+            painter.add(line(vec![
+                p(0.32, 0.28),
+                p(0.39, 0.16),
+                p(0.61, 0.16),
+                p(0.68, 0.28),
+            ]));
+            painter.circle_stroke(p(0.50, 0.56), s * 0.17, stroke);
+            painter.circle_filled(p(0.50, 0.56), s * 0.055, color);
+            painter.circle_filled(p(0.79, 0.39), s * 0.035, color);
         }
     }
 }

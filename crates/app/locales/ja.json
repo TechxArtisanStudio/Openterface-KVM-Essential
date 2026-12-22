@@ -182,5 +182,9 @@
   "diagnostics.layout": "レイアウト",
   "paste.layout": "レイアウト：{name}（{id}）",
   "layout.switched": "キーボードレイアウト：{name}（{id}）",
-  "serial.reset_done": "CH9329 をリセットしました"
+  "serial.reset_done": "CH9329 をリセットしました",
+  "toolbar.snapshot_tip": "スクリーンショットを保存 ({shortcut})",
+  "screenshot.saved": "スクリーンショットを保存しました: {path}",
+  "screenshot.no_frame": "利用可能なビデオフレームがまだありません",
+  "banner.screenshot": "スクリーンショット: {error}"
 }
