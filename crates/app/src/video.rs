@@ -1,4 +1,7 @@
-#![cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    allow(dead_code)
+)]
 //! `--video` diagnostics and shared video report types.
 //!
 //! The host-independent parts (report model, text/JSON rendering, PPM frame
@@ -72,6 +75,13 @@ pub struct MfDeviceView {
     pub name: String,
 }
 
+/// Camera entry as seen by V4L2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct V4l2DeviceView {
+    pub unique_id: String,
+    pub name: String,
+}
+
 /// Capture statistics for one `--video` run.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct CaptureCounters {
@@ -111,6 +121,7 @@ pub struct VideoReport {
     pub platform_cameras: Vec<PlatformCameraView>,
     pub avf_devices: Vec<AvfDeviceView>,
     pub mf_devices: Vec<MfDeviceView>,
+    pub v4l2_devices: Vec<V4l2DeviceView>,
     pub formats: Vec<String>,
     pub negotiated_format: Option<String>,
     pub capture: Option<CaptureCounters>,
@@ -133,6 +144,7 @@ impl VideoReport {
             platform_cameras: Vec::new(),
             avf_devices: Vec::new(),
             mf_devices: Vec::new(),
+            v4l2_devices: Vec::new(),
             formats: Vec::new(),
             negotiated_format: None,
             capture: None,
@@ -183,7 +195,11 @@ pub fn set_diagnostic_log_path(path: Option<&Path>) {
     {
         openterface_video::set_mf_log_path(path);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        openterface_video::set_v4l2_log_path(path);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = path;
     }
@@ -213,7 +229,11 @@ pub fn run(options: &VideoOptions) -> VideoOutcome {
     {
         crate::windows_video::fill_and_capture(&mut report, options);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_video::fill_and_capture(&mut report, options);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = options;
         report.backend = "none".to_string();
@@ -281,6 +301,20 @@ pub fn render_text(report: &VideoReport) -> String {
     if report.backend == "Media Foundation" || !report.mf_devices.is_empty() {
         out.push_str(&format!("mf devices: {}\n", report.mf_devices.len()));
         for device in &report.mf_devices {
+            out.push_str(&format!(
+                "  - {}  unique_id={}\n",
+                if device.name.is_empty() {
+                    "(unnamed)"
+                } else {
+                    &device.name
+                },
+                device.unique_id
+            ));
+        }
+    }
+    if report.backend == "V4L2" || !report.v4l2_devices.is_empty() {
+        out.push_str(&format!("v4l2 devices: {}\n", report.v4l2_devices.len()));
+        for device in &report.v4l2_devices {
             out.push_str(&format!(
                 "  - {}  unique_id={}\n",
                 if device.name.is_empty() {
@@ -423,7 +457,10 @@ pub fn write_ppm(path: &str, frame: &Frame) -> Result<usize, String> {
 }
 
 /// Matched Openterface camera candidate for automatic device selection.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CameraCandidate {
     pub unique_id: String,
@@ -434,7 +471,10 @@ pub struct CameraCandidate {
 
 /// Sort camera candidates so KVM-GO Gen3 / chip-register devices come first,
 /// with a stable device id tie-breaker.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    allow(dead_code)
+)]
 pub fn order_camera_candidates(mut candidates: Vec<CameraCandidate>) -> Vec<CameraCandidate> {
     candidates.sort_by_key(|candidate| {
         (
@@ -471,14 +511,17 @@ pub fn prepare_preview(device: Option<&str>) -> Result<PreviewSource, PreviewPre
     {
         crate::windows_video::prepare_preview(device)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_video::prepare_preview(device)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = device;
         Err(PreviewPrepareError {
             exit_code: EXIT_UNSUPPORTED,
-            message:
-                "video preview is only implemented on macOS and Windows in this phase (Linux V4L2 pending)"
-                    .to_string(),
+            message: "video preview is only implemented on macOS, Linux and Windows in this phase"
+                .to_string(),
         })
     }
 }
@@ -500,7 +543,14 @@ pub fn native_camera_ids() -> Vec<String> {
             .map(|device| device.unique_id)
             .collect()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        openterface_video::list_v4l2_devices()
+            .into_iter()
+            .map(|device| device.unique_id)
+            .collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -516,7 +566,11 @@ pub fn open_preview_source(device_unique_id: &str) -> Result<PreviewSource, Stri
     {
         crate::windows_video::open_preview_source(device_unique_id)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_video::open_preview_source(device_unique_id)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = device_unique_id;
         Err("video preview is not supported on this platform".to_string())
@@ -524,7 +578,7 @@ pub fn open_preview_source(device_unique_id: &str) -> Result<PreviewSource, Stri
 }
 
 /// Map a [`VideoError`] to `(exit_code, error_kind, message)` for reports.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 pub(crate) fn map_video_error(error: &openterface_video::VideoError) -> (u8, &'static str, String) {
     use openterface_video::VideoError;
     match error {
@@ -564,7 +618,13 @@ fn camera_permission_message(error: &openterface_video::VideoError) -> String {
             "{error}: enable camera access for desktop apps in Windows Settings > Privacy & security > Camera"
         )
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "{error}: ensure the user can open the video device (add the user to the 'video' group or grant access to /dev/video* via udev)"
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         format!("{error}: camera permission is unavailable")
     }
@@ -785,6 +845,38 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("345f:2132"));
+    }
+
+    #[test]
+    fn v4l2_report_renders_v4l2_devices_and_json() {
+        let mut report = VideoReport::new();
+        report.backend = "V4L2".to_string();
+        report.v4l2_devices.push(V4l2DeviceView {
+            unique_id: "/dev/video0".to_string(),
+            name: "Openterface: Openterface".to_string(),
+        });
+        report.platform_cameras.push(PlatformCameraView {
+            name: "Openterface: Openterface".to_string(),
+            unique_id: "/dev/video0".to_string(),
+            vendor_id: Some(0x534D),
+            product_id: Some(0x2109),
+            usb_location: None,
+            matched_device: Some("534d:2109@2.1".to_string()),
+        });
+        report.succeed();
+        let text = render_text(&report);
+        assert!(text.contains("Openterface video diagnostics (V4L2)"));
+        assert!(text.contains("v4l2 devices: 1"));
+        assert!(text.contains("unique_id=/dev/video0"));
+        assert!(!text.contains("avf devices:"));
+        assert!(!text.contains("mf devices:"));
+        let json: serde_json::Value = serde_json::from_str(&render_json(&report)).expect("json");
+        assert_eq!(json["backend"], "V4L2");
+        assert_eq!(json["v4l2_devices"][0]["unique_id"], "/dev/video0");
+        assert_eq!(
+            json["platform_cameras"][0]["matched_device"],
+            "534d:2109@2.1"
+        );
     }
 
     #[test]

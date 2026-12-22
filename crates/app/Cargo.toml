@@ -26,6 +26,14 @@ sys-locale = "0.3.2"
 eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux needs an explicit windowing feature: `glow` alone leaves `egui-winit`
+# without X11/Wayland support, so the window never opens. Both backends are
+# compiled in and selected at runtime by winit (Wayland when
+# `WAYLAND_DISPLAY` is set, otherwise X11).
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true
 

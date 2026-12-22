@@ -274,7 +274,54 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::fs;
+
+    use super::CameraDescriptor;
+    use crate::linux::usb_device_ancestor;
+
+    /// Enumerate V4L2 capture nodes (`/sys/class/video4linux/video*`).
+    ///
+    /// Only `index == 0` nodes are cameras; `index == 1` nodes are UVC
+    /// metadata devices. Each node is paired with the USB VID/PID of its
+    /// ancestor in sysfs; `unique_id` is the `/dev/videoN` device path.
+    pub fn enumerate() -> Vec<CameraDescriptor> {
+        let mut cameras = Vec::new();
+        let Ok(entries) = fs::read_dir("/sys/class/video4linux") else {
+            return cameras;
+        };
+        for entry in entries.flatten() {
+            let node = entry.file_name().to_string_lossy().into_owned();
+            if !node.starts_with("video") {
+                continue;
+            }
+            let dir = entry.path();
+            let index = fs::read_to_string(dir.join("index"))
+                .map(|text| text.trim().to_string())
+                .unwrap_or_else(|_| "0".to_string());
+            if index != "0" {
+                continue;
+            }
+            let name = fs::read_to_string(dir.join("name"))
+                .map(|text| text.trim().to_string())
+                .unwrap_or_default();
+            let usb = usb_device_ancestor(&dir.join("device"));
+            cameras.push(CameraDescriptor {
+                name,
+                vendor_id: usb.as_ref().map(|(vid, _, _)| *vid),
+                product_id: usb.as_ref().map(|(_, pid, _)| *pid),
+                unique_id: format!("/dev/{node}"),
+                // sysfs devpaths are not numeric location ids.
+                usb_location: None,
+            });
+        }
+        cameras.sort_by(|a, b| a.unique_id.cmp(&b.unique_id));
+        cameras
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod imp {
     use super::CameraDescriptor;
 

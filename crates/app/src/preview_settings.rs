@@ -127,11 +127,31 @@ impl PreviewSettings {
                     .join("Openterface"),
             )
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(target_os = "linux")]
+        {
+            let xdg = std::env::var_os("XDG_CONFIG_HOME");
+            let home = std::env::var_os("HOME");
+            linux_config_dir(xdg.as_deref(), home.as_deref())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             None
         }
     }
+}
+
+/// Linux follows the XDG base directory spec: `$XDG_CONFIG_HOME/openterface`
+/// when set (non-empty), otherwise `~/.config/openterface`.
+#[cfg(target_os = "linux")]
+fn linux_config_dir(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("openterface"));
+    }
+    let home = home.filter(|value| !value.is_empty())?;
+    Some(PathBuf::from(home).join(".config").join("openterface"))
 }
 
 /// Built-in layouts plus user layouts from `<settings_dir>/keyboards/*.json`
@@ -333,6 +353,27 @@ mod tests {
         assert_eq!(loaded.keyboard_layout, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_config_dir_prefers_xdg_config_home_then_home() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            linux_config_dir(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/xdg/openterface"))
+        );
+        assert_eq!(
+            linux_config_dir(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config/openterface"))
+        );
+        assert_eq!(
+            linux_config_dir(None, Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config/openterface"))
+        );
+        assert_eq!(linux_config_dir(None, None), None);
+        assert_eq!(linux_config_dir(None, Some(OsStr::new(""))), None);
     }
 
     #[test]

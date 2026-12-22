@@ -1,4 +1,4 @@
-//! Host clipboard text reader for Host Paste (macOS / Windows).
+//! Host clipboard text reader for Host Paste (macOS / Linux / Windows).
 
 #[cfg(target_os = "windows")]
 mod platform {
@@ -74,6 +74,78 @@ mod platform {
             assert_eq!(decode_utf16_units(&units), "Paste");
             assert_eq!(decode_utf16_units(&[]), "");
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::process::Command;
+
+    /// Command-line clipboard readers tried in order. There is no stable
+    /// desktop-neutral clipboard API on Linux, so we shell out to the common
+    /// tools: `wl-paste` for Wayland sessions (preferred when
+    /// `WAYLAND_DISPLAY` is set), plus `xclip`/`xsel` for X11/XWayland.
+    struct Reader {
+        program: &'static str,
+        args: &'static [&'static str],
+    }
+
+    const WAYLAND_READERS: &[Reader] = &[Reader {
+        program: "wl-paste",
+        args: &["--no-newline"],
+    }];
+    const X11_READERS: &[Reader] = &[
+        Reader {
+            program: "xclip",
+            args: &["-selection", "clipboard", "-o"],
+        },
+        Reader {
+            program: "xsel",
+            args: &["--clipboard", "--output"],
+        },
+    ];
+
+    pub fn read_text() -> Result<String, String> {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+        let ordered: Vec<&Reader> = if wayland {
+            WAYLAND_READERS
+                .iter()
+                .chain(X11_READERS.iter())
+                .collect()
+        } else {
+            X11_READERS
+                .iter()
+                .chain(WAYLAND_READERS.iter())
+                .collect()
+        };
+        let mut errors = Vec::new();
+        for reader in ordered {
+            match Command::new(reader.program).args(reader.args).output() {
+                Ok(output) if output.status.success() => {
+                    return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+                }
+                Ok(output) => {
+                    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    errors.push(format!(
+                        "{} failed ({}{})",
+                        reader.program,
+                        output.status,
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {detail}")
+                        }
+                    ));
+                }
+                Err(error) => {
+                    errors.push(format!("{} failed to start: {error}", reader.program));
+                }
+            }
+        }
+        Err(format!(
+            "no clipboard tool available ({})",
+            errors.join("; ")
+        ))
     }
 }
 

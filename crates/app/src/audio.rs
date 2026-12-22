@@ -1,9 +1,13 @@
-#![cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    allow(dead_code)
+)]
 //! `--audio` diagnostics and shared audio report types.
 //!
 //! Host-independent parts (report model, text/JSON rendering, error mapping,
 //! preview audio handle type) compile on every platform; the macOS CoreAudio
-//! implementation lives in `macos_audio.rs`.
+//! implementation lives in `macos_audio.rs`, Windows WASAPI in
+//! `windows_audio.rs` and Linux ALSA in `linux_audio.rs`.
 
 use std::fs;
 use std::path::Path;
@@ -219,11 +223,15 @@ pub fn set_diagnostic_log_path(path: Option<&Path>) {
     {
         openterface_audio::set_audio_log_path(path);
     }
+    #[cfg(target_os = "linux")]
+    {
+        openterface_audio::set_audio_log_path(path);
+    }
     #[cfg(target_os = "windows")]
     {
         openterface_audio::set_audio_log_path(path);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = path;
     }
@@ -249,18 +257,22 @@ pub fn run(options: &AudioOptions) -> AudioOutcome {
     {
         crate::macos_audio::fill_and_run(&mut report, options);
     }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_audio::fill_and_run(&mut report, options);
+    }
     #[cfg(target_os = "windows")]
     {
         crate::windows_audio::fill_and_run(&mut report, options);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = options;
         report.backend = "none".to_string();
         report.fail(
             EXIT_UNSUPPORTED,
             "backend_unsupported",
-            "native audio loopback is not implemented for this platform (Linux ALSA pending)",
+            "native audio loopback is not implemented for this platform",
         );
     }
     let exit_code = report.exit_code;
@@ -276,11 +288,15 @@ pub fn prepare_preview_audio() -> Result<PreviewAudio, String> {
     {
         crate::macos_audio::prepare_preview_audio()
     }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_audio::prepare_preview_audio()
+    }
     #[cfg(target_os = "windows")]
     {
         crate::windows_audio::prepare_preview_audio()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Err("audio loopback is not supported on this platform".to_string())
     }
@@ -293,11 +309,15 @@ pub fn present_audio_keys() -> Vec<String> {
     {
         crate::macos_audio::present_audio_keys()
     }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_audio::present_audio_keys()
+    }
     #[cfg(target_os = "windows")]
     {
         crate::windows_audio::present_audio_keys()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -334,13 +354,19 @@ fn audio_permission_message(error: &AudioError) -> String {
             "{error}: grant Microphone access in System Settings > Privacy & Security > Microphone (or run the bundled app from scripts/macos-bundle.sh); audio stays silent without it"
         )
     }
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "{error}: grant access to the audio device (add the user to the audio group and check /dev/snd and PipeWire/ALSA permissions); audio stays silent without it"
+        )
+    }
     #[cfg(target_os = "windows")]
     {
         format!(
             "{error}: enable microphone access for desktop apps in Windows Settings > Privacy & security > Microphone; audio stays silent without it"
         )
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         format!("{error}: microphone permission is unavailable; audio stays silent without it")
     }

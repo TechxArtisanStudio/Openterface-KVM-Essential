@@ -31,6 +31,10 @@ use serde::Serialize;
 const HID_LABEL: &str = "iokit";
 #[cfg(target_os = "macos")]
 const SERIAL_LABEL: &str = "posix";
+#[cfg(target_os = "linux")]
+const HID_LABEL: &str = "hidraw";
+#[cfg(target_os = "linux")]
+const SERIAL_LABEL: &str = "posix";
 #[cfg(target_os = "windows")]
 const HID_LABEL: &str = "win32";
 #[cfg(target_os = "windows")]
@@ -414,7 +418,7 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
         Some(path) => recorder.pass("serial.port", path),
         None => recorder.fail(
             "serial.port",
-            "no serial port found (macOS /dev/cu.usbmodem* or Windows COM)",
+            "no serial port found (macOS /dev/cu.usbmodem* or Windows COM or Linux /dev/ttyUSB*/ttyACM*)",
         ),
     }
 

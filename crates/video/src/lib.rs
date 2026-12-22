@@ -27,6 +27,9 @@ pub mod source;
 #[cfg(target_os = "macos")]
 pub mod avf;
 
+#[cfg(target_os = "linux")]
+pub mod v4l2;
+
 pub use avf_format::{
     formats_from_ranges, fps_supported, pixel_format_for_fourcc, select_range_for_format,
     AvfFormatRange, FOURCC_BGRA, FOURCC_NV12_FULL_RANGE, FOURCC_NV12_VIDEO_RANGE, FOURCC_YUY2,
@@ -63,4 +66,10 @@ pub use avf::{
     authorization_status, list_avf_devices, list_formats as list_avf_formats, raw_formats,
     request_permission, set_log_path as set_avf_log_path, AvfAuthorization, AvfDeviceInfo,
     AvfVideoSource,
+};
+
+#[cfg(target_os = "linux")]
+pub use v4l2::{
+    list_formats as list_v4l2_formats, list_v4l2_devices, set_log_path as set_v4l2_log_path,
+    V4l2DeviceInfo, V4l2VideoSource,
 };

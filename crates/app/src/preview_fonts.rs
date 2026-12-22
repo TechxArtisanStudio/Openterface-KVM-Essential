@@ -1,4 +1,4 @@
-//! System font fallback for the egui preview UI (macOS / Windows).
+//! System font fallback for the egui preview UI (Linux / macOS / Windows).
 //!
 //! eframe's bundled `default_fonts` only cover Latin/Greek/Cyrillic basics and
 //! emoji, so Chinese, Japanese and Korean UI text would render as tofu boxes.
@@ -97,6 +97,60 @@ const CANDIDATES: &[FontCandidate] = &[
     },
 ];
 
+/// Linux candidates use absolute paths because fonts live under different
+/// prefixes depending on the distribution (`/usr/share/fonts/...`,
+/// `/usr/share/fonts/truetype/...`, `/usr/share/fonts/opentype/...`). TTC
+/// collections list faces as JP, KR, SC, TC, HK, so index 2 selects the
+/// Simplified Chinese face which still covers Japanese kana and Hangul.
+#[cfg(target_os = "linux")]
+const CANDIDATES: &[FontCandidate] = &[
+    FontCandidate {
+        label: "NotoSansCJKSC",
+        file: "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
+        face: 2,
+    },
+    FontCandidate {
+        label: "NotoSansCJKRaw",
+        file: "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        face: 2,
+    },
+    FontCandidate {
+        label: "NotoSansCJKOpendtype",
+        file: "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        face: 2,
+    },
+    FontCandidate {
+        label: "NotoSansCJKTruetype",
+        file: "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        face: 2,
+    },
+    FontCandidate {
+        label: "NotoSansMonoCJKSC",
+        file: "/usr/share/fonts/google-noto-sans-mono-cjk-vf-fonts/NotoSansMonoCJK-VF.ttc",
+        face: 2,
+    },
+    FontCandidate {
+        label: "DroidSansFallback",
+        file: "/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf",
+        face: 0,
+    },
+    FontCandidate {
+        label: "DroidSansFallbackTruetype",
+        file: "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        face: 0,
+    },
+    FontCandidate {
+        label: "WenQuanYiZenHei",
+        file: "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+        face: 0,
+    },
+    FontCandidate {
+        label: "WenQuanYiZenHeiTruetype",
+        file: "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        face: 0,
+    },
+];
+
 /// Result of installing the platform font fallbacks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FontReport {
@@ -133,7 +187,7 @@ fn candidate_path(candidate: &FontCandidate) -> PathBuf {
     {
         PathBuf::from(PLATFORM_FONT_DIR).join(candidate.file)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(any(target_os = "linux", not(any(target_os = "macos", target_os = "windows"))))]
     {
         path
     }

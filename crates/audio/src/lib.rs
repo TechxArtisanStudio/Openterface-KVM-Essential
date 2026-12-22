@@ -12,6 +12,8 @@
 //!   [`loopback`] (including the [`AudioLoopback`] background thread).
 //! - macOS: [`macos`] wraps the CoreAudio HAL / AudioUnit shim
 //!   (`CoreAudioSource` / `CoreAudioSink` + TCC microphone permission).
+//! - Linux: [`alsa`] dynamically loads `libasound.so.2` and enumerates
+//!   `/proc/asound` + `/sys/class/sound` (`AlsaSource` / `AlsaSink`).
 //! - Fakes: [`FakeAudioSource`] / [`FakeAudioSink`] drive the loopback tests.
 
 pub mod format;
@@ -21,6 +23,8 @@ pub mod matching;
 pub mod ring;
 pub mod source;
 
+#[cfg(target_os = "linux")]
+pub mod alsa;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "windows")]
@@ -41,6 +45,9 @@ pub use matching::{
 };
 pub use ring::{AudioRingBuffer, RingStats};
 pub use source::{AudioError, AudioSink, AudioSource, FakeAudioSink, FakeAudioSource};
+
+#[cfg(target_os = "linux")]
+pub use alsa::{list_alsa_devices, set_log_path as set_audio_log_path, AlsaSink, AlsaSource};
 
 #[cfg(target_os = "macos")]
 pub use macos::{

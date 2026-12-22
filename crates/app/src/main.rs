@@ -12,26 +12,30 @@
 //! The egui preview window (`--preview`) is added on top of the same video backend.
 
 mod audio;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod clipboard;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod hardware;
 mod i18n;
+#[cfg(target_os = "linux")]
+mod linux_audio;
+#[cfg(target_os = "linux")]
+mod linux_video;
 #[cfg(target_os = "macos")]
 mod macos_audio;
 #[cfg(target_os = "macos")]
 mod macos_video;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod preview;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod preview_fonts;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod preview_input;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod preview_session;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod preview_settings;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod preview_theme;
 mod probe;
 mod video;
@@ -124,8 +128,9 @@ OPTIONS:
                        shim exceptions/session events and pushed-frame counters,
                        the --video/--audio report, and one status line per second
                        from --preview (video + audio + input packets/counters)
-    --serial-path      Override the serial callout device used by --hardware
-                       (default: first /dev/cu.usbmodem*)
+    --serial-path      Override the serial port used by --hardware
+                       (default: first /dev/cu.usbmodem* on macOS, first
+                       /dev/ttyUSB*/ttyACM* on Linux, or COM on Windows)
     --json             JSON output (with --probe, --hardware, --video or --audio)
     --all              Include unrelated USB devices in --probe output
     -V, --version      Print app and Core versions
@@ -154,7 +159,7 @@ fn hide_own_console_for_gui() {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 const EXIT_VIDEO_UNSUPPORTED: u8 = 6;
 
 fn parse_u32_arg(flag: &str, value: Option<&String>) -> Result<u32, ()> {
@@ -189,11 +194,11 @@ fn parse_u64_arg(flag: &str, value: Option<&String>) -> Result<u64, ()> {
 /// `<config>/keyboards/*.json` (same-id files override built-in layouts).
 fn available_layout_catalog() -> LayoutCatalog {
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows")),
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
         allow(unused_mut)
     )]
     let mut catalog = LayoutCatalog::builtin();
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         if let Some(dir) = preview_settings::PreviewSettings::keyboards_dir() {
             catalog.load_from_dir(&dir);
@@ -542,6 +547,7 @@ fn main() -> ExitCode {
     hide_own_console_for_gui();
     if let Some(path) = log_path.as_deref() {
         video::set_diagnostic_log_path(Some(Path::new(path)));
+        audio::set_diagnostic_log_path(Some(Path::new(path)));
     }
     match video::prepare_preview(device.as_deref()) {
         Ok(prepared) => run_preview(prepared, log_path.as_deref(), language, keyboard_layout),
@@ -561,7 +567,7 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn run_hardware(hardware_mode: bool, serial_path: Option<String>, json: bool) -> ExitCode {
     let _ = hardware_mode;
     let options = hardware::HardwareOptions { serial_path };
@@ -578,9 +584,9 @@ fn run_hardware(hardware_mode: bool, serial_path: Option<String>, json: bool) ->
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn run_hardware(_hardware_mode: bool, _serial_path: Option<String>, _json: bool) -> ExitCode {
-    eprintln!("--hardware is only implemented on macOS and Windows");
+    eprintln!("--hardware is only implemented on macOS, Linux and Windows");
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -590,7 +596,7 @@ fn run_preview(
     language: Option<LanguagePreference>,
     keyboard_layout: Option<String>,
 ) -> ExitCode {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         match preview::run(prepared, log_path.map(Path::new), language, keyboard_layout) {
             Ok(()) => ExitCode::SUCCESS,
@@ -600,10 +606,10 @@ fn run_preview(
             }
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (prepared, log_path, language, keyboard_layout);
-        eprintln!("--preview is only implemented on macOS and Windows in this phase");
+        eprintln!("--preview is only implemented on macOS, Linux and Windows in this phase");
         ExitCode::from(EXIT_VIDEO_UNSUPPORTED)
     }
 }

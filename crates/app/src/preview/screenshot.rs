@@ -528,11 +528,13 @@ impl Fixture {
             collected_at: Instant::now(),
         });
         // Prime the orchestrator: first poll starts the debounce window, the
-        // second commits it after the 400 ms window and opens the session.
+        // second commits it after the OS debounce window and opens the session.
+        // Linux uses a longer debounce (1.5 s) than macOS/Windows (400 ms).
+        let debounce = Duration::from_millis(app.session.config().debounce_for_current_os());
         let t0 = Instant::now();
         let presence = app.session.backend().presence();
         app.session.poll(t0, presence.clone());
-        app.session.poll(t0 + Duration::from_millis(500), presence);
+        app.session.poll(t0 + debounce + Duration::from_millis(100), presence);
         Self {
             ctx,
             app,
@@ -769,7 +771,11 @@ fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
         .set_test_open_failures(Some("simulated serial open failure"), None);
 
     // Device disappears: the debounced presence commit moves the session to
-    // Reconnecting and schedules the first retry.
+    // Reconnecting and schedules the first retry. Timings follow the host
+    // OS debounce (400 ms on macOS/Windows, 1.5 s on Linux).
+    let config = fixture.app.session.config();
+    let debounce = Duration::from_millis(config.debounce_for_current_os());
+    let reconnect_interval = Duration::from_millis(config.reconnect_interval_ms);
     let absent = RawSnapshot {
         matched: Vec::new(),
         audio_keys: Vec::new(),
@@ -779,10 +785,11 @@ fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
     let t0 = Instant::now();
     let absent_presence = fixture.app.session.backend().presence();
     fixture.app.session.poll(t0, absent_presence.clone());
+    let loss_committed = t0 + debounce + Duration::from_millis(20);
     fixture
         .app
         .session
-        .poll(t0 + Duration::from_millis(500), absent_presence);
+        .poll(loss_committed, absent_presence);
     assert_eq!(
         fixture.app.session.state(),
         SessionState::Reconnecting,
@@ -803,23 +810,30 @@ fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
         .update_discovery(&restored);
     fixture.app.latest_snapshot = Some(restored);
     let present = fixture.app.session.backend().presence();
+    let observed = loss_committed + Duration::from_millis(10);
+    fixture.app.session.poll(observed, present.clone());
+    let restored_committed = observed + debounce + Duration::from_millis(10);
     fixture
         .app
         .session
-        .poll(t0 + Duration::from_millis(600), present.clone());
-    fixture
-        .app
-        .session
-        .poll(t0 + Duration::from_millis(1_100), present);
-    let retry_at = t0 + Duration::from_millis(1_600);
-    fixture.app.session.tick(retry_at);
+        .poll(restored_committed, present);
+    // On Linux the debounce (1.5 s) outlasts the reconnect interval (1 s), so
+    // committing the restored device already triggers the first retry. Elsewhere
+    // the retry is due after the interval and driven explicitly with `tick`.
+    let first_retry_at = if fixture.app.session.machine().reconnect_attempts() == 0 {
+        let due = loss_committed + reconnect_interval + Duration::from_millis(20);
+        fixture.app.session.tick(due);
+        due
+    } else {
+        restored_committed
+    };
     assert_eq!(
         fixture.app.session.state(),
         SessionState::Reconnecting,
         "failed reopen should stay in Reconnecting"
     );
     assert_eq!(fixture.app.session.machine().reconnect_attempts(), 1);
-    retry_at
+    first_retry_at + reconnect_interval
 }
 
 #[test]

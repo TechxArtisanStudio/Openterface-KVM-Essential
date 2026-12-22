@@ -1,7 +1,7 @@
 //! Device enumeration, camera/serial discovery and pure matching rules.
 //!
 //! - macOS: `system_profiler` / IOKit / POSIX backends
-//! - Linux: sysfs `/sys/bus/usb/devices`
+//! - Linux: sysfs `/sys/bus/usb/devices` + hidraw/termios backends
 //! - Windows: SetupAPI + Win32 HID/serial backends
 //!
 //! The VID/PID classification ([`identify`]) and device matching
@@ -11,6 +11,8 @@ pub mod camera;
 pub mod enumerate;
 pub mod hid_report;
 pub mod identify;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod match_rules;
@@ -32,7 +34,8 @@ pub use match_rules::{
 /// Enumerate HID interfaces as matching-rule inputs.
 ///
 /// macOS converts IOKit HID devices (with their `"<vid>:<pid>@<location>"`
-/// locator as `path`); Windows uses the SetupAPI device interface path.
+/// locator as `path`); Windows uses the SetupAPI device interface path;
+/// Linux uses the `/dev/hidrawN` device node.
 pub fn enumerate_hid_interfaces() -> Vec<HidInterface> {
     #[cfg(target_os = "macos")]
     {
@@ -52,11 +55,15 @@ pub fn enumerate_hid_interfaces() -> Vec<HidInterface> {
             })
             .collect()
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux::enumerate_hid_interfaces()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::enumerate_hid_interfaces()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -133,17 +140,22 @@ fn parse_hid_locator(path: &str) -> Option<(u16, u16, Option<u32>)> {
 ///
 /// macOS walks the IOKit registry (`IOSerialBSDClient` -> parent USB device)
 /// to attach VID/PID/location to each `/dev/cu.*` node; Windows enumerates
-/// `GUID_DEVINTERFACE_COMPORT` through SetupAPI.
+/// `GUID_DEVINTERFACE_COMPORT` through SetupAPI; Linux walks sysfs from
+/// `/dev/ttyUSB*`/`/dev/ttyACM*` to their USB device ancestor.
 pub fn enumerate_serial_ports() -> Vec<SerialPortDescriptor> {
     #[cfg(target_os = "macos")]
     {
         macos::enumerate_serial_ports()
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux::enumerate_serial_ports()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::enumerate_serial_ports()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -155,11 +167,15 @@ pub fn default_serial_port() -> Option<String> {
     {
         macos::default_serial_port()
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux::default_serial_port()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::default_serial_port()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -172,11 +188,15 @@ pub fn pulse_serial_dtr(path: &str, hold_ms: u64) -> bool {
     {
         macos::pulse_serial_dtr(path, std::time::Duration::from_millis(hold_ms))
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux::pulse_serial_dtr(path, std::time::Duration::from_millis(hold_ms))
+    }
     #[cfg(target_os = "windows")]
     {
         windows::pulse_serial_dtr(path, std::time::Duration::from_millis(hold_ms))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (path, hold_ms);
         false
@@ -186,17 +206,21 @@ pub fn pulse_serial_dtr(path: &str, hold_ms: u64) -> bool {
 /// Register the host OS's real HID and serial backends with Core.
 ///
 /// Returns the enumeration backend label on success (`"iokit+posix"` on
-/// macOS, `"win32"` on Windows).
+/// macOS, `"hidraw+posix"` on Linux, `"win32"` on Windows).
 pub fn register_host_backends() -> openterface_core::CoreResult<&'static str> {
     #[cfg(target_os = "macos")]
     {
         macos::register()
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux::register()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::register()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Err(openterface_core::CoreError::Status(
             openterface_core::Status::NotSupported,
