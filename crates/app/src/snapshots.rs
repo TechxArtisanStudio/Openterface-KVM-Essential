@@ -178,12 +178,8 @@ fn local_time_from_unix_ms_impl(unix_ms: u64) -> Option<LocalDateTime> {
 
 #[cfg(target_os = "windows")]
 fn local_time_from_unix_ms_impl(_unix_ms: u64) -> Option<LocalDateTime> {
-    use windows::Win32::Foundation::SYSTEMTIME;
     use windows::Win32::System::SystemInformation::GetLocalTime;
-    let mut time = SYSTEMTIME::default();
-    unsafe {
-        GetLocalTime(&mut time);
-    }
+    let time = unsafe { GetLocalTime() };
     if time.wYear == 0 {
         return None;
     }
