@@ -88,7 +88,7 @@ fn dlerror_text() -> String {
 fn load_api() -> Result<AlsaApi, String> {
     unsafe {
         let handle = libc::dlopen(
-            b"libasound.so.2\0".as_ptr().cast::<c_char>(),
+            c"libasound.so.2".as_ptr(),
             libc::RTLD_NOW | libc::RTLD_LOCAL,
         );
         if handle.is_null() {
@@ -551,7 +551,7 @@ impl AudioSource for AlsaSource {
             let wait_ms = budget.as_millis().clamp(1, i32::MAX as u128) as c_int;
             let waited = unsafe { (api.snd_pcm_wait)(pcm, wait_ms) };
             if waited < 0 {
-                let errno = -(waited as i32);
+                let errno = -waited;
                 match errno {
                     libc::EINTR => continue,
                     libc::EPIPE | libc::ESTRPIPE => {
@@ -786,7 +786,7 @@ impl AudioSink for AlsaSink {
                         (PLAYBACK_WRITE_TIMEOUT - elapsed).as_millis().clamp(1, 100) as c_int;
                     let waited = unsafe { (api.snd_pcm_wait)(pcm, remaining) };
                     if waited < 0 {
-                        let wait_errno = -(waited as i32);
+                        let wait_errno = -waited;
                         if wait_errno != libc::EINTR {
                             log_line_throttled(
                                 &format!("playback wait failed: {}", alsa_error_text(api, waited)),
@@ -1003,9 +1003,10 @@ fn parse_numbers(text: &str) -> Vec<u32> {
 fn flush_altset(direction: Option<Direction>, state: &mut AltsetState, caps: &mut StreamCaps) {
     if let Some(direction) = direction {
         if let Some(channels) = state.channels.filter(|&channels| channels > 0) {
-            let is_s16 = state.format.as_deref().map_or(true, |format| {
-                format.to_ascii_uppercase().contains("S16_LE")
-            });
+            let is_s16 = state
+                .format
+                .as_deref()
+                .is_none_or(|format| format.to_ascii_uppercase().contains("S16_LE"));
             if is_s16 {
                 match direction {
                     Direction::Capture => {
