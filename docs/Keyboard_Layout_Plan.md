@@ -232,6 +232,7 @@
 | 单元 | `router.rs` | 逻辑键 golden、自动 Shift/AltGr、快捷键、物理兜底、布局切换全释放、6 键上限、重复键 | 所有平台 |
 | 单元 | `paste.rs` | DE/FR/ES 字符与死键序列时序、进度统计、CJK 跳过、空串、旧 US 用例 | 所有平台 |
 | 集成 | `layout_golden.rs` | 逐字节 CH9329 包 golden（按键 + 粘贴） | 所有平台 |
+| 集成 | `layout_matrix.rs` + `tests/fixtures/layout_key_matrix.txt` | XKB 对照的 713 项单步字符矩阵（14 布局 × 数字/ASCII 符号/欧元/语言字符 → usage + Shift/AltGr）、全布局可打印 ASCII 覆盖与表自洽、QWERTY/QWERTZ/AZERTY 字母行与数字行、22 条死键序列 | 所有平台 |
 | 单元 | `preview_settings.rs` | `keyboard_layout` 往返、旧文件兼容、非法值 sanitize | 所有平台 |
 | 集成 | `tests/cli.rs` | `--keyboard-layout` 帮助、非法/缺值/组合退出码 2 | macOS/Windows |
 | 单元 | `preview_input.rs` | `Event::Text` 配对、布局切换写出、粘贴 mock 串口逐字节 | macOS/Windows |
@@ -271,6 +272,7 @@
 - 2026-12-21 UI i18n 并行基础（`fcebf2b`）：en/zh locale 与工具栏语言选择器；Phase 4 布局选择器新增文案同步纳入 en/zh。
 - 2026-12-21 Phase 4（`e086f01`）：`preview_settings.rs` 增加 `keyboard_layout` 持久化/合法性校验/旧文件兼容与 `<config>/keyboards` 校验（7 单测）；`preview_input.rs` 新增 `load_custom_layouts`（同名覆盖、坏文件告警不失败）及自定义布局路由单测；`main.rs` 新增 `--keyboard-layout <id>`（仅 `--preview`，缺值/非法/非 preview 组合退出码 2 并列出可用 id）；`preview.rs` 启动加载用户布局目录并记录日志、按 CLI > 设置 > 默认解析布局、工具栏键盘图标 popover 选择器（与 audio/serial/language 互斥、点击外部/Esc 关闭、即时切换并持久化、切换发送全释放并取消粘贴、提示与日志）、串口 popover/诊断栏/粘贴浮层显示当前布局、粘贴开始/完成日志含步数与布局、`resolve_keyboard_layout` 单测；CLI 测试覆盖 `--help` 与用法错误。
 - 2026-12-21 验证：`cargo test --workspace` **419 passed / 0 failed**（app 99（89 单测 + 10 CLI）、audio 33、core 27、input 81、kvm 88、platform 40、video 51）；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 全绿。真机键盘/粘贴矩阵（主机布局 × 目标布局、AltGr/死键、JIS、失焦/切布局、粘贴取消）需在已授权 `.app` 与真机 target 上由用户执行，结果回填本节。
+- 2026-12-22 多语言布局逐键审计：以本机 XKB 定义（`us/basic`、`gb/basic`、`de/basic`、`fr/basic`、`be/basic`、`ch/basic`、`ch/fr`、`dk/basic`、`se/basic`、`no/basic`、`fi/kotoistus`、`es/basic`、`it/basic`、`jp/106` + `pc(pc105)`，按 xkbcomp 的 include/augment/override/replace 语义合并）为参考，对 14 套内置 JSON 的**每个逻辑键 usage、每个单步字符的 (usage, Shift/AltGr) 单元、全部可打印 ASCII 覆盖与全部死键多步序列**逐项对照并修复，随后以 `layout_matrix.rs` + `layout_key_matrix.txt`（713 行期望矩阵）固化回归。修复要点：非 US 布局 `BKSL` 统一为 `0x32`（原来 DE/FR/BE 等误用 `0x31`）；`LSGT` 为 `0x64`（UK `¦`/SE `|`/FI `|` 等）；DE `#`/`'`、FR `*`/`µ`、CH `$`/`£`/`[`/`{`、CH-FR `É`/`Ö`/`à`/`ä`/`é`/`ö`/`è`/`ü`、ES `ç/Ç`/`}`、IT `{`/`§`/`ù`/`\``/`~`、SE/NO/FI `\`/`|`/`´`/`` ` ``/`–`、DK/NO/FI/ES/SE `€`（`AD03=0x08+AltGr` 或 `AE05=0x22+AltGr` 视布局）等键位修正；`char_mapping` 同时补齐 XKB 第 3/4 层（AltGr/AltGr+Shift）字符集并重建 `need_shift_keys`/`need_altgr_keys`，存在直接字符单元时优先直接单元（不再落到 dead cell）。已知差异：`japanese` 的 `¥` 保留 Windows/OADG109A 的 `Key_Yen=0x89`（XKB `jp/106` 的 `AE13=[backslash,bar]` 不含 `¥`）；`fi/kotoistus` 以 XKB 参考为准（`\`=AltGr+`-`、`|`=AltGr+`<` 键 `0x64`、`€`=`AD03 0x08+AltGr`）。死键基字符（如 DE `^`/`´`/`¨`、FR `¨` 等仅存在于 dead cell 的间隔符）仍按既有约定单步映射到对应死键键位（Host Paste 多步序列仅用于显式组合字符）；真机逐键矩阵待远端 `192.168.100.101` 恢复可达后同步验证并回填。
 
 ---
 

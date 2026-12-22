@@ -472,7 +472,7 @@ mod tests {
         let es = layout("qwerty_es");
         let t0 = Instant::now();
         // ñ is a dedicated key; á/é are dead-key sequences; Á is
-        // [Key_Dead_Acute, Shift+Key_A]; € is AltGr+5.
+        // [Key_Dead_Acute, Shift+Key_A]; € is AltGr+E (XKB es/basic AD03).
         let mut job = PasteJob::with_layout("ñáéÁ€", &es, keyboard_flags::NONE, t0);
         let progress = job.progress();
         assert_eq!(progress.total_chars, 5);
@@ -492,7 +492,7 @@ mod tests {
             modifiers::LSHIFT,
             es.key_usage("Key_A").unwrap(),
         );
-        assert_press(&presses[7], modifiers::RALT, es.key_usage("Key_5").unwrap());
+        assert_press(&presses[7], modifiers::RALT, es.key_usage("Key_E").unwrap());
         assert_eq!(job.progress().typed_chars, 5);
         assert_eq!(job.progress().steps_sent, 8);
         assert!(job.progress().finished);
