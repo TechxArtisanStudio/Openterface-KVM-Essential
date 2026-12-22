@@ -398,3 +398,39 @@ Core mock 与 `kvm::serial::SerialSession`：
 - Host Paste：工具栏 Paste 读取主机剪贴板并通过 `openterface-input::paste::PasteJob` 逐字键入 target（30ms hold + 30ms gap，支持换行/Tab，跳过非 ASCII），带进度/Stop/Esc 取消；Windows 使用 Win32 剪贴板 API（UTF-16，已实际验证中文文本），macOS 使用 `pbpaste`。
 
 - CH9329 波特率选择合并进串口图标弹出面板（点击工具栏串口信息块，类似音频图标弹出音量面板），移除独立 Baud 下拉框。
+
+## 6. Linux 平台适配与稳定性记录（2026-12-22）
+
+远端环境：Fedora 42（内核 `6.19.14-108.fc42.x86_64`，Celeron N5105），Rust 1.100.1（crates.io 走 USTC sparse 镜像），gcc + libclang（`LIBCLANG_PATH=.../libclang-18.1.1.data/platlib/clang/native`、`BINDGEN_EXTRA_CLANG_ARGS="-isystem .../clang-21-include"`）。
+
+已实现的 Linux 后端：
+
+- 平台层 `crates/platform/src/linux.rs`：hidraw + POSIX termios（CH32V208 固定 115200）、sysfs USB 枚举与 hidraw ioctl、USB ancestor 查询；`--probe`/`--hardware` 真机通过（`--hardware` 32/32 PASS）。
+- 视频 `crates/video/src/v4l2.rs`：V4L2 mmap 4 buffers、poll + DQBUF/QBUF、MJPEG（zune-jpeg）/YUY2/NV12/BGRA 转换；`VIDIOC_REQBUFS` 结构体须为 20 字节（否则 EINVAL）；MS2109 真机 `--video` 30/30 帧。
+- 音频 `crates/audio/src/alsa.rs`：运行时 `dlopen("libasound.so.2")` + `dlsym`（无 alsa-lib 编译期依赖）；`AlsaSource` 打开 `hw:<card>,<dev>` 硬件 PCM（非阻塞 read + 显式 `snd_pcm_start` 解决 PREPARED 不启动），`AlsaSink` 播放 `default` PCM（经 PipeWire/PulseAudio）；设备枚举只读 `/proc/asound` 与 `/sys/class/sound`。
+- `--preview` Linux：eframe 0.32.3 开启 `glow` + `x11` + `wayland`；剪贴板 `wl-paste`→`xclip`→`xsel`；CJK 字体（Noto CJK 等）回退；配置目录走 XDG；Linux 热插拔去抖 1500ms；可用 `xvfb-run -a` + `LIBGL_ALWAYS_SOFTWARE=1` 无头启动验证（MS2109 接入时约 24fps、HDMI 1920x1080@59.99、firmware 25.02.27.13）。
+
+Linux 运行注意事项：
+
+- 设备权限：当前用户需能访问 `/dev/video*`、`/dev/hidraw*`、`/dev/snd/*`（桌面登录会话由 logind ACL 授权；SSH/无桌面会话需加入 `audio` 组并重新登录：`sudo usermod -aG audio $USER`）。权限不足时 `--audio` 返回退出码 3 并提示检查 `/dev/snd` 与 `audio` 组。
+- 无 PipeWire/PulseAudio（headless SSH）时 ALSA `default` PCM 无法配置：`AlsaSink::open("default")` 自动回退到首个可配置的硬件播放 PCM（如 `hw:0,0`），并写入 `[alsa] playback falling back to ...` 诊断日志。
+
+本轮音频稳定性修复：
+
+- 播放改为非阻塞句柄 + `snd_pcm_wait` 有界等待（单次 write 预算 1.5s），声卡服务卡死不再阻塞回环线程；超时映射为 `Disconnected` 触发 sink 重连；`reconnect` 复用 `open` 以再次应用 `default` 回退。`EPIPE`/`ESTRPIPE` 通过 `snd_pcm_recover` 恢复。
+- 采集停摆检测：`AlsaSource` 记录最后收到帧的时间，超过 1.2s 无帧即返回 `Disconnected`（日志 `capture ... stalled ... reopening`）由回环线程重新打开设备（`close_pcm` 先 `snd_pcm_drop` 再 close 以释放 USB alt-setting）；`EIO`/`EBADFD`/`ESHUTDOWN` 等映射为 `Disconnected`。
+- 重复诊断（xrun 恢复、reopen 失败、`snd_pcm_open/set_params` 失败）限频：相同消息每 5s 最多一条并附带被抑制计数，避免长时间预览刷屏。
+- `--audio` 判定修正：回环欠载会用静音填充播放，原 `frames_written == 0` 成功条件无法识别“采集无帧”；现要求 `frames_read > 0` 且捕获帧数 ≥ 预期（时长×采样率）75%，否则 `ok=false`（`timeout` 或 `capture_stalled`，退出码 4）；新增纯函数 `capture_is_continuous` 单测。
+
+MS2109 USB 音频实测发现（未完全解决）：
+
+- 设备 `534d:2109`（Openterface Mini-KVM）USB 描述符：AC 输入端子 2ch，AS 接口 3 alt1 声明 1ch/S16/96kHz，EP 0x82 ISO ASYNC `wMaxPacketSize=256`、`bInterval=4`；Linux `snd-usb-audio` 实际暴露 2ch/48kHz（12 URBs、period 4×24000B），内核对 `534d:0021/2109` 有 `stream_offset_adj=2` 与 `QUIRK_FLAG_ALIGN_TRANSFER` 等 quirk。
+- 现象：开始采集约 3.5s 内每 1ms 交付 192B（48 帧 2ch S16），随后设备仅发送 0 长度包，约 5.5s 后内核 `wait_for_avail()` 超时返回 `-EIO`；`hw_ptr` 冻结、状态仍 RUNNING；`drop/prepare/start`、close+reopen、USB `authorized` 重枚举、PipeWire `parecord` 均无法恢复；排除 autosuspend。播放 HDMI 测试音（`plughw:1,3` 440Hz）与 HDMI ELD/DRM connected/`IEC958` 控件均正常，但 MS2109 采集数据全为 0。软件侧已通过停流检测 + 自动 reopen 兜底。
+- 排查期间该设备（内部 hub `1-2` + CH340 `1-2.2`）曾从主机 USB 总线消失（`device descriptor read/64, error -71`），xHCI unbind/bind、端口断电与主机重启均未恢复，需物理重新插拔 Openterface 设备；因此 MS2109 真机长时间音频稳定性复测待硬件恢复后进行。
+
+远端验证结果（2026-12-22）：
+
+- `cargo build --workspace --all-targets` 通过；`cargo test -p openterface-audio` **35+4 passed**，`openterface-app` 的 `linux_audio` 3 项单测通过；完整 `cargo test --workspace` 在同步副本上通过（0 failed）。
+- 无 MS2109 时 `--audio` 自动匹配返回退出码 5（`not_found`，不会误用系统默认麦克风）。
+- 以板载 CSCTEK USB Audio（`hw:0,0`，1ch 捕获/2ch 播放）作为回环测试源（主机重启后 `bot` 加入 `audio` 组、无 PipeWire）：`default` 播放 PCM 配置失败自动回退 `hw:0,0`，`--audio --device hw:0,0 --duration-ms 5000` 连续两次均 `ok=true`、`streaming`、`frames_read=240480`、`frames_written=240000`、`timeouts=0`、`underruns=0`、`disconnects=0`、`reconnects=0`，退出码 0；1500ms/3000ms 同样 0 underrun。
+- 无视频设备时 `xvfb-run -a ... --preview` 以退出码 5 干净退出并提示无可用的视频采集设备（无崩溃）。

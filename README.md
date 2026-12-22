@@ -80,6 +80,28 @@ open target/Openterface.app --args --preview --log /tmp/op_preview.log
 - 布局感知按键路由：逻辑键/`Event::Text` 字符优先，解析不到回退物理 US 键表；目标 Shift/AltGr 修饰由布局的 `need_shift_keys`/`need_altgr_keys` 推导并按物理按下追踪，最多 6 键同时按下，失焦/切布局/释放捕获会清空自动修饰。
 - Host Paste：粘贴文本按当前布局拆解为步骤序列（支持死键组合，如法语 `â`/`ü`、西语重音、日语 `¥`/`|`），`\n`/`\r\n` → Enter、`\t` → Tab；无法映射的字符跳过并计入 `skipped_chars`，进度与步数写入状态浮层与 `--log`。
 
+## Linux 开发与运行
+
+Linux 后端已实现 V4L2 视频、ALSA 音频（运行时 `dlopen("libasound.so.2")`，无需 alsa-lib 开发包）、hidraw/termios 平台层与 egui `--preview`（`glow` + X11/Wayland）。构建需要 Rust 1.100.1、gcc 与 libclang；`--preview` 需要 X11/Wayland 及/或系统字体，剪贴板粘贴使用 `wl-paste` / `xclip` / `xsel`。
+
+```sh
+cargo build --workspace --all-targets
+cargo test --workspace
+cargo run -p openterface-app -- --probe
+cargo run -p openterface-app -- --hardware
+cargo run -p openterface-app -- --video --frames 30
+cargo run -p openterface-app -- --audio --duration-ms 1500
+cargo run -p openterface-app -- --preview
+# 无显示器无头启动（软件渲染）
+xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 cargo run -p openterface-app -- --preview --log /tmp/op_preview.log
+```
+
+运行要点：
+
+- 当前用户需有 `/dev/video*`、`/dev/hidraw*`、`/dev/snd/*` 访问权限；桌面会话由 logind ACL 授权，SSH/无桌面会话请把用户加入 `audio`（及 `video`）组后重新登录：`sudo usermod -aG audio,video $USER`。
+- 没有 PipeWire/PulseAudio 会话时，ALSA `default` 播放不可用会自动回退到首个可用的硬件播放 PCM（如 `hw:0,0`），诊断日志写 `[alsa] playback falling back to ...`。
+- 音频回环对采集停摆（超过 1.2s 无帧）自动重开设备，`--audio` 若捕获帧数不足预期 75% 会以 `capture_stalled`（退出码 4）报错；MS2109 固件/内核 quirk 相关的长时间稳定性说明见 [平台实测笔记](docs/platform-notes.md) §6。
+
 ## Windows 开发与测试环境
 
 Windows 原生后端按 [Windows 支持计划](docs/Windows_Support_Plan.md) 分阶段补齐（当前 W0–W4：原生枚举 + HID/串口 + Media Foundation 视频 + WASAPI 音频 + `--preview` egui UI；打包 CI 与真机矩阵待 W5/W6）。Windows 与 macOS 共用 `openterface-video::default_preferences()`，优先协商 1080p60/50（MJPEG → YUY2 → NV12 → BGRA），不支持时回退 30fps。本地构建需要 Rust 1.100.1（`rust-toolchain.toml`）、C 编译器（MSYS2 gcc 或 MSVC）与 libclang（bindgen）。Git Bash 示例：
