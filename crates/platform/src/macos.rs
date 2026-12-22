@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use openterface_core::{
+use openterface_kvm_essential_core::{
     register_backends, BackendRegistration, DeviceInfo, HidBackend, SerialBackend, SerialChipKind,
     Status,
 };
@@ -369,7 +369,7 @@ pub fn hid_locator(vendor_id: u16, product_id: u16, location_id: u32) -> String 
 // ── HID backend ──────────────────────────────────────────────────────────
 
 fn hid_trace(message: &str) {
-    if std::env::var_os("OPENTERFACE_HID_TRACE").is_some() {
+    if std::env::var_os("OPENTERFACE_KVM_ESSENTIAL_HID_TRACE").is_some() {
         eprintln!("[openterface-hid] {message}");
     }
 }
@@ -461,7 +461,7 @@ impl HidBackend for MacHidBackend {
         if context.opened {
             return Status::Ok;
         }
-        let options = if std::env::var_os("OPENTERFACE_HID_SEIZE").is_some() {
+        let options = if std::env::var_os("OPENTERFACE_KVM_ESSENTIAL_HID_SEIZE").is_some() {
             1
         } else {
             K_IO_HID_OPTIONS_TYPE_NONE
@@ -1592,7 +1592,7 @@ fn wait_writable(fd: c_int, timeout: Duration) -> bool {
 }
 
 /// Register the macOS HID and serial backends with Core.
-pub fn register() -> openterface_core::CoreResult<&'static str> {
+pub fn register() -> openterface_kvm_essential_core::CoreResult<&'static str> {
     let _registration: BackendRegistration = register_backends(MacHidBackend, MacSerialBackend)?;
     Ok(BACKEND_NAME)
 }

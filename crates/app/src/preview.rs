@@ -18,13 +18,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use openterface_audio::{LoopbackStats, LoopbackStatus};
-use openterface_core::{UsbMode, VideoInputStatus};
-use openterface_input::{LayoutCatalog, DEFAULT_LAYOUT_ID};
-use openterface_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
-use openterface_kvm::{ErrorClass, SessionConfig, SessionOrchestrator, SessionState};
-use openterface_platform::Generation;
-use openterface_video::{
+use openterface_kvm_essential_audio::{LoopbackStats, LoopbackStatus};
+use openterface_kvm_essential_core::{UsbMode, VideoInputStatus};
+use openterface_kvm_essential_input::{LayoutCatalog, DEFAULT_LAYOUT_ID};
+use openterface_kvm_essential_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
+use openterface_kvm_essential_kvm::{ErrorClass, SessionConfig, SessionOrchestrator, SessionState};
+use openterface_kvm_essential_platform::Generation;
+use openterface_kvm_essential_video::{
     encode_snapshot_with_age, frame_to_rgba_into, letterbox, Frame, FrameFormat, PipelineStatus,
     SnapshotRequest, VideoFormat,
 };
@@ -401,7 +401,7 @@ pub fn run(
     keyboard_layout: Option<String>,
 ) -> Result<(), String> {
     let log_path: Option<PathBuf> = log_path.map(Path::to_path_buf);
-    let title = format!("Openterface KVM - {}", env!("CARGO_PKG_VERSION"));
+    let title = format!("Openterface KVM Essential - {}", env!("CARGO_PKG_VERSION"));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title.clone())
         .with_inner_size([1280.0, 800.0])
@@ -605,7 +605,7 @@ impl PreviewApp {
         // input tests; registering the real host backends here would replace
         // those process-wide registrations and race with parallel tests.
         #[cfg(not(test))]
-        let _ = openterface_platform::register_host_backends();
+        let _ = openterface_kvm_essential_platform::register_host_backends();
         let config = SessionConfig::default();
         let format = prepared.format;
         let device_unique_id = prepared.device_unique_id.clone();
@@ -919,7 +919,8 @@ impl PreviewApp {
         match &mut self.texture {
             Some(texture) => texture.set(image, options),
             None => {
-                self.texture = Some(ctx.load_texture("openterface-video-frame", image, options));
+                self.texture =
+                    Some(ctx.load_texture("openterface-kvm-essential-video-frame", image, options));
             }
         }
         if self.last_frame_hash == Some(hash) {
@@ -2192,7 +2193,7 @@ impl PreviewApp {
 
         if self.audio_popup_open {
             if let Some(anchor) = self.audio_popup_anchor {
-                let popup = egui::Area::new(egui::Id::new("openterface-audio-popup"))
+                let popup = egui::Area::new(egui::Id::new("openterface-kvm-essential-audio-popup"))
                     .order(egui::Order::Foreground)
                     .pivot(egui::Align2::RIGHT_TOP)
                     .fixed_pos(anchor)
@@ -4185,7 +4186,7 @@ mod tests {
 
         // A catalog without qwerty_us falls back to its first layout.
         let mut custom = LayoutCatalog::empty();
-        let layout = openterface_input::parse_layout_json(
+        let layout = openterface_kvm_essential_input::parse_layout_json(
             "custom_only",
             r#"{ "name": "Custom Only", "key_map": { "Key_A": "0x04" } }"#,
         )

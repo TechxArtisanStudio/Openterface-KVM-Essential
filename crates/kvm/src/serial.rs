@@ -12,12 +12,14 @@
 
 use std::time::Duration;
 
-use openterface_core::protocol::{
+use openterface_kvm_essential_core::protocol::{
     build_usb_switch_packet, parse_usb_switch_response, usb_switch_request,
 };
-use openterface_core::stream::{Frame, StreamParser};
-use openterface_core::{CoreError, DeviceInfo, SerialChipKind, SerialTransport, Status, UsbMode};
-use openterface_input::KeyboardState;
+use openterface_kvm_essential_core::stream::{Frame, StreamParser};
+use openterface_kvm_essential_core::{
+    CoreError, DeviceInfo, SerialChipKind, SerialTransport, Status, UsbMode,
+};
+use openterface_kvm_essential_input::KeyboardState;
 use thiserror::Error;
 
 /// CH9329 `GET_INFO` request (`0x01`).

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use openterface_core_sys as sys;
+use openterface_kvm_essential_core_sys as sys;
 
 /// Safe mapping of `op_status_t`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

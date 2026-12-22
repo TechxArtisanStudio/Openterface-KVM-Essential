@@ -2,13 +2,13 @@
 //!
 //! Reuses [`video::prepare_preview`] for device selection / permission and
 //! [`CapturePipeline`] for decoding, then encodes one frame via
-//! `openterface_video::snapshot` and saves it atomically through
+//! `openterface_kvm_essential_video::snapshot` and saves it atomically through
 //! [`crate::snapshots`]. Exit codes follow the `--video` convention.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use openterface_video::{
+use openterface_kvm_essential_video::{
     encode_snapshot, CapturePipeline, Frame, PipelineOptions, PipelineStatus, Snapshot,
     SnapshotError, SnapshotFormat, SnapshotRegion, SnapshotRequest, VideoFormat,
 };
@@ -365,7 +365,7 @@ pub(crate) fn run_with_prepared_in(
 
 /// Render the screenshot report as human-readable text.
 pub fn render_text(report: &ScreenshotReport) -> String {
-    let mut out = String::from("Openterface screenshot\n");
+    let mut out = String::from("Openterface KVM Essential screenshot\n");
     if let Some(device) = &report.device {
         out.push_str(&format!(
             "device: {} ({})\n",
@@ -426,7 +426,7 @@ pub fn render_json(report: &ScreenshotReport) -> String {
 mod tests {
     use super::*;
     use crate::snapshots::parse_region;
-    use openterface_video::{FakeVideoSource, PixelFormat};
+    use openterface_kvm_essential_video::{FakeVideoSource, PixelFormat};
     use std::fs;
     use std::path::PathBuf;
 
@@ -557,7 +557,7 @@ mod tests {
         let output = PathBuf::from(outcome.report.output.as_deref().unwrap());
         assert!(output.starts_with(dir.join("shots")));
         let name = output.file_name().unwrap().to_string_lossy();
-        assert!(name.starts_with("openterface_"), "{name}");
+        assert!(name.starts_with("openterface_kvm_essential_"), "{name}");
         assert!(name.ends_with(".jpg"), "{name}");
         let bytes = fs::read(&output).expect("jpeg written");
         assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);

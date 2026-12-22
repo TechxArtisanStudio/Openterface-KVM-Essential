@@ -207,7 +207,7 @@ pub fn pulse_serial_dtr(path: &str, hold_ms: u64) -> bool {
 ///
 /// Returns the enumeration backend label on success (`"iokit+posix"` on
 /// macOS, `"hidraw+posix"` on Linux, `"win32"` on Windows).
-pub fn register_host_backends() -> openterface_core::CoreResult<&'static str> {
+pub fn register_host_backends() -> openterface_kvm_essential_core::CoreResult<&'static str> {
     #[cfg(target_os = "macos")]
     {
         macos::register()
@@ -222,8 +222,8 @@ pub fn register_host_backends() -> openterface_core::CoreResult<&'static str> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        Err(openterface_core::CoreError::Status(
-            openterface_core::Status::NotSupported,
+        Err(openterface_kvm_essential_core::CoreError::Status(
+            openterface_kvm_essential_core::Status::NotSupported,
         ))
     }
 }

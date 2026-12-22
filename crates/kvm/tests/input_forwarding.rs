@@ -4,17 +4,17 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use openterface_core::input::{
+use openterface_kvm_essential_core::input::{
     build_keyboard, build_mouse_abs, build_mouse_rel, keyboard_flags, modifiers, mouse_buttons,
 };
-use openterface_core::mock::{MockHidBackend, MockSerialBackend, MockSerialState};
-use openterface_core::protocol::parse_ch9329_packet;
-use openterface_core::{register_backends, DeviceInfo};
-use openterface_input::{
+use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend, MockSerialState};
+use openterface_kvm_essential_core::protocol::parse_ch9329_packet;
+use openterface_kvm_essential_core::{register_backends, DeviceInfo};
+use openterface_kvm_essential_input::{
     GrabMode, HostPlatform, InputPacket, InputRouter, MouseButton, MouseMode, PhysicalKey,
     PointerCapture, Viewport,
 };
-use openterface_kvm::serial::SerialSession;
+use openterface_kvm_essential_kvm::serial::SerialSession;
 
 static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 
@@ -28,7 +28,7 @@ fn ch32v208_device() -> DeviceInfo {
         .set_vendor_product(0x1A86, 0xFE0C)
         .set_serial_path("mock://serial")
         .set_profile_id("mock")
-        .set_interface_flags(openterface_core::interface::SERIAL)
+        .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
         .set_default_baudrate(115200);
     device
 }

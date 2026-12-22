@@ -1,10 +1,10 @@
-; Inno Setup installer script for Openterface (Windows x64).
+; Inno Setup installer script for Openterface KVM Essential (Windows x64).
 ;
 ; Build from the repository root with Inno Setup 6 (ISCC.exe):
 ;   ISCC.exe /DAppVersion=0.1.0 /DSourceDir=C:\path\to\repo /DOutputDir=C:\path\to\repo\dist packaging\windows\installer.iss
 ;
 ; The installer is unsigned and installs per-user (PrivilegesRequired=lowest)
-; into {autopf}\Openterface, so no administrator rights are needed.
+; into {autopf}\Openterface KVM Essential, so no administrator rights are needed.
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
@@ -16,8 +16,8 @@
   #define OutputDir "..\..\dist"
 #endif
 
-#define AppName "Openterface"
-#define AppExeName "openterface.exe"
+#define AppName "Openterface KVM Essential"
+#define AppExeName "openterface-kvm-essential.exe"
 
 [Setup]
 AppId={{8D2C2A5E-6F1D-4C8B-9E7E-4B6E2B5E0F31}
@@ -26,15 +26,15 @@ AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher=TechxArtisan
 AppPublisherURL=https://openterface.com/
-AppSupportURL=https://github.com/TechxArtisanStudio/Openterface_Rust/issues
-AppUpdatesURL=https://github.com/TechxArtisanStudio/Openterface_Rust/releases
+AppSupportURL=https://github.com/TechxArtisanStudio/Openterface-KVM-Essential/issues
+AppUpdatesURL=https://github.com/TechxArtisanStudio/Openterface-KVM-Essential/releases
 DefaultDirName={autopf}\{#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 OutputDir={#OutputDir}
-OutputBaseFilename=Openterface-{#AppVersion}-windows-x64-setup
+OutputBaseFilename=Openterface-KVM-Essential-{#AppVersion}-windows-x64-setup
 SetupIconFile={#SourceDir}\crates\app\assets\AppIcon.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 Compression=lzma2/max

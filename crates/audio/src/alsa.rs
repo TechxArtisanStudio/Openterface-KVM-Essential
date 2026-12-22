@@ -150,7 +150,7 @@ fn log_line(message: &str) {
             let _ = writeln!(file, "[alsa] {message}");
         }
     }
-    if std::env::var_os("OPENTERFACE_AUDIO_TRACE").is_some() {
+    if std::env::var_os("OPENTERFACE_KVM_ESSENTIAL_AUDIO_TRACE").is_some() {
         eprintln!("[openterface-alsa] {message}");
     }
 }

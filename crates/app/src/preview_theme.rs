@@ -464,7 +464,7 @@ pub fn brand(ui: &mut egui::Ui) {
     );
     ui.add_space(1.0);
     ui.label(
-        RichText::new("Openterface")
+        RichText::new("Openterface KVM Essential")
             .size(14.0)
             .strong()
             .color(palette::TEXT),

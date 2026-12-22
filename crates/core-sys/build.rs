@@ -1,4 +1,4 @@
-//! Build script for `openterface-core-sys`.
+//! Build script for `openterface-kvm-essential-core-sys`.
 //!
 //! 1. Compiles the vendored `third_party/Openterface_Core` C sources with the
 //!    `cc` crate (no CMake dependency), mirroring the source list in its
@@ -80,7 +80,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         build.file(&path);
     }
-    build.compile("openterface_core");
+    build.compile("openterface_kvm_essential_core");
 
     // ── bindgen ─────────────────────────────────────────────────────────
     let bindings = bindgen::Builder::default()

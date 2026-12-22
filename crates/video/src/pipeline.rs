@@ -253,7 +253,7 @@ impl CapturePipeline {
         let worker_state = Arc::clone(&state);
         let worker_stop = Arc::clone(&stop);
         let worker = thread::Builder::new()
-            .name("openterface-video-capture".to_string())
+            .name("openterface-kvm-essential-video-capture".to_string())
             .spawn(move || {
                 run_worker(
                     source,

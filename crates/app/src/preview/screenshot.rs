@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui;
-use openterface_audio::{LoopbackStats, LoopbackStatus};
-use openterface_core::{SerialChipKind, UsbMode, VideoChipKind, VideoInputStatus};
-use openterface_kvm::SessionState;
-use openterface_platform::{Generation, MatchedDevice, UsbDevice};
-use openterface_video::{
+use openterface_kvm_essential_audio::{LoopbackStats, LoopbackStatus};
+use openterface_kvm_essential_core::{SerialChipKind, UsbMode, VideoChipKind, VideoInputStatus};
+use openterface_kvm_essential_kvm::SessionState;
+use openterface_kvm_essential_platform::{Generation, MatchedDevice, UsbDevice};
+use openterface_kvm_essential_video::{
     Frame, FrameFormat, PipelineStatus, PixelFormat, VideoError, VideoFormat, VideoSource,
 };
 

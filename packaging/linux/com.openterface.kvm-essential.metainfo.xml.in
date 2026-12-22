@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>com.openterface.openterface</id>
+  <id>com.openterface.kvm-essential</id>
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
-  <name>Openterface</name>
-  <summary>KVM over USB host application for Openterface devices</summary>
+  <name>Openterface KVM Essential</name>
+  <summary>KVM over USB host application for Openterface KVM Essential</summary>
   <description>
     <p>
-      Openterface is a lightweight cross-platform KVM host application for
-      Openterface Mini-KVM, KVM-GO and V3 devices. It captures video from the
+      Openterface KVM Essential is a lightweight cross-platform KVM host
+      application for Openterface Mini-KVM, KVM-GO and V3 devices. It captures video from the
       target computer over HDMI, plays the target audio on the host speakers,
       and forwards keyboard and mouse input over USB HID.
     </p>
@@ -19,10 +19,10 @@
       <li>USB host/target mode switching and chip diagnostics</li>
     </ul>
   </description>
-  <launchable type="desktop-id">com.openterface.openterface.desktop</launchable>
-  <url type="bugtracker">https://github.com/TechxArtisanStudio/Openterface_Rust/issues</url>
+  <launchable type="desktop-id">com.openterface.kvm-essential.desktop</launchable>
+  <url type="bugtracker">https://github.com/TechxArtisanStudio/Openterface-KVM-Essential/issues</url>
   <url type="homepage">https://openterface.com/</url>
-  <url type="vcs-browser">https://github.com/TechxArtisanStudio/Openterface_Rust</url>
+  <url type="vcs-browser">https://github.com/TechxArtisanStudio/Openterface-KVM-Essential</url>
   <developer id="com.openterface">
     <name>TechxArtisan</name>
   </developer>

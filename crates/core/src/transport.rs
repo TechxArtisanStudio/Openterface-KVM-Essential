@@ -1,6 +1,6 @@
 //! Serial transport backed by Core's native transport vtable.
 
-use openterface_core_sys as sys;
+use openterface_kvm_essential_core_sys as sys;
 
 use crate::device::DeviceInfo;
 use crate::status::{check, CoreResult};

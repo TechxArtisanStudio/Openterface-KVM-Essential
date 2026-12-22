@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use openterface_core::Status;
+use openterface_kvm_essential_core::Status;
 
 /// Parse a HID report descriptor and return the total Feature report size
 /// (including the report ID byte for non-zero IDs) per report ID.

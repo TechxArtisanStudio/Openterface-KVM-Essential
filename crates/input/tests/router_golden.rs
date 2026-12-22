@@ -1,12 +1,12 @@
-//! Golden fixture tests for [`openterface_input::InputRouter`]: physical key +
+//! Golden fixture tests for [`openterface_kvm_essential_input::InputRouter`]: physical key +
 //! modifier events and mouse events must reproduce the Core reference packets
 //! byte for byte.
 
 use std::fs;
 use std::path::PathBuf;
 
-use openterface_core::input::keyboard_flags;
-use openterface_input::{
+use openterface_kvm_essential_core::input::keyboard_flags;
+use openterface_kvm_essential_input::{
     InputPacket, InputRouter, MouseButton, MouseMode, PhysicalKey, Viewport, MODIFIER_KEYS,
 };
 use serde_json::Value;

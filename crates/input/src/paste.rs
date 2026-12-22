@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use openterface_core::input::{build_keyboard, modifiers, PKT_KEYBOARD_SIZE};
+use openterface_kvm_essential_core::input::{build_keyboard, modifiers, PKT_KEYBOARD_SIZE};
 
 use crate::layout::{builtin_default_layout, KeyboardLayout, ResolvedStep};
 
@@ -201,7 +201,7 @@ impl PasteJob {
 mod tests {
     use super::*;
     use crate::layout::LayoutCatalog;
-    use openterface_core::input::{checksum, keyboard_flags};
+    use openterface_kvm_essential_core::input::{checksum, keyboard_flags};
 
     fn at(base: Instant, millis: u64) -> Instant {
         base + Duration::from_millis(millis)

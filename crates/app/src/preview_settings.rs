@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use openterface_input::LayoutCatalog;
-use openterface_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
+use openterface_kvm_essential_input::LayoutCatalog;
+use openterface_kvm_essential_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
 
 use crate::i18n::Language;
 
@@ -134,7 +134,7 @@ impl PreviewSettings {
             let base = std::env::var_os("APPDATA")
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))?;
-            Some(base.join("Openterface"))
+            Some(base.join("Openterface KVM Essential"))
         }
         #[cfg(target_os = "macos")]
         {
@@ -142,7 +142,7 @@ impl PreviewSettings {
             Some(
                 home.join("Library")
                     .join("Application Support")
-                    .join("Openterface"),
+                    .join("Openterface KVM Essential"),
             )
         }
         #[cfg(target_os = "linux")]
@@ -158,18 +158,22 @@ impl PreviewSettings {
     }
 }
 
-/// Linux follows the XDG base directory spec: `$XDG_CONFIG_HOME/openterface`
-/// when set (non-empty), otherwise `~/.config/openterface`.
+/// Linux follows the XDG base directory spec: `$XDG_CONFIG_HOME/openterface-kvm-essential`
+/// when set (non-empty), otherwise `~/.config/openterface-kvm-essential`.
 #[cfg(target_os = "linux")]
 fn linux_config_dir(
     xdg_config_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
     if let Some(xdg) = xdg_config_home.filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(xdg).join("openterface"));
+        return Some(PathBuf::from(xdg).join("openterface-kvm-essential"));
     }
     let home = home.filter(|value| !value.is_empty())?;
-    Some(PathBuf::from(home).join(".config").join("openterface"))
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("openterface-kvm-essential"),
+    )
 }
 
 /// Built-in layouts plus user layouts from `<settings_dir>/keyboards/*.json`
@@ -383,15 +387,15 @@ mod tests {
 
         assert_eq!(
             linux_config_dir(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/xdg/openterface"))
+            Some(PathBuf::from("/xdg/openterface-kvm-essential"))
         );
         assert_eq!(
             linux_config_dir(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.config/openterface"))
+            Some(PathBuf::from("/home/u/.config/openterface-kvm-essential"))
         );
         assert_eq!(
             linux_config_dir(None, Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.config/openterface"))
+            Some(PathBuf::from("/home/u/.config/openterface-kvm-essential"))
         );
         assert_eq!(linux_config_dir(None, None), None);
         assert_eq!(linux_config_dir(None, Some(OsStr::new(""))), None);

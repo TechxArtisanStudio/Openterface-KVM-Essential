@@ -8,7 +8,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use openterface_audio::{
+use openterface_kvm_essential_audio::{
     default_latency_ms, device_mentions_openterface, is_openterface_usb_id, list_wasapi_devices,
     match_audio_input, negotiate_device_format, parse_model_uid_vid_pid, select_audio_output,
     AudioDeviceDescriptor, AudioFormat, AudioLoopback, AudioSink, AudioSource, LoopbackOptions,
@@ -87,8 +87,10 @@ pub fn fill_and_run(report: &mut AudioReport, options: &AudioOptions) {
         Ok(selection) => selection,
         Err(error) => {
             let (code, kind) = match error {
-                openterface_audio::AudioMatchError::NotFound(_) => (EXIT_NOT_FOUND, "not_found"),
-                openterface_audio::AudioMatchError::Unsupported(_) => {
+                openterface_kvm_essential_audio::AudioMatchError::NotFound(_) => {
+                    (EXIT_NOT_FOUND, "not_found")
+                }
+                openterface_kvm_essential_audio::AudioMatchError::Unsupported(_) => {
                     (EXIT_UNSUPPORTED, "unsupported_format")
                 }
             };

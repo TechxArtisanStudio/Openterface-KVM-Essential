@@ -1,5 +1,5 @@
 [package]
-name = "openterface-audio"
+name = "openterface-kvm-essential-audio"
 description = "Audio format negotiation, loopback ring buffer, gain/fade and source/sink abstraction"
 version.workspace = true
 edition.workspace = true

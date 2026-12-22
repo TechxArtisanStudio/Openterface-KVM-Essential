@@ -1,6 +1,6 @@
 //! USB host/target mode switching wrappers.
 
-use openterface_core_sys as sys;
+use openterface_kvm_essential_core_sys as sys;
 
 use crate::chip::VideoChipController;
 use crate::device::DeviceInfo;

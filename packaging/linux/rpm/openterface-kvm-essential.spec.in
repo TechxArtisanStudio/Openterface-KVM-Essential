@@ -1,9 +1,9 @@
-Name:           openterface
+Name:           openterface-kvm-essential
 Version:        @VERSION@
 Release:        1
-Summary:        Openterface KVM host application
+Summary:        Openterface KVM Essential host application
 License:        MIT
-URL:            https://github.com/TechxArtisanStudio/Openterface_Rust
+URL:            https://github.com/TechxArtisanStudio/Openterface-KVM-Essential
 BuildArch:      @RPM_ARCH@
 
 # Do not emit separate debuginfo/build-id links on non-Fedora build hosts.
@@ -11,8 +11,8 @@ BuildArch:      @RPM_ARCH@
 %define _build_id_links none
 
 %description
-Openterface is a lightweight cross-platform KVM host application for
-Openterface Mini-KVM, KVM-GO and V3 devices. It captures video from the
+Openterface KVM Essential is a lightweight cross-platform KVM host
+application for Openterface Mini-KVM, KVM-GO and V3 devices. It captures video from the
 target computer over HDMI, plays the target audio on the host speakers,
 and forwards keyboard and mouse input over USB HID.
 
@@ -31,9 +31,9 @@ if command -v udevadm >/dev/null 2>&1; then
 fi
 
 %files
-/usr/bin/openterface
-/usr/share/applications/com.openterface.openterface.desktop
-/usr/share/icons/hicolor/1024x1024/apps/openterface.png
-/usr/share/metainfo/com.openterface.openterface.metainfo.xml
-/usr/lib/udev/rules.d/99-openterface.rules
-/usr/share/doc/openterface/README.md
+/usr/bin/openterface-kvm-essential
+/usr/share/applications/com.openterface.kvm-essential.desktop
+/usr/share/icons/hicolor/1024x1024/apps/openterface-kvm-essential.png
+/usr/share/metainfo/com.openterface.kvm-essential.metainfo.xml
+/usr/lib/udev/rules.d/99-openterface-kvm-essential.rules
+/usr/share/doc/openterface-kvm-essential/README.md

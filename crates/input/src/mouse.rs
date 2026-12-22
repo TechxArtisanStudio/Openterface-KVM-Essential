@@ -1,9 +1,9 @@
 //! Mouse state, absolute coordinate mapping and relative delta splitting.
 
-use openterface_core::input::{
+use openterface_kvm_essential_core::input::{
     build_mouse_abs, build_mouse_rel, mouse_buttons, PKT_MOUSE_ABS_SIZE, PKT_MOUSE_REL_SIZE,
 };
-use openterface_core::CoreResult;
+use openterface_kvm_essential_core::CoreResult;
 
 /// CH9329 absolute coordinate space is 0..=4096.
 pub const ABS_MAX: u16 = 4096;
@@ -346,7 +346,7 @@ fn split_fraction(remainder: f32, delta: f32) -> (i32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openterface_core::input::checksum;
+    use openterface_kvm_essential_core::input::checksum;
 
     #[test]
     fn absolute_mapping_handles_same_aspect_and_corners() {

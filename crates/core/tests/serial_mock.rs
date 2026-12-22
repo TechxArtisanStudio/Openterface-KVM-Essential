@@ -4,13 +4,13 @@
 
 use std::sync::Mutex;
 
-use openterface_core::input::{build_keyboard, build_mouse_abs};
-use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-use openterface_core::protocol::{
+use openterface_kvm_essential_core::input::{build_keyboard, build_mouse_abs};
+use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+use openterface_kvm_essential_core::protocol::{
     build_usb_switch_packet, parse_ch9329_packet, parse_usb_switch_response, usb_switch_request,
 };
-use openterface_core::stream::StreamParser;
-use openterface_core::{
+use openterface_kvm_essential_core::stream::StreamParser;
+use openterface_kvm_essential_core::{
     register_backends, CoreError, DeviceInfo, SerialTransport, Status, UsbMode,
 };
 
@@ -34,7 +34,7 @@ fn serial_device(vid: u16, pid: u16, baudrate: u32) -> DeviceInfo {
         .set_vendor_product(vid, pid)
         .set_serial_path("mock://serial")
         .set_profile_id("mock")
-        .set_interface_flags(openterface_core::interface::SERIAL)
+        .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
         .set_default_baudrate(baudrate);
     device
 }

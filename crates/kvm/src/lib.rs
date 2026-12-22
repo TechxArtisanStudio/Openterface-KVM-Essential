@@ -16,7 +16,7 @@
 //!   counted register access with degradation, startup GPIO0/SPDIFOUT sync,
 //!   video input status polling)
 //! - [`video_status::InputStatusMonitor`]: change events (HDMI, resolution,
-//!   FPS) derived from polled [`VideoInputStatus`](openterface_core::VideoInputStatus)
+//!   FPS) derived from polled [`VideoInputStatus`](openterface_kvm_essential_core::VideoInputStatus)
 //! - [`usb_mode::UsbModeController`]: CH32V208 serial vs MS21xx register USB
 //!   role switching (plus legacy DTR pulse hook)
 //!
@@ -32,7 +32,7 @@
 //!   through a host-provided [`SessionBackend`]
 //!
 //! Hosts implement [`SessionBackend`] with their native backends
-//! (`openterface-app` does this for macOS); tests inject a recording fake.
+//! (`openterface-kvm-essential-app` does this for macOS); tests inject a recording fake.
 
 pub mod audio;
 pub mod chip;

@@ -21,8 +21,8 @@
 use std::fmt;
 use std::time::Instant;
 
-use openterface_core::input::modifiers;
-use openterface_core::CoreResult;
+use openterface_kvm_essential_core::input::modifiers;
+use openterface_kvm_essential_core::CoreResult;
 
 use crate::layout::KeyboardLayout;
 use crate::mouse::ABS_MAX;
@@ -662,7 +662,7 @@ mod tests {
     use super::*;
     use crate::layout::LayoutCatalog;
     use crate::mouse::MouseButton;
-    use openterface_core::input::build_keyboard;
+    use openterface_kvm_essential_core::input::build_keyboard;
 
     fn layout(id: &str) -> KeyboardLayout {
         LayoutCatalog::builtin()

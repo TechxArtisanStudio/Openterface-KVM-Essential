@@ -1,14 +1,14 @@
 //! Golden packet tests and CH9329 stream framing tests.
 
-use openterface_core::input::{
+use openterface_kvm_essential_core::input::{
     build_keyboard, build_mouse_abs, build_mouse_rel, checksum, hid_code_from_char,
     hid_code_from_name, keyboard_flags, modifiers, mouse_buttons, PKT_KEYBOARD_SIZE,
 };
-use openterface_core::protocol::{
+use openterface_kvm_essential_core::protocol::{
     build_usb_switch_packet, parse_ch9329_packet, parse_usb_switch_response, usb_switch_request,
 };
-use openterface_core::stream::StreamParser;
-use openterface_core::Status;
+use openterface_kvm_essential_core::stream::StreamParser;
+use openterface_kvm_essential_core::Status;
 
 #[test]
 fn keyboard_packet_golden_bytes() {
@@ -124,7 +124,10 @@ fn strict_parse_accepts_valid_and_rejects_bad_checksum() {
     let mut bad = packet;
     bad[13] ^= 0xFF;
     let err = parse_ch9329_packet(&bad).expect_err("bad checksum must fail");
-    assert_eq!(err, openterface_core::CoreError::Status(Status::Io));
+    assert_eq!(
+        err,
+        openterface_kvm_essential_core::CoreError::Status(Status::Io)
+    );
 }
 
 #[test]

@@ -36,4 +36,4 @@ pub use version::{core_native_version, core_version, core_version_string, Versio
 pub use video_status::{VideoInputStatus, VideoStatusPoller};
 
 // Re-export raw bindgen types for crates that need low-level access.
-pub use openterface_core_sys as sys;
+pub use openterface_kvm_essential_core_sys as sys;

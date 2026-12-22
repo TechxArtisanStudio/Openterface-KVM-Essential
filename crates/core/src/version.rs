@@ -2,7 +2,7 @@
 
 use std::ffi::CStr;
 
-use openterface_core_sys as sys;
+use openterface_kvm_essential_core_sys as sys;
 
 /// Semantic version reported by Core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

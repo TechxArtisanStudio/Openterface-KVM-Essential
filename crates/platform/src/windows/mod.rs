@@ -40,9 +40,9 @@ pub(crate) const GUID_DEVINTERFACE_COMPORT: GUID =
     GUID::from_u128(0x86e0d1e0_8089_11d0_9ce4_08003e301f73);
 
 /// Register the Windows HID and serial backends with Core.
-pub fn register() -> openterface_core::CoreResult<&'static str> {
-    let _registration: openterface_core::BackendRegistration =
-        openterface_core::register_backends(WindowsHidBackend, WindowsSerialBackend)?;
+pub fn register() -> openterface_kvm_essential_core::CoreResult<&'static str> {
+    let _registration: openterface_kvm_essential_core::BackendRegistration =
+        openterface_kvm_essential_core::register_backends(WindowsHidBackend, WindowsSerialBackend)?;
     Ok(BACKEND_NAME)
 }
 

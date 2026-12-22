@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use openterface_audio::{
+use openterface_kvm_essential_audio::{
     convert_channels, resample_linear, AudioError, AudioFormat, AudioRingBuffer, AudioSink,
     AudioSource, FakeAudioSink, FakeAudioSource, GainStage, SampleFormat,
 };

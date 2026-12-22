@@ -3,10 +3,10 @@
 
 use std::io::{self, Read};
 
-use openterface_mcp::controller::{FakeController, ToolError};
-use openterface_mcp::jsonrpc::MAX_MESSAGE_BYTES;
-use openterface_mcp::protocol::McpServer;
-use openterface_mcp::transport::serve;
+use openterface_kvm_essential_mcp::controller::{FakeController, ToolError};
+use openterface_kvm_essential_mcp::jsonrpc::MAX_MESSAGE_BYTES;
+use openterface_kvm_essential_mcp::protocol::McpServer;
+use openterface_kvm_essential_mcp::transport::serve;
 use serde_json::{json, Value};
 
 /// Reader yielding at most one queued chunk per `read` to simulate pipe reads
@@ -108,7 +108,10 @@ fn full_session_flow_returns_ordered_responses() {
     // initialize negotiates the requested revision.
     let init = &responses[1]["result"];
     assert_eq!(init["protocolVersion"], json!("2025-03-26"));
-    assert_eq!(init["serverInfo"]["name"], json!("openterface-kvm"));
+    assert_eq!(
+        init["serverInfo"]["name"],
+        json!("openterface-kvm-essential")
+    );
     assert_eq!(init["capabilities"], json!({"tools": {}}));
 
     // tools/list returns 17 tools by default (usb_switch is opt-in).

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the `openterface` binary as a minimal macOS .app bundle with an
+# Build the `openterface-kvm-essential` binary as a minimal macOS .app bundle with an
 # Info.plist that declares NSCameraUsageDescription and
 # NSMicrophoneUsageDescription.
 #
@@ -12,15 +12,15 @@
 #   scripts/macos-bundle.sh [debug|release]
 #
 # Output:
-#   target/Openterface.app
-#   target/Openterface.app/Contents/MacOS/openterface
-#   target/Openterface.app/Contents/Resources/AppIcon.icns
+#   target/Openterface KVM Essential.app
+#   target/Openterface KVM Essential.app/Contents/MacOS/openterface-kvm-essential
+#   target/Openterface KVM Essential.app/Contents/Resources/AppIcon.icns
 #
 # Run the bundled diagnostics:
-#   target/Openterface.app/Contents/MacOS/openterface --video
-#   target/Openterface.app/Contents/MacOS/openterface --audio
+#   target/Openterface KVM Essential.app/Contents/MacOS/openterface-kvm-essential --video
+#   target/Openterface KVM Essential.app/Contents/MacOS/openterface-kvm-essential --audio
 # Or launch the preview via LaunchServices:
-#   open target/Openterface.app --args --preview
+#   open "target/Openterface KVM Essential.app" --args --preview
 
 set -euo pipefail
 
@@ -38,22 +38,22 @@ cd "$ROOT"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 if [ "$PROFILE" = "release" ]; then
-    cargo build --release -p openterface-app
-    BIN="$ROOT/target/release/openterface"
+    cargo build --release -p openterface-kvm-essential-app
+    BIN="$ROOT/target/release/openterface-kvm-essential"
 else
-    cargo build -p openterface-app
-    BIN="$ROOT/target/debug/openterface"
+    cargo build -p openterface-kvm-essential-app
+    BIN="$ROOT/target/debug/openterface-kvm-essential"
 fi
 
-APP="$ROOT/target/Openterface.app"
+APP="$ROOT/target/Openterface KVM Essential.app"
 CONTENTS="$APP/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES_DIR="$CONTENTS/Resources"
 
 rm -rf "$APP"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
-cp "$BIN" "$MACOS_DIR/openterface"
-chmod +x "$MACOS_DIR/openterface"
+cp "$BIN" "$MACOS_DIR/openterface-kvm-essential"
+chmod +x "$MACOS_DIR/openterface-kvm-essential"
 
 # App icon shared with the macOS (SwiftUI) app: AppIcon.icns is generated with
 # `iconutil -c icns` from Openterface_MacOS's AppIcon.appiconset PNGs.
@@ -77,11 +77,11 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>Openterface</string>
+    <string>Openterface KVM Essential</string>
     <key>CFBundleExecutable</key>
-    <string>openterface</string>
+    <string>openterface-kvm-essential</string>
     <key>CFBundleIdentifier</key>
-    <string>studio.techxartisan.openterface.rust</string>
+    <string>studio.techxartisan.openterface.kvm-essential</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIconName</key>
@@ -89,7 +89,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Openterface</string>
+    <string>Openterface KVM Essential</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -103,9 +103,9 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSCameraUsageDescription</key>
-    <string>Openterface captures video from the connected KVM device camera to show the target computer screen.</string>
+    <string>Openterface KVM Essential captures video from the connected KVM device camera to show the target computer screen.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Openterface captures audio from the connected KVM device USB audio input and plays it on your speakers.</string>
+    <string>Openterface KVM Essential captures audio from the connected KVM device USB audio input and plays it on your speakers.</string>
 </dict>
 </plist>
 PLIST
@@ -116,8 +116,8 @@ if command -v codesign >/dev/null 2>&1; then
 fi
 
 echo "Built $APP"
-echo "  binary: $MACOS_DIR/openterface"
+echo "  binary: $MACOS_DIR/openterface-kvm-essential"
 echo "  icon:   $RESOURCES_DIR/AppIcon.icns"
-echo "  run:    \"$MACOS_DIR/openterface\" --video"
-echo "  audio:  \"$MACOS_DIR/openterface\" --audio"
+echo "  run:    \"$MACOS_DIR/openterface-kvm-essential\" --video"
+echo "  audio:  \"$MACOS_DIR/openterface-kvm-essential\" --audio"
 echo "  preview: open \"$APP\" --args --preview"

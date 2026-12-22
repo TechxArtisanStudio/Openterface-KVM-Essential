@@ -2,11 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use openterface_platform::{
+use openterface_kvm_essential_platform::{
     enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
     match_devices, CameraDescriptor, Generation, MatchedDevice,
 };
-use openterface_video::{
+use openterface_kvm_essential_video::{
     list_v4l2_devices, list_v4l2_formats, select_format, CapturePipeline, FrameFormat,
     PipelineOptions, PipelineStatus, V4l2DeviceInfo, V4l2VideoSource, VideoFormat,
 };
@@ -447,7 +447,7 @@ mod tests {
             serial_path: None,
             camera_path: Some("/dev/video2".to_string()),
             serial_chip: None,
-            video_chip: openterface_core::VideoChipKind::Unknown,
+            video_chip: openterface_kvm_essential_core::VideoChipKind::Unknown,
             protocol_flags: 0,
             interface_flags: 0,
             default_baudrate: 115_200,

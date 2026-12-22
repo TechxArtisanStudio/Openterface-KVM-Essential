@@ -1,9 +1,11 @@
 //! Stream framing edge cases: short headers, arbitrary fragmentation,
 //! garbage prefixes, bad checksums and maximum-length payloads.
 
-use openterface_core::input::{build_keyboard, build_mouse_abs, checksum, mouse_buttons};
-use openterface_core::stream::StreamParser;
-use openterface_core::Status;
+use openterface_kvm_essential_core::input::{
+    build_keyboard, build_mouse_abs, checksum, mouse_buttons,
+};
+use openterface_kvm_essential_core::stream::StreamParser;
+use openterface_kvm_essential_core::Status;
 
 fn frame(cmd: u8, payload: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0x57, 0xAB, 0x00, cmd, payload.len() as u8];

@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_int, CString};
 
-use openterface_core_sys as sys;
+use openterface_kvm_essential_core_sys as sys;
 
 use crate::device::cstr_to_string;
 use crate::status::{CoreError, CoreResult, Status};

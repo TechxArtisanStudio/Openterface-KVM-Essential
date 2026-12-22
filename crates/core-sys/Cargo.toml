@@ -1,5 +1,5 @@
 [package]
-name = "openterface-core-sys"
+name = "openterface-kvm-essential-core-sys"
 description = "Raw FFI bindings and C compilation for Openterface_Core"
 version.workspace = true
 edition.workspace = true

@@ -397,7 +397,7 @@ impl AudioLoopback {
         });
         let thread_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
-            .name("openterface-audio-loopback".to_string())
+            .name("openterface-kvm-essential-audio-loopback".to_string())
             .spawn(move || run_loopback(source, sink, processor, options, thread_shared))
             .map_err(|error| {
                 AudioError::Backend(format!("failed to spawn audio thread: {error}"))

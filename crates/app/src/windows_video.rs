@@ -3,16 +3,16 @@
 
 use std::time::{Duration, Instant};
 
-use openterface_platform::{
+use openterface_kvm_essential_platform::{
     enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
     match_devices, CameraDescriptor, Generation, MatchedDevice,
 };
-use openterface_video::{
+use openterface_kvm_essential_video::{
     list_mf_devices, list_mf_formats, select_format, CapturePipeline, FrameFormat, MfDeviceInfo,
     MfVideoSource, PipelineOptions, PipelineStatus, VideoFormat,
 };
 
-use openterface_kvm::chip::ChipSession;
+use openterface_kvm_essential_kvm::chip::ChipSession;
 
 use crate::video::{
     map_video_error, order_camera_candidates, write_ppm, CameraCandidate, CaptureCounters,
@@ -365,8 +365,8 @@ fn initialize_chip_if_matched(matched: &[MatchedDevice], selection_reason: &str)
     let Some(info) = device.control_device_info() else {
         return;
     };
-    let _ = openterface_platform::register_host_backends();
-    let trace = std::env::var_os("OPENTERFACE_VIDEO_TRACE").is_some();
+    let _ = openterface_kvm_essential_platform::register_host_backends();
+    let trace = std::env::var_os("OPENTERFACE_KVM_ESSENTIAL_VIDEO_TRACE").is_some();
     match ChipSession::open_initialized(&info) {
         Ok(session) => {
             if trace {
@@ -444,8 +444,8 @@ pub fn open_preview_source(device_unique_id: &str) -> Result<PreviewSource, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openterface_core::VideoChipKind;
-    use openterface_platform::UsbDevice;
+    use openterface_kvm_essential_core::VideoChipKind;
+    use openterface_kvm_essential_platform::UsbDevice;
 
     fn mf_devices() -> Vec<MfDeviceInfo> {
         vec![

@@ -1,7 +1,7 @@
 //! Screenshot file naming, directory resolution and atomic saving.
 //!
 //! GUI screenshots and `--screenshot` save PNG by default into
-//! `<Pictures>/Openterface/openterface_<YYYYMMDD-HHMMSS-mmm>.png` (a configured
+//! `<Pictures>/Openterface KVM Essential/openterface_kvm_essential_<YYYYMMDD-HHMMSS-mmm>.png` (a configured
 //! `screenshot_dir` or explicit output path takes precedence). The most recent
 //! saved screenshot is recorded in `last_screenshot.json` next to the settings
 //! file so MCP `capture_last_image` and `system_status` can find it.
@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use openterface_video::{SnapshotFormat, SnapshotRegion};
+use openterface_kvm_essential_video::{SnapshotFormat, SnapshotRegion};
 use serde::{Deserialize, Serialize};
 
 /// Subdirectory under the platform Pictures folder.
-pub const SCREENSHOT_SUBDIR: &str = "Openterface";
+pub const SCREENSHOT_SUBDIR: &str = "Openterface KVM Essential";
 /// File name of the most-recent-screenshot record in the config directory.
 pub const LAST_SCREENSHOT_FILE: &str = "last_screenshot.json";
 
@@ -55,10 +55,10 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// `openterface_<YYYYMMDD-HHMMSS-mmm>` base name (without extension).
+/// `openterface_kvm_essential_<YYYYMMDD-HHMMSS-mmm>` base name (without extension).
 pub fn snapshot_stem(time: LocalDateTime) -> String {
     format!(
-        "openterface_{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
+        "openterface_kvm_essential_{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
         time.year, time.month, time.day, time.hour, time.minute, time.second, time.millisecond
     )
 }
@@ -203,7 +203,7 @@ fn local_time_from_unix_ms_impl(_unix_ms: u64) -> Option<LocalDateTime> {
     None
 }
 
-/// Platform Pictures directory before the `Openterface` subfolder is added.
+/// Platform Pictures directory before the `Openterface KVM Essential` subfolder is added.
 #[cfg(target_os = "macos")]
 fn platform_pictures_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
@@ -242,8 +242,8 @@ fn linux_pictures_dir(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathB
     Some(PathBuf::from(home).join("Pictures"))
 }
 
-/// Default screenshot directory: `<Pictures>/Openterface` (falling back to
-/// `./Openterface` when the platform Pictures directory cannot be resolved).
+/// Default screenshot directory: `<Pictures>/Openterface KVM Essential` (falling back
+/// to `./Openterface KVM Essential` when the platform Pictures directory cannot be resolved).
 pub fn default_screenshot_dir() -> PathBuf {
     platform_pictures_dir()
         .map(|pictures| pictures.join(SCREENSHOT_SUBDIR))
@@ -458,14 +458,17 @@ mod tests {
             second: 7,
             millisecond: 42,
         };
-        assert_eq!(snapshot_stem(time), "openterface_20261222-090507-042");
+        assert_eq!(
+            snapshot_stem(time),
+            "openterface_kvm_essential_20261222-090507-042"
+        );
         assert_eq!(
             format_snapshot_filename(SnapshotFormat::Png, time),
-            "openterface_20261222-090507-042.png"
+            "openterface_kvm_essential_20261222-090507-042.png"
         );
         assert_eq!(
             format_snapshot_filename(SnapshotFormat::Jpeg, time),
-            "openterface_20261222-090507-042.jpg"
+            "openterface_kvm_essential_20261222-090507-042.jpg"
         );
     }
 
@@ -530,7 +533,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .to_string();
-        assert!(name.starts_with("openterface_"));
+        assert!(name.starts_with("openterface_kvm_essential_"));
         assert!(name.ends_with(".png"));
         assert_eq!(fs::read(&first_path).unwrap(), bytes);
 

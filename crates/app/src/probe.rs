@@ -1,7 +1,7 @@
 //! `--probe` report construction and rendering (text + JSON).
 
-use openterface_core::{core_native_version, core_version, core_version_string};
-use openterface_platform::{
+use openterface_kvm_essential_core::{core_native_version, core_version, core_version_string};
+use openterface_kvm_essential_platform::{
     backend_name, match_devices, CameraDescriptor, HidInterface, MatchedDevice,
     SerialPortDescriptor, UsbDevice,
 };
@@ -77,7 +77,7 @@ impl ProbeDevice {
 }
 
 /// One logical matched device (video node + serial companion) as resolved by
-/// [`openterface_platform::match_devices`].
+/// [`openterface_kvm_essential_platform::match_devices`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MatchedDeviceView {
     pub device_id: String,
@@ -202,7 +202,7 @@ pub fn build_report(
 /// Human-readable report for terminals.
 pub fn render_text(report: &ProbeReport) -> String {
     let mut out = String::new();
-    out.push_str("Openterface probe\n");
+    out.push_str("Openterface KVM Essential probe\n");
     out.push_str(&format!("  app version: {}\n", report.app_version));
     if report.core_version_string.is_empty() {
         out.push_str(&format!("  core version: {}\n", report.core_version));
@@ -322,7 +322,7 @@ pub fn render_json(report: &ProbeReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openterface_platform::{identify, CameraDescriptor, SerialPortDescriptor};
+    use openterface_kvm_essential_platform::{identify, CameraDescriptor, SerialPortDescriptor};
 
     fn usb(vid: u16, pid: u16, name: &str, location: &str) -> UsbDevice {
         UsbDevice {
@@ -539,7 +539,7 @@ mod tests {
     fn text_report_contains_versions_and_generations() {
         let report = build(snapshot(), false);
         let text = render_text(&report);
-        assert!(text.contains("Openterface probe"));
+        assert!(text.contains("Openterface KVM Essential probe"));
         assert!(text.contains(&format!("app version: {}", env!("CARGO_PKG_VERSION"))));
         assert!(text.contains(&report.core_version));
         assert!(text.contains(&report.core_native_version));

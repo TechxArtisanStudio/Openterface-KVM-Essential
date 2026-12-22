@@ -3,14 +3,14 @@
 use std::ffi::{c_char, CStr, CString};
 use std::ptr;
 
-use openterface_core_sys as sys;
+use openterface_kvm_essential_core_sys as sys;
 
 use crate::chip::VideoChipKind;
 use crate::status::{check, CoreError, CoreResult};
 
 /// Interface flag bits (`OP_DEVICE_IF_*`).
 pub mod interface {
-    use openterface_core_sys as sys;
+    use openterface_kvm_essential_core_sys as sys;
 
     pub const NONE: u32 = 0;
     pub const HID: u32 = sys::OP_DEVICE_IF_HID;
@@ -21,7 +21,7 @@ pub mod interface {
 
 /// Protocol flag bits (`OP_PROTOCOL_*`).
 pub mod protocol_flags {
-    use openterface_core_sys as sys;
+    use openterface_kvm_essential_core_sys as sys;
 
     pub const NONE: u32 = 0;
     pub const CH9329: u32 = sys::OP_PROTOCOL_CH9329;
@@ -31,7 +31,7 @@ pub mod protocol_flags {
 
 /// Capability ids (`OP_CAPABILITY_*`), passed to [`DeviceInfo::has_capability`].
 pub mod capability {
-    use openterface_core_sys as sys;
+    use openterface_kvm_essential_core_sys as sys;
 
     pub const INPUT_KEYBOARD: u32 = sys::OP_CAPABILITY_INPUT_KEYBOARD;
     pub const INPUT_MOUSE_ABSOLUTE: u32 = sys::OP_CAPABILITY_INPUT_MOUSE_ABSOLUTE;

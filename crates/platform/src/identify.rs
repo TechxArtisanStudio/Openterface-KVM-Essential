@@ -1,6 +1,6 @@
 //! Pure VID/PID classification for supported Openterface generations.
 
-use openterface_core::{SerialChipKind, VideoChipKind};
+use openterface_kvm_essential_core::{SerialChipKind, VideoChipKind};
 
 /// Which part of the KVM the USB interface belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

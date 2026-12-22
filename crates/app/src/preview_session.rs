@@ -23,25 +23,25 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use openterface_audio::LoopbackStats;
-use openterface_core::{
+use openterface_kvm_essential_audio::LoopbackStats;
+use openterface_kvm_essential_core::{
     DeviceInfo, SerialChipKind, SerialTransport, UsbMode, VideoChipKind, VideoInputStatus,
 };
-use openterface_input::HostPlatform;
-use openterface_kvm::serial::CH9329_PREFERRED_BAUDRATE;
-use openterface_kvm::{
+use openterface_kvm_essential_input::HostPlatform;
+use openterface_kvm_essential_kvm::serial::CH9329_PREFERRED_BAUDRATE;
+use openterface_kvm_essential_kvm::{
     ChipSession, DevicePresence, DtrPulse, SerialSession, SessionBackend, Subsystem, UsbModeChange,
     UsbModeController, UsbModeRoute,
 };
 #[cfg(test)]
-use openterface_platform::UsbDevice;
-use openterface_platform::{
+use openterface_kvm_essential_platform::UsbDevice;
+use openterface_kvm_essential_platform::{
     enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
     match_devices, register_host_backends, Generation, MatchedDevice,
 };
 #[cfg(test)]
-use openterface_video::PixelFormat;
-use openterface_video::{CapturePipeline, PipelineOptions, VideoFormat};
+use openterface_kvm_essential_video::PixelFormat;
+use openterface_kvm_essential_video::{CapturePipeline, PipelineOptions, VideoFormat};
 
 use crate::audio::{prepare_preview_audio, PreviewAudio};
 use crate::preview_input::HostInput;
@@ -307,7 +307,7 @@ struct TestHardware {
     audio_available: bool,
 }
 
-/// Real host backend driven by [`openterface_kvm::SessionOrchestrator`].
+/// Real host backend driven by [`openterface_kvm_essential_kvm::SessionOrchestrator`].
 pub struct PreviewBackend {
     pending_source: Option<PreviewSource>,
     device_unique_id: String,
@@ -332,7 +332,7 @@ pub struct PreviewBackend {
     target_generation: Generation,
     target_profile: String,
     target_video_chip: Option<VideoChipKind>,
-    target_serial_chip: Option<openterface_core::SerialChipKind>,
+    target_serial_chip: Option<openterface_kvm_essential_core::SerialChipKind>,
     supports_usb_switch: bool,
     ch9329_baudrate_preference: Option<u32>,
     last_hdmi: Option<VideoInputStatus>,
@@ -590,8 +590,8 @@ impl PreviewBackend {
     /// Remember the user's CH9329 baudrate choice for reconnects.
     pub fn set_ch9329_baudrate_preference(&mut self, baudrate: Option<u32>) {
         self.ch9329_baudrate_preference = baudrate.filter(|baudrate| {
-            *baudrate == openterface_kvm::serial::CH9329_BAUDRATE_LOW
-                || *baudrate == openterface_kvm::serial::CH9329_BAUDRATE_HIGH
+            *baudrate == openterface_kvm_essential_kvm::serial::CH9329_BAUDRATE_LOW
+                || *baudrate == openterface_kvm_essential_kvm::serial::CH9329_BAUDRATE_HIGH
         });
     }
 
@@ -759,7 +759,7 @@ impl PreviewBackend {
         let chip = self.control.as_ref();
         let transport: Option<&SerialTransport> = self.input.serial_transport();
         let dtr: Option<Arc<dyn DtrPulse>> = Some(Arc::new(|path: &str, hold_ms: u64| {
-            openterface_platform::pulse_serial_dtr(path, hold_ms)
+            openterface_kvm_essential_platform::pulse_serial_dtr(path, hold_ms)
         }));
         UsbModeController::bind(device, chip, transport, self.serial_port.as_deref(), dtr)
             .map_err(|error| error.to_string())
@@ -890,7 +890,7 @@ impl SessionBackend for PreviewBackend {
         let port = matched
             .serial_path
             .clone()
-            .or_else(openterface_platform::default_serial_port)
+            .or_else(openterface_kvm_essential_platform::default_serial_port)
             .ok_or_else(|| "no serial port device found".to_string())?;
         let mut info = matched
             .serial_device_info()
@@ -1039,7 +1039,7 @@ fn matched_device(
         hid_path: hid.map(str::to_string),
         serial_path: serial.map(str::to_string),
         camera_path: camera.map(str::to_string),
-        serial_chip: serial.map(|_| openterface_core::SerialChipKind::Ch32v208),
+        serial_chip: serial.map(|_| openterface_kvm_essential_core::SerialChipKind::Ch32v208),
         video_chip: VideoChipKind::Ms2130s,
         protocol_flags: 0x6,
         interface_flags: 0,
@@ -1059,7 +1059,9 @@ mod tests {
     fn test_source(device_unique_id: &str) -> PreviewSource {
         let format = test_format();
         PreviewSource {
-            source: Box::new(openterface_video::FakeVideoSource::new(vec![format])),
+            source: Box::new(openterface_kvm_essential_video::FakeVideoSource::new(vec![
+                format,
+            ])),
             format,
             device_unique_id: device_unique_id.to_string(),
             selection_reason: "test".to_string(),

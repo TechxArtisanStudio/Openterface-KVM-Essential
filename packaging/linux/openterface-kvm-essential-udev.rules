@@ -1,4 +1,4 @@
-# Openterface USB device access rules.
+# Openterface KVM Essential USB device access rules.
 # Grants the locally logged-in desktop user access to the KVM hardware without
 # running as root (systemd-logind uaccess ACL). After updating rules run:
 #   sudo udevadm control --reload-rules && sudo udevadm trigger

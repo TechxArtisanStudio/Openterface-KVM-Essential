@@ -1,9 +1,9 @@
 #!/bin/sh
-# AppRun entry point for the Openterface AppImage.
+# AppRun entry point for the Openterface KVM Essential AppImage.
 set -eu
 
 HERE="$(dirname "$(readlink -f "$0")")"
 export PATH="${HERE}/usr/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"
 export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 
-exec "${HERE}/usr/bin/openterface" "$@"
+exec "${HERE}/usr/bin/openterface-kvm-essential" "$@"

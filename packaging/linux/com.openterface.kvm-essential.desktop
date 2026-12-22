@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Openterface KVM Essential
+Comment=KVM over USB host application
+Exec=openterface-kvm-essential --preview
+Icon=openterface-kvm-essential
+Terminal=false
+Categories=Utility;System;
+Keywords=openterface;kvm-essential;kvm;mini-kvm;kvm-go;v3;remote-control;usb;hid;
+StartupNotify=true
+StartupWMClass=openterface-kvm-essential

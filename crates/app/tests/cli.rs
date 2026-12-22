@@ -1,9 +1,9 @@
-//! CLI smoke tests for the `openterface` binary.
+//! CLI smoke tests for the `openterface-kvm-essential` binary.
 
 use std::process::Command;
 
 fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_openterface"))
+    Command::new(env!("CARGO_BIN_EXE_openterface-kvm-essential"))
 }
 
 #[test]
@@ -17,7 +17,10 @@ fn help_and_version_succeed() {
     let version = binary().arg("--version").output().expect("run --version");
     assert!(version.status.success());
     let stdout = String::from_utf8_lossy(&version.stdout);
-    assert!(stdout.contains(&format!("openterface {}", env!("CARGO_PKG_VERSION"))));
+    assert!(stdout.contains(&format!(
+        "openterface-kvm-essential {}",
+        env!("CARGO_PKG_VERSION")
+    )));
     assert!(stdout.contains("Openterface_Core"));
 }
 
@@ -68,7 +71,7 @@ fn probe_text_output_mentions_versions() {
         .expect("run --probe --all");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Openterface probe"));
+    assert!(stdout.contains("Openterface KVM Essential probe"));
     assert!(stdout.contains("core version:"));
     assert!(stdout.contains("usb devices:"));
 }

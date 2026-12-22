@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(responses[0]["id"], json!(1));
         assert_eq!(
             responses[0]["result"]["serverInfo"]["name"],
-            json!("openterface-kvm")
+            json!("openterface-kvm-essential")
         );
         assert_eq!(
             responses[1],

@@ -1,5 +1,5 @@
 [package]
-name = "openterface-kvm"
+name = "openterface-kvm-essential-kvm"
 description = "KVM session orchestration: state machine, discovery, chip/serial/video/audio wiring"
 version.workspace = true
 edition.workspace = true
@@ -8,9 +8,9 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-openterface-audio.workspace = true
-openterface-core.workspace = true
-openterface-input.workspace = true
+openterface-kvm-essential-audio.workspace = true
+openterface-kvm-essential-core.workspace = true
+openterface-kvm-essential-input.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

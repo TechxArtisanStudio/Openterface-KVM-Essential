@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use openterface_core::{
+use openterface_kvm_essential_core::{
     register_backends, BackendRegistration, DeviceInfo, HidBackend, SerialBackend, SerialChipKind,
     Status,
 };
@@ -217,7 +217,7 @@ pub fn enumerate_hid_interfaces() -> Vec<HidInterface> {
 }
 
 fn hid_trace(message: &str) {
-    if std::env::var_os("OPENTERFACE_HID_TRACE").is_some() {
+    if std::env::var_os("OPENTERFACE_KVM_ESSENTIAL_HID_TRACE").is_some() {
         eprintln!("[openterface-hid] {message}");
     }
 }
@@ -1170,7 +1170,7 @@ fn wait_writable(fd: c_int, timeout: Duration) -> bool {
 }
 
 /// Register the Linux HID and serial backends with Core.
-pub fn register() -> openterface_core::CoreResult<&'static str> {
+pub fn register() -> openterface_kvm_essential_core::CoreResult<&'static str> {
     let _registration: BackendRegistration =
         register_backends(LinuxHidBackend, LinuxSerialBackend)?;
     Ok(BACKEND_NAME)

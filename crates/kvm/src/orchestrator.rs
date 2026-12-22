@@ -20,7 +20,7 @@
 //!   `reconnect_interval_ms`. Subsystem-only losses (camera/audio) restart
 //!   just that subsystem while the session stays `Ready`.
 //!
-//! The orchestrator is host-independent; `openterface-app` implements
+//! The orchestrator is host-independent; `openterface-kvm-essential-app` implements
 //! [`SessionBackend`] with the macOS backends and tests inject a recording
 //! fake backend.
 

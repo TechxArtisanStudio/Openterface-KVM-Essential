@@ -28,11 +28,11 @@
 //!   rate limited per flush
 //! - mode switch: releasing everything in the old mode before changing
 
-use openterface_core::input::{
+use openterface_kvm_essential_core::input::{
     build_mouse_abs, build_mouse_rel, keyboard_flags, modifiers, mouse_buttons, PKT_APPLE_FN_SIZE,
     PKT_KEYBOARD_SIZE, PKT_MEDIA_SIZE, PKT_MOUSE_ABS_SIZE, PKT_MOUSE_REL_SIZE,
 };
-use openterface_core::CoreResult;
+use openterface_kvm_essential_core::CoreResult;
 
 use crate::capture::MouseMode;
 use crate::keymap::KeyboardState;
@@ -721,7 +721,7 @@ impl InputRouter {
 mod tests {
     use super::*;
     use crate::mouse::ABS_MAX;
-    use openterface_core::input::checksum;
+    use openterface_kvm_essential_core::input::checksum;
 
     fn center_viewport() -> Viewport {
         Viewport::new(960.0, 540.0, 1920.0, 1080.0, 1920.0, 1080.0)

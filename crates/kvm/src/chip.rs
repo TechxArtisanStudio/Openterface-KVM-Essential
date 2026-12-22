@@ -15,7 +15,7 @@
 //! - polls the video input status through Core's `op_video_status_poller_*`
 //!   (HDMI bit, resolution, FPS, pixel clock with chip normalization)
 
-use openterface_core::{
+use openterface_kvm_essential_core::{
     ChipRegisters, CoreError, DeviceInfo, HidSession, Status, VideoChipController, VideoChipKind,
     VideoInputStatus, VideoStatusPoller,
 };

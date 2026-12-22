@@ -2,7 +2,7 @@
 
 use std::ptr;
 
-use openterface_core_sys as sys;
+use openterface_kvm_essential_core_sys as sys;
 
 use crate::chip::VideoChipController;
 use crate::status::{check, CoreError, CoreResult};

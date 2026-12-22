@@ -10,13 +10,15 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-use openterface_core::{
+use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+use openterface_kvm_essential_core::{
     interface, register_backends, BackendRegistration, DeviceInfo, Status, VideoChipKind,
     VideoInputStatus,
 };
-use openterface_kvm::chip::{ChipError, ChipOptions, ChipSession, FirmwareVersion, StartupState};
-use openterface_kvm::video_status::{InputStatusMonitor, VideoStatusEvent};
+use openterface_kvm_essential_kvm::chip::{
+    ChipError, ChipOptions, ChipSession, FirmwareVersion, StartupState,
+};
+use openterface_kvm_essential_kvm::video_status::{InputStatusMonitor, VideoStatusEvent};
 
 static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 

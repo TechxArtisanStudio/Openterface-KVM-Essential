@@ -1,6 +1,6 @@
 //! Raw FFI bindings for `Openterface_Core` plus the compiled static library.
 //!
-//! This crate contains no business logic. Use `openterface-core` for safe
+//! This crate contains no business logic. Use `openterface-kvm-essential-core` for safe
 //! wrappers and backend bridging.
 
 #![allow(

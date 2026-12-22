@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Build Linux packages for Openterface: .deb, .rpm and .AppImage.
+# Build Linux packages for Openterface KVM Essential: .deb, .rpm and .AppImage.
 #
 # Usage:
 #   scripts/linux-package.sh [deb] [rpm] [appimage]
 #   scripts/linux-package.sh                 # build all three
 #
 # Output (default dist/linux/):
-#   openterface_<version>_<deb-arch>.deb
-#   openterface-<version>-1.<rpm-arch>.rpm
-#   Openterface-<version>-linux-<arch>.AppImage
+#   openterface-kvm-essential_<version>_<deb-arch>.deb
+#   openterface-kvm-essential-<version>-1.<rpm-arch>.rpm
+#   Openterface-KVM-Essential-<version>-linux-<arch>.AppImage
 #
 # Environment:
-#   OPENTERFACE_DIST_DIR    override the output directory
-#   OPENTERFACE_SKIP_BUILD  set to 1 to reuse target/release/openterface
-#   OPENTERFACE_APPIMAGETOOL_URL  custom download URL for appimagetool (tried
+#   OPENTERFACE_KVM_ESSENTIAL_DIST_DIR    override the output directory
+#   OPENTERFACE_KVM_ESSENTIAL_SKIP_BUILD  set to 1 to reuse target/release/openterface-kvm-essential
+#   OPENTERFACE_KVM_ESSENTIAL_APPIMAGETOOL_URL  custom download URL for appimagetool (tried
 #                           before the official GitHub URLs; useful behind mirrors)
-#   OPENTERFACE_APPIMAGE_RUNTIME_URL  custom download URL for the AppImage
+#   OPENTERFACE_KVM_ESSENTIAL_APPIMAGE_RUNTIME_URL  custom download URL for the AppImage
 #                           type2 runtime (runtime-<arch>)
 #
 # Requirements: Rust toolchain from rust-toolchain.toml, dpkg-deb (dpkg-dev),
@@ -53,7 +53,7 @@ case "$HOST_ARCH" in
         ;;
 esac
 
-DIST_DIR="${OPENTERFACE_DIST_DIR:-$ROOT/dist/linux}"
+DIST_DIR="${OPENTERFACE_KVM_ESSENTIAL_DIST_DIR:-$ROOT/dist/linux}"
 case "$DIST_DIR" in
     /*) ;;
     *) DIST_DIR="$ROOT/$DIST_DIR" ;;
@@ -66,10 +66,10 @@ mkdir -p "$STAGE_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-BIN="$TARGET_DIR/release/openterface"
-if [ "${OPENTERFACE_SKIP_BUILD:-0}" != "1" ] || [ ! -x "$BIN" ]; then
+BIN="$TARGET_DIR/release/openterface-kvm-essential"
+if [ "${OPENTERFACE_KVM_ESSENTIAL_SKIP_BUILD:-0}" != "1" ] || [ ! -x "$BIN" ]; then
     echo "==> Building release binary"
-    cargo build --release --locked -p openterface-app
+    cargo build --release --locked -p openterface-kvm-essential-app
 fi
 if [ ! -x "$BIN" ]; then
     echo "missing release binary: $BIN" >&2
@@ -81,17 +81,17 @@ render() {
 }
 
 echo "==> Assembling common staging tree (version ${VERSION})"
-install -Dm755 "$BIN" "$STAGE_DIR/usr/bin/openterface"
-install -Dm644 packaging/linux/com.openterface.openterface.desktop \
-    "$STAGE_DIR/usr/share/applications/com.openterface.openterface.desktop"
+install -Dm755 "$BIN" "$STAGE_DIR/usr/bin/openterface-kvm-essential"
+install -Dm644 packaging/linux/com.openterface.kvm-essential.desktop \
+    "$STAGE_DIR/usr/share/applications/com.openterface.kvm-essential.desktop"
 install -Dm644 crates/app/assets/AppIcon.png \
-    "$STAGE_DIR/usr/share/icons/hicolor/1024x1024/apps/openterface.png"
+    "$STAGE_DIR/usr/share/icons/hicolor/1024x1024/apps/openterface-kvm-essential.png"
 mkdir -p "$STAGE_DIR/usr/share/metainfo"
-render packaging/linux/com.openterface.openterface.metainfo.xml.in \
-    > "$STAGE_DIR/usr/share/metainfo/com.openterface.openterface.metainfo.xml"
-install -Dm644 packaging/linux/openterface-udev.rules \
-    "$STAGE_DIR/usr/lib/udev/rules.d/99-openterface.rules"
-install -Dm644 README.md "$STAGE_DIR/usr/share/doc/openterface/README.md"
+render packaging/linux/com.openterface.kvm-essential.metainfo.xml.in \
+    > "$STAGE_DIR/usr/share/metainfo/com.openterface.kvm-essential.metainfo.xml"
+install -Dm644 packaging/linux/openterface-kvm-essential-udev.rules \
+    "$STAGE_DIR/usr/lib/udev/rules.d/99-openterface-kvm-essential.rules"
+install -Dm644 README.md "$STAGE_DIR/usr/share/doc/openterface-kvm-essential/README.md"
 
 build_deb() {
     echo "==> Building .deb"
@@ -100,7 +100,7 @@ build_deb() {
         return 1
     fi
 
-    local root="$WORK_DIR/deb/openterface_${VERSION}_${DEB_ARCH}"
+    local root="$WORK_DIR/deb/openterface-kvm-essential_${VERSION}_${DEB_ARCH}"
     rm -rf "$root"
     mkdir -p "$root/DEBIAN"
     cp -a "$STAGE_DIR/." "$root/"
@@ -110,7 +110,7 @@ build_deb() {
     install -Dm755 packaging/linux/debian/postinst "$root/DEBIAN/postinst"
     install -Dm755 packaging/linux/debian/postrm "$root/DEBIAN/postrm"
 
-    local out="$DIST_DIR/openterface_${VERSION}_${DEB_ARCH}.deb"
+    local out="$DIST_DIR/openterface-kvm-essential_${VERSION}_${DEB_ARCH}.deb"
     rm -f "$out"
     dpkg-deb --root-owner-group -Zxz --build "$root" "$out" >/dev/null
     echo "    -> $out"
@@ -127,9 +127,9 @@ build_rpm() {
     rm -rf "$topdir"
     mkdir -p "$topdir/BUILD" "$topdir/RPMS" "$topdir/SOURCES" "$topdir/SPECS" "$topdir/SRPMS"
 
-    local spec="$topdir/SPECS/openterface.spec"
+    local spec="$topdir/SPECS/openterface-kvm-essential.spec"
     sed -e "s/@VERSION@/${VERSION}/g" -e "s/@RPM_ARCH@/${RPM_ARCH}/g" \
-        packaging/linux/rpm/openterface.spec.in > "$spec"
+        packaging/linux/rpm/openterface-kvm-essential.spec.in > "$spec"
 
     rpmbuild -bb --quiet \
         --define "_topdir $topdir" \
@@ -143,7 +143,7 @@ build_rpm() {
         return 1
     fi
 
-    local out="$DIST_DIR/openterface-${VERSION}-1.${RPM_ARCH}.rpm"
+    local out="$DIST_DIR/openterface-kvm-essential-${VERSION}-1.${RPM_ARCH}.rpm"
     rm -f "$out"
     mv "$built" "$out"
     echo "    -> $out"
@@ -169,8 +169,8 @@ fetch_appimagetool() {
     fi
 
     local urls=()
-    if [ -n "${OPENTERFACE_APPIMAGETOOL_URL:-}" ]; then
-        urls+=("$OPENTERFACE_APPIMAGETOOL_URL")
+    if [ -n "${OPENTERFACE_KVM_ESSENTIAL_APPIMAGETOOL_URL:-}" ]; then
+        urls+=("$OPENTERFACE_KVM_ESSENTIAL_APPIMAGETOOL_URL")
     fi
     urls+=(
         "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage"
@@ -184,7 +184,7 @@ fetch_appimagetool() {
             return 0
         fi
     done
-    echo "failed to download appimagetool (set OPENTERFACE_APPIMAGETOOL_URL to a reachable mirror)" >&2
+    echo "failed to download appimagetool (set OPENTERFACE_KVM_ESSENTIAL_APPIMAGETOOL_URL to a reachable mirror)" >&2
     return 1
 }
 
@@ -193,9 +193,9 @@ fetch_appimage_runtime() {
     if [ -s "$runtime" ]; then
         return 0
     fi
-    local url="${OPENTERFACE_APPIMAGE_RUNTIME_URL:-https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${APPIMAGE_ARCH}}"
+    local url="${OPENTERFACE_KVM_ESSENTIAL_APPIMAGE_RUNTIME_URL:-https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${APPIMAGE_ARCH}}"
     download "$url" "$runtime" || {
-        echo "failed to download AppImage runtime (set OPENTERFACE_APPIMAGE_RUNTIME_URL to a reachable mirror)" >&2
+        echo "failed to download AppImage runtime (set OPENTERFACE_KVM_ESSENTIAL_APPIMAGE_RUNTIME_URL to a reachable mirror)" >&2
         return 1
     }
     chmod +x "$runtime"
@@ -207,17 +207,17 @@ build_appimage() {
     rm -rf "$appdir"
     cp -a "$STAGE_DIR" "$appdir"
     install -Dm755 packaging/linux/appimage/AppRun "$appdir/AppRun"
-    install -Dm644 packaging/linux/com.openterface.openterface.desktop \
-        "$appdir/com.openterface.openterface.desktop"
-    install -Dm644 crates/app/assets/AppIcon.png "$appdir/openterface.png"
-    ln -sf openterface.png "$appdir/.DirIcon"
+    install -Dm644 packaging/linux/com.openterface.kvm-essential.desktop \
+        "$appdir/com.openterface.kvm-essential.desktop"
+    install -Dm644 crates/app/assets/AppIcon.png "$appdir/openterface-kvm-essential.png"
+    ln -sf openterface-kvm-essential.png "$appdir/.DirIcon"
 
     local tool="$WORK_DIR/appimagetool-${APPIMAGE_ARCH}.AppImage"
     fetch_appimagetool "$tool"
     local runtime="$WORK_DIR/runtime-${APPIMAGE_ARCH}"
     fetch_appimage_runtime "$runtime"
 
-    local out="$DIST_DIR/Openterface-${VERSION}-linux-${APPIMAGE_ARCH}.AppImage"
+    local out="$DIST_DIR/Openterface-KVM-Essential-${VERSION}-linux-${APPIMAGE_ARCH}.AppImage"
     rm -f "$out"
 
     # GitHub runners may lack FUSE; extract the tool and run it from there.

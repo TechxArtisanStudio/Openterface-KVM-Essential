@@ -1,5 +1,5 @@
 [package]
-name = "openterface-input"
+name = "openterface-kvm-essential-input"
 description = "Keyboard and mouse state mapped to Core HID packets"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,6 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-openterface-core.workspace = true
+openterface-kvm-essential-core.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -11,7 +11,7 @@
 use std::fs;
 use std::path::Path;
 
-use openterface_video::{Frame, FrameFormat, VideoFormat, VideoSource};
+use openterface_kvm_essential_video::{Frame, FrameFormat, VideoFormat, VideoSource};
 use serde::Serialize;
 
 pub const EXIT_OK: u8 = 0;
@@ -189,15 +189,15 @@ pub struct VideoOutcome {
 pub fn set_diagnostic_log_path(path: Option<&Path>) {
     #[cfg(target_os = "macos")]
     {
-        openterface_video::set_avf_log_path(path);
+        openterface_kvm_essential_video::set_avf_log_path(path);
     }
     #[cfg(target_os = "windows")]
     {
-        openterface_video::set_mf_log_path(path);
+        openterface_kvm_essential_video::set_mf_log_path(path);
     }
     #[cfg(target_os = "linux")]
     {
-        openterface_video::set_v4l2_log_path(path);
+        openterface_kvm_essential_video::set_v4l2_log_path(path);
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -251,7 +251,7 @@ pub fn run(options: &VideoOptions) -> VideoOutcome {
 pub fn render_text(report: &VideoReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "Openterface video diagnostics ({})\n",
+        "Openterface KVM Essential video diagnostics ({})\n",
         report.backend
     ));
     out.push_str(&format!("app version: {}\n", report.app_version));
@@ -531,21 +531,21 @@ pub fn prepare_preview(device: Option<&str>) -> Result<PreviewSource, PreviewPre
 pub fn native_camera_ids() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
-        openterface_video::list_avf_devices()
+        openterface_kvm_essential_video::list_avf_devices()
             .into_iter()
             .map(|device| device.unique_id)
             .collect()
     }
     #[cfg(target_os = "windows")]
     {
-        openterface_video::list_mf_devices()
+        openterface_kvm_essential_video::list_mf_devices()
             .into_iter()
             .map(|device| device.unique_id)
             .collect()
     }
     #[cfg(target_os = "linux")]
     {
-        openterface_video::list_v4l2_devices()
+        openterface_kvm_essential_video::list_v4l2_devices()
             .into_iter()
             .map(|device| device.unique_id)
             .collect()
@@ -579,8 +579,10 @@ pub fn open_preview_source(device_unique_id: &str) -> Result<PreviewSource, Stri
 
 /// Map a [`VideoError`] to `(exit_code, error_kind, message)` for reports.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
-pub(crate) fn map_video_error(error: &openterface_video::VideoError) -> (u8, &'static str, String) {
-    use openterface_video::VideoError;
+pub(crate) fn map_video_error(
+    error: &openterface_kvm_essential_video::VideoError,
+) -> (u8, &'static str, String) {
+    use openterface_kvm_essential_video::VideoError;
     match error {
         VideoError::NotFound => (EXIT_NOT_FOUND, "not_found", error.to_string()),
         VideoError::PermissionDenied => (
@@ -605,7 +607,7 @@ pub(crate) fn map_video_error(error: &openterface_video::VideoError) -> (u8, &'s
     }
 }
 
-fn camera_permission_message(error: &openterface_video::VideoError) -> String {
+fn camera_permission_message(error: &openterface_kvm_essential_video::VideoError) -> String {
     #[cfg(target_os = "macos")]
     {
         format!(
@@ -687,7 +689,7 @@ mod tests {
     #[test]
     fn text_renderer_contains_all_sections() {
         let text = render_text(&sample_report());
-        assert!(text.contains("Openterface video diagnostics (AVFoundation)"));
+        assert!(text.contains("Openterface KVM Essential video diagnostics (AVFoundation)"));
         assert!(text.contains("authorization: authorized (permission requested: yes)"));
         assert!(text.contains("platform cameras: 1"));
         assert!(text.contains("unique_id=0x200000345f2132"));
@@ -778,7 +780,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("openterface-video-test-{unique}"));
+        let dir =
+            std::env::temp_dir().join(format!("openterface-kvm-essential-video-test-{unique}"));
         let path = dir.join("frame.ppm");
         let path_str = path.to_str().unwrap();
 
@@ -865,7 +868,7 @@ mod tests {
         });
         report.succeed();
         let text = render_text(&report);
-        assert!(text.contains("Openterface video diagnostics (V4L2)"));
+        assert!(text.contains("Openterface KVM Essential video diagnostics (V4L2)"));
         assert!(text.contains("v4l2 devices: 1"));
         assert!(text.contains("unique_id=/dev/video0"));
         assert!(!text.contains("avf devices:"));
@@ -881,7 +884,7 @@ mod tests {
 
     #[test]
     fn map_video_error_covers_every_variant() {
-        use openterface_video::VideoError;
+        use openterface_kvm_essential_video::VideoError;
         assert_eq!(map_video_error(&VideoError::NotFound).0, EXIT_NOT_FOUND);
         assert_eq!(
             map_video_error(&VideoError::PermissionDenied).0,

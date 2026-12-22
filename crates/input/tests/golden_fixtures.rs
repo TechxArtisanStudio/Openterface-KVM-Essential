@@ -3,12 +3,12 @@
 use std::fs;
 use std::path::PathBuf;
 
-use openterface_core::input::{
+use openterface_kvm_essential_core::input::{
     build_apple_fn, build_keyboard, build_media, build_mouse_abs, build_mouse_rel,
     build_press_release, checksum, keyboard_flags, modifiers, mouse_buttons, PKT_KEYBOARD_SIZE,
 };
-use openterface_core::protocol::parse_ch9329_packet;
-use openterface_input::{
+use openterface_kvm_essential_core::protocol::parse_ch9329_packet;
+use openterface_kvm_essential_input::{
     apple_fn_bits, apple_fn_packet, media_packet, AppleFnState, KeyboardState, MediaState,
     MouseState, Viewport,
 };

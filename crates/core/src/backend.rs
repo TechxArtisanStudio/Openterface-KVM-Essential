@@ -12,7 +12,7 @@ use std::ptr;
 use std::slice;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use openterface_core_sys as sys;
+use openterface_kvm_essential_core_sys as sys;
 
 use crate::device::DeviceInfo;
 use crate::status::{check, CoreError, CoreResult, Status};

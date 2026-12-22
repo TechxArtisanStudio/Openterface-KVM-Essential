@@ -1,4 +1,4 @@
-//! `openterface` binary entry point.
+//! `openterface-kvm-essential` binary entry point.
 //!
 //! Phase 0 exposes diagnostic subcommands only:
 //! - `--probe [--json] [--all]`: Core version + USB enumeration + generation matching
@@ -52,35 +52,35 @@ mod windows_video;
 use std::path::Path;
 use std::process::ExitCode;
 
-use openterface_core::{core_native_version, core_version, core_version_string};
-use openterface_input::LayoutCatalog;
-use openterface_platform::{
+use openterface_kvm_essential_core::{core_native_version, core_version, core_version_string};
+use openterface_kvm_essential_input::LayoutCatalog;
+use openterface_kvm_essential_platform::{
     enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
 };
-use openterface_video::{SnapshotFormat, SnapshotRegion};
+use openterface_kvm_essential_video::{SnapshotFormat, SnapshotRegion};
 
 use crate::i18n::LanguagePreference;
 use crate::probe::{build_report, render_json, render_text};
 
 const HELP: &str = "\
-openterface - minimal cross-platform KVM host (Openterface_Rust)
+openterface-kvm-essential - minimal cross-platform KVM host (Openterface-KVM-Essential)
 
 USAGE:
-    openterface --probe [--json] [--all]
-    openterface --hardware [--json] [--serial-path <device>]
-    openterface --video [--json] [--device <unique-id>] [--frames <n>]
+    openterface-kvm-essential --probe [--json] [--all]
+    openterface-kvm-essential --hardware [--json] [--serial-path <device>]
+    openterface-kvm-essential --video [--json] [--device <unique-id>] [--frames <n>]
                         [--timeout-ms <n>] [--save-frame <path>]
                         [--save-frame-index <n>] [--log <path>]
-    openterface --audio [--json] [--device <input-uid>] [--duration-ms <n>]
+    openterface-kvm-essential --audio [--json] [--device <input-uid>] [--duration-ms <n>]
                         [--volume <0-100>] [--mute] [--log <path>]
-    openterface --screenshot [--json] [--device <unique-id>]
+    openterface-kvm-essential --screenshot [--json] [--device <unique-id>]
                         [--output <path>] [--format <png|jpg>]
                         [--quality <1-100>] [--region <x,y,w,h>]
                         [--max-width <px>] [--timeout-ms <n>] [--log <path>]
-    openterface --preview [--device <unique-id>] [--log <path>]
+    openterface-kvm-essential --preview [--device <unique-id>] [--log <path>]
                         [--language <auto|code>] [--keyboard-layout <id>]
-    openterface --version
-    openterface --help
+    openterface-kvm-essential --version
+    openterface-kvm-essential --help
 
 OPTIONS:
     --probe            Print Core version, enumerate USB devices and identify
@@ -95,7 +95,7 @@ OPTIONS:
                        statistics (CoreAudio on macOS, WASAPI on Windows)
     --screenshot       Capture one video frame without opening a window and
                        save it as PNG or JPEG. Default output is
-                       <Pictures>/Openterface/openterface_<YYYYMMDD-HHMMSS-mmm>.png
+                       <Pictures>/Openterface KVM Essential/openterface_kvm_essential_<YYYYMMDD-HHMMSS-mmm>.png
                        (or the configured screenshot_dir). Exit codes follow
                        --video: 0 success, 2 usage, 3 permission, 4 no signal /
                        timeout, 5 device not found, 6 unsupported
@@ -371,13 +371,16 @@ fn main() -> ExitCode {
                 }
             },
             "--max-width" => match parse_u32_arg("--max-width", iter.next()) {
-                Ok(value) if (1..=openterface_video::MAX_SNAPSHOT_MAX_WIDTH).contains(&value) => {
+                Ok(value)
+                    if (1..=openterface_kvm_essential_video::MAX_SNAPSHOT_MAX_WIDTH)
+                        .contains(&value) =>
+                {
                     max_width = Some(value)
                 }
                 Ok(value) => {
                     eprintln!(
                         "--max-width must be between 1 and {} (got {value})",
-                        openterface_video::MAX_SNAPSHOT_MAX_WIDTH
+                        openterface_kvm_essential_video::MAX_SNAPSHOT_MAX_WIDTH
                     );
                     return ExitCode::from(EXIT_USAGE);
                 }
@@ -793,7 +796,7 @@ fn run_preview(
 }
 
 fn print_version() {
-    println!("openterface {}", env!("CARGO_PKG_VERSION"));
+    println!("openterface-kvm-essential {}", env!("CARGO_PKG_VERSION"));
     println!("Openterface_Core {}", core_version());
     println!("Openterface_Core native {}", core_native_version());
     let version_string = core_version_string();

@@ -23,15 +23,17 @@ use std::path::Path;
 use std::time::Instant;
 
 use eframe::egui;
-use openterface_core::input::{build_keyboard, keyboard_flags};
-use openterface_core::{SerialChipKind, SerialTransport, UsbMode};
-use openterface_input::{
+use openterface_kvm_essential_core::input::{build_keyboard, keyboard_flags};
+use openterface_kvm_essential_core::{SerialChipKind, SerialTransport, UsbMode};
+use openterface_kvm_essential_input::{
     drag_points, plan_text, GrabMode, HostModifiers, HostPlatform, InputPacket, InputRouter,
     InputStats, KeyChord, KeyboardLayout, LayoutCatalog, LayoutKeyInput, LayoutLoadReport,
     ModifierSnapshot, MouseButton, MouseMode, PasteJob, PasteProgress, PhysicalKey, PointerCapture,
     PointerCaptureState, Viewport, MAX_TEXT_CHARS,
 };
-use openterface_kvm::serial::{SerialSession, CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
+use openterface_kvm_essential_kvm::serial::{
+    SerialSession, CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW,
+};
 
 /// Hotkey toggling pointer capture (Esc releases capture while active).
 pub const CAPTURE_HOTKEY: egui::Key = egui::Key::F9;
@@ -1447,8 +1449,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use openterface_core::input::modifiers;
-    use openterface_input::{InputPacket, MouseMode};
+    use openterface_kvm_essential_core::input::modifiers;
+    use openterface_kvm_essential_input::{InputPacket, MouseMode};
 
     /// Serializes tests that replace the process-wide Core mock backends.
     static BACKEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2348,21 +2350,22 @@ mod tests {
 
     #[test]
     fn routed_events_write_exact_packets_to_mock_serial() {
-        use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-        use openterface_core::DeviceInfo;
+        use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_kvm_essential_core::DeviceInfo;
 
         let _backends = lock_backends();
         let serial = MockSerialBackend::new();
         let state = serial.state();
         state.lock().unwrap().device_baudrate = Some(115200);
-        let _registration = openterface_core::register_backends(MockHidBackend::new(), serial)
-            .expect("register mock backends");
+        let _registration =
+            openterface_kvm_essential_core::register_backends(MockHidBackend::new(), serial)
+                .expect("register mock backends");
         let mut device = DeviceInfo::new();
         device
             .set_vendor_product(0x1A86, 0xFE0C)
             .set_serial_path("mock://serial")
             .set_profile_id("mock")
-            .set_interface_flags(openterface_core::interface::SERIAL)
+            .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
             .set_default_baudrate(115200);
         let session = SerialSession::open(&device).expect("open mock serial session");
         let start = state.lock().unwrap().written.len();
@@ -2448,7 +2451,7 @@ mod tests {
         let frames = split_serial_frames(tail);
         assert_eq!(frames.len() as u64, expected_packets);
         for frame in &frames {
-            openterface_core::protocol::parse_ch9329_packet(frame)
+            openterface_kvm_essential_core::protocol::parse_ch9329_packet(frame)
                 .unwrap_or_else(|error| panic!("invalid ch9329 frame: {error}"));
         }
 
@@ -2478,7 +2481,7 @@ mod tests {
         let parsed: Vec<_> = paste_frames
             .iter()
             .map(|frame| {
-                openterface_core::protocol::parse_ch9329_packet(frame)
+                openterface_kvm_essential_core::protocol::parse_ch9329_packet(frame)
                     .unwrap_or_else(|error| panic!("invalid paste frame: {error}"))
             })
             .collect();
@@ -2553,7 +2556,7 @@ mod tests {
         let parsed: Vec<_> = layout_frames
             .iter()
             .map(|frame| {
-                openterface_core::protocol::parse_ch9329_packet(frame)
+                openterface_kvm_essential_core::protocol::parse_ch9329_packet(frame)
                     .unwrap_or_else(|error| panic!("invalid layout frame: {error}"))
             })
             .collect();
@@ -2631,7 +2634,7 @@ mod tests {
         let parsed: Vec<_> = paste_frames
             .iter()
             .map(|frame| {
-                openterface_core::protocol::parse_ch9329_packet(frame)
+                openterface_kvm_essential_core::protocol::parse_ch9329_packet(frame)
                     .unwrap_or_else(|error| panic!("invalid paste frame: {error}"))
             })
             .collect();
@@ -2958,8 +2961,8 @@ mod tests {
 
     #[test]
     fn reset_serial_recovers_wedged_ch9329() {
-        use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-        use openterface_core::DeviceInfo;
+        use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_kvm_essential_core::DeviceInfo;
 
         let _backends = lock_backends();
         let serial = MockSerialBackend::new();
@@ -2969,14 +2972,15 @@ mod tests {
             state.device_baudrate = Some(115200);
             state.target_connected = true;
         }
-        let _registration = openterface_core::register_backends(MockHidBackend::new(), serial)
-            .expect("register mock backends");
+        let _registration =
+            openterface_kvm_essential_core::register_backends(MockHidBackend::new(), serial)
+                .expect("register mock backends");
         let mut device = DeviceInfo::new();
         device
             .set_vendor_product(0x1A86, 0x7523)
             .set_serial_path("mock://serial")
             .set_profile_id("mock")
-            .set_interface_flags(openterface_core::interface::SERIAL)
+            .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
             .set_default_baudrate(115200);
 
         let mut host = HostInput::detached(HostPlatform::MacOs);
@@ -3002,7 +3006,7 @@ mod tests {
             assert!(!state.unresponsive, "CMD_RESET un-wedges the chip");
             assert!(state.writes[writes_before..]
                 .iter()
-                .any(|write| write == &openterface_kvm::serial::CMD_RESET.to_vec()));
+                .any(|write| write == &openterface_kvm_essential_kvm::serial::CMD_RESET.to_vec()));
         }
         // Reset resynchronizes target input with a full release.
         let written = state.lock().unwrap().written.clone();
@@ -3019,8 +3023,8 @@ mod tests {
 
     #[test]
     fn reset_serial_reopens_port_when_chip_ignores_commands() {
-        use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-        use openterface_core::DeviceInfo;
+        use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_kvm_essential_core::DeviceInfo;
 
         let _backends = lock_backends();
         let serial = MockSerialBackend::new();
@@ -3030,14 +3034,15 @@ mod tests {
             state.device_baudrate = Some(115200);
             state.target_connected = true;
         }
-        let _registration = openterface_core::register_backends(MockHidBackend::new(), serial)
-            .expect("register mock backends");
+        let _registration =
+            openterface_kvm_essential_core::register_backends(MockHidBackend::new(), serial)
+                .expect("register mock backends");
         let mut device = DeviceInfo::new();
         device
             .set_vendor_product(0x1A86, 0x7523)
             .set_serial_path("mock://serial")
             .set_profile_id("mock")
-            .set_interface_flags(openterface_core::interface::SERIAL)
+            .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
             .set_default_baudrate(115200);
 
         let session = SerialSession::open(&device).expect("open mock ch9329 session");
@@ -3065,21 +3070,22 @@ mod tests {
 
     #[test]
     fn reset_serial_rejects_ch32v208() {
-        use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-        use openterface_core::DeviceInfo;
+        use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_kvm_essential_core::DeviceInfo;
 
         let _backends = lock_backends();
         let serial = MockSerialBackend::new();
         let state = serial.state();
         state.lock().unwrap().device_baudrate = Some(115200);
-        let _registration = openterface_core::register_backends(MockHidBackend::new(), serial)
-            .expect("register mock backends");
+        let _registration =
+            openterface_kvm_essential_core::register_backends(MockHidBackend::new(), serial)
+                .expect("register mock backends");
         let mut device = DeviceInfo::new();
         device
             .set_vendor_product(0x1A86, 0xFE0C)
             .set_serial_path("mock://serial")
             .set_profile_id("mock")
-            .set_interface_flags(openterface_core::interface::SERIAL)
+            .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
             .set_default_baudrate(9600);
 
         let session = SerialSession::open(&device).expect("open mock ch32v208 session");
@@ -3093,22 +3099,23 @@ mod tests {
 
     #[test]
     fn injected_chord_writes_golden_packets_to_mock_serial() {
-        use openterface_core::input::{build_keyboard, keyboard_flags};
-        use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-        use openterface_core::DeviceInfo;
+        use openterface_kvm_essential_core::input::{build_keyboard, keyboard_flags};
+        use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_kvm_essential_core::DeviceInfo;
 
         let _backends = lock_backends();
         let serial = MockSerialBackend::new();
         let state = serial.state();
         state.lock().unwrap().device_baudrate = Some(115200);
-        let _registration = openterface_core::register_backends(MockHidBackend::new(), serial)
-            .expect("register mock backends");
+        let _registration =
+            openterface_kvm_essential_core::register_backends(MockHidBackend::new(), serial)
+                .expect("register mock backends");
         let mut device = DeviceInfo::new();
         device
             .set_vendor_product(0x1A86, 0xFE0C)
             .set_serial_path("mock://serial")
             .set_profile_id("mock")
-            .set_interface_flags(openterface_core::interface::SERIAL)
+            .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
             .set_default_baudrate(115200);
         let session = SerialSession::open(&device).expect("open mock serial session");
         let start = state.lock().unwrap().written.len();
@@ -3159,7 +3166,7 @@ mod tests {
     fn injected_key_down_auto_releases_and_release_all_cancels_text() {
         let mut host = HostInput::detached(HostPlatform::MacOs);
         let t0 = Instant::now();
-        let shift = openterface_input::parse_key_name("shift").unwrap();
+        let shift = openterface_kvm_essential_input::parse_key_name("shift").unwrap();
         let packets = host.inject_key_down(shift, t0).expect("shift down");
         assert_eq!(packets.len(), 1);
         assert_eq!(keyboard_bytes(&packets[0])[5], modifiers::LSHIFT);
@@ -3172,7 +3179,7 @@ mod tests {
         assert!(host.router().keyboard().pressed_keys().is_empty());
 
         // Explicit down/up and duplicate down refresh the hold deadline.
-        let key_a = openterface_input::parse_key_name("a").unwrap();
+        let key_a = openterface_kvm_essential_input::parse_key_name("a").unwrap();
         let _ = host.inject_key_down(key_a, t0).unwrap();
         let _ = host
             .inject_key_down(key_a, t0 + Duration::from_secs(1))
@@ -3232,7 +3239,7 @@ mod tests {
         assert!(error.contains("no typeable characters"), "{error}");
         assert!(error.contains("qwertz_de"), "{error}");
         assert!(host.inject_type_text("", t0).is_err());
-        let too_long = "a".repeat(openterface_input::MAX_TEXT_CHARS + 1);
+        let too_long = "a".repeat(openterface_kvm_essential_input::MAX_TEXT_CHARS + 1);
         assert!(host
             .inject_type_text(&too_long, t0)
             .unwrap_err()
@@ -3258,16 +3265,19 @@ mod tests {
             other => panic!("expected abs packet, got {}", other.kind()),
         }
         let click = host
-            .inject_mouse_button(openterface_input::MouseButton::Left, true)
+            .inject_mouse_button(openterface_kvm_essential_input::MouseButton::Left, true)
             .unwrap();
         match &click[0] {
             InputPacket::MouseAbsolute(bytes) => {
-                assert_eq!(bytes[6], openterface_input::MouseButton::Left.bit())
+                assert_eq!(
+                    bytes[6],
+                    openterface_kvm_essential_input::MouseButton::Left.bit()
+                )
             }
             other => panic!("expected abs packet, got {}", other.kind()),
         }
         let _ = host
-            .inject_mouse_button(openterface_input::MouseButton::Left, false)
+            .inject_mouse_button(openterface_kvm_essential_input::MouseButton::Left, false)
             .unwrap();
         let scroll = host.inject_mouse_scroll(3).unwrap();
         assert_eq!(scroll.len(), 1);
@@ -3277,7 +3287,12 @@ mod tests {
         }
 
         let drag = host
-            .inject_mouse_drag((0, 0), (200, 100), openterface_input::MouseButton::Left, 2)
+            .inject_mouse_drag(
+                (0, 0),
+                (200, 100),
+                openterface_kvm_essential_input::MouseButton::Left,
+                2,
+            )
             .unwrap();
         // move to from, press, 2 interpolated moves, release == 5 packets.
         assert_eq!(drag.len(), 5);
@@ -3289,7 +3304,7 @@ mod tests {
             ),
             other => panic!("expected abs packet, got {}", other.kind()),
         };
-        let left = openterface_input::MouseButton::Left.bit();
+        let left = openterface_kvm_essential_input::MouseButton::Left.bit();
         assert_eq!(decode(&drag[0]), (0, 0, 0));
         assert_eq!(decode(&drag[1]), (left, 0, 0));
         assert_eq!(decode(&drag[2]), (left, 100, 50));
@@ -3304,7 +3319,12 @@ mod tests {
         assert!(!rel.is_empty());
         assert!(rel.iter().all(|packet| packet.kind() == "mouse_rel"));
         assert!(host
-            .inject_mouse_drag((0, 0), (10, 10), openterface_input::MouseButton::Left, 2)
+            .inject_mouse_drag(
+                (0, 0),
+                (10, 10),
+                openterface_kvm_essential_input::MouseButton::Left,
+                2
+            )
             .unwrap_err()
             .contains("requires absolute"));
     }

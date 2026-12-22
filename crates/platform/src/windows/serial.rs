@@ -26,7 +26,7 @@ use ::windows::Win32::Storage::FileSystem::{
     CreateFileW, QueryDosDeviceW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE,
     OPEN_EXISTING,
 };
-use openterface_core::{DeviceInfo, SerialBackend, SerialChipKind, Status};
+use openterface_kvm_essential_core::{DeviceInfo, SerialBackend, SerialChipKind, Status};
 
 use super::{
     for_each_device_interface, interface_property_bytes, parse_usb_path, pcwstr,
@@ -75,7 +75,7 @@ fn last_error() -> u32 {
 }
 
 fn serial_trace(message: &str) {
-    if std::env::var_os("OPENTERFACE_SERIAL_TRACE").is_some() {
+    if std::env::var_os("OPENTERFACE_KVM_ESSENTIAL_SERIAL_TRACE").is_some() {
         eprintln!("[openterface-serial:win] {message}");
     }
 }

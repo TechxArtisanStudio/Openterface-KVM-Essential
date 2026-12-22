@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use openterface_core::input::modifiers;
+use openterface_kvm_essential_core::input::modifiers;
 use serde_json::Value;
 
 /// Layout id of the built-in US QWERTY layout (the default target layout).
@@ -1261,8 +1261,9 @@ mod tests {
         assert!(us.unicode_map.is_empty());
         for code in 0x20u8..=0x7E {
             let ch = code as char;
-            let (usage, needs_shift) = openterface_core::input::hid_code_from_char(ch)
-                .unwrap_or_else(|| panic!("Core must map printable ASCII {ch:?}"));
+            let (usage, needs_shift) =
+                openterface_kvm_essential_core::input::hid_code_from_char(ch)
+                    .unwrap_or_else(|| panic!("Core must map printable ASCII {ch:?}"));
             let steps = us
                 .steps_for_char(ch)
                 .unwrap_or_else(|| panic!("US layout must map printable ASCII {ch:?}"));

@@ -6,8 +6,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use openterface_core::input::{build_keyboard, keyboard_flags, modifiers};
-use openterface_input::{
+use openterface_kvm_essential_core::input::{build_keyboard, keyboard_flags, modifiers};
+use openterface_kvm_essential_input::{
     HostModifiers, InputPacket, InputRouter, LayoutCatalog, LayoutKeyInput, ModifierSnapshot,
     PasteJob, PhysicalKey, PASTE_KEY_GAP, PASTE_KEY_HOLD,
 };

@@ -72,10 +72,10 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release
-        run: cargo build --release --locked -p openterface-app
+        run: cargo build --release --locked -p openterface-kvm-essential-app
 
       - name: Smoke test CLI
-        run: .\target\release\openterface.exe --version
+        run: .\target\release\openterface-kvm-essential.exe --version
 
       - name: Package portable zip
         shell: pwsh
@@ -83,9 +83,9 @@ jobs:
           $version = "${{ steps.version.outputs.version }}"
           New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
           Copy-Item README.md dist/portable/README.md
-          Copy-Item target/release/openterface.exe dist/portable/openterface.exe
-          $zip = "dist/Openterface-$version-windows-x64-portable.zip"
-          Compress-Archive -Path dist/portable/openterface.exe, dist/portable/README.md -DestinationPath $zip -Force
+          Copy-Item target/release/openterface-kvm-essential.exe dist/portable/openterface-kvm-essential.exe
+          $zip = "dist/Openterface-KVM-Essential-$version-windows-x64-portable.zip"
+          Compress-Archive -Path dist/portable/openterface-kvm-essential.exe, dist/portable/README.md -DestinationPath $zip -Force
           Get-Item $zip | Format-List Name, Length
 
       - name: Build Inno Setup installer
@@ -106,7 +106,7 @@ jobs:
           $root = (Get-Location).Path
           & $iscc "/DAppVersion=$version" "/DSourceDir=$root" "/DOutputDir=$root\dist" "packaging\windows\installer.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
-          $setup = "dist/Openterface-$version-windows-x64-setup.exe"
+          $setup = "dist/Openterface-KVM-Essential-$version-windows-x64-setup.exe"
           if (-not (Test-Path $setup)) { throw "installer not produced: $setup" }
           Get-Item $setup | Format-List Name, Length
 
@@ -117,15 +117,15 @@ jobs:
       - name: Upload portable zip
         uses: actions/upload-artifact@v5
         with:
-          name: Openterface-windows-x64-portable-zip
-          path: dist/Openterface-*-windows-x64-portable.zip
+          name: Openterface-KVM-Essential-windows-x64-portable-zip
+          path: dist/Openterface-KVM-Essential-*-windows-x64-portable.zip
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload installer
         uses: actions/upload-artifact@v5
         with:
-          name: Openterface-windows-x64-installer
-          path: dist/Openterface-*-windows-x64-setup.exe
+          name: Openterface-KVM-Essential-windows-x64-installer
+          path: dist/Openterface-KVM-Essential-*-windows-x64-setup.exe
           if-no-files-found: error
           retention-days: 14

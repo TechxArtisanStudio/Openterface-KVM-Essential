@@ -268,7 +268,7 @@ fn log_line(message: &str) {
             let _ = writeln!(file, "[v4l2] {message}");
         }
     }
-    if std::env::var_os("OPENTERFACE_VIDEO_TRACE").is_some() {
+    if std::env::var_os("OPENTERFACE_KVM_ESSENTIAL_VIDEO_TRACE").is_some() {
         eprintln!("[openterface-v4l2] {message}");
     }
 }
@@ -452,7 +452,7 @@ pub struct V4l2DeviceInfo {
 ///
 /// Only `index == 0` nodes are video capture devices; `index == 1` nodes are
 /// UVC metadata devices. `unique_id` is the `/dev/videoN` device path, matching
-/// `openterface_platform::enumerate_cameras`.
+/// `openterface_kvm_essential_platform::enumerate_cameras`.
 pub fn list_v4l2_devices() -> Vec<V4l2DeviceInfo> {
     let mut devices = Vec::new();
     let Ok(entries) = std::fs::read_dir("/sys/class/video4linux") else {

@@ -6,8 +6,10 @@
 //! - Apple function-row reports use report ID `0x03` plus a 1-byte bitmap
 //!   (8-byte packet)
 
-use openterface_core::input::{build_apple_fn, build_media, PKT_APPLE_FN_SIZE, PKT_MEDIA_SIZE};
-use openterface_core::CoreResult;
+use openterface_kvm_essential_core::input::{
+    build_apple_fn, build_media, PKT_APPLE_FN_SIZE, PKT_MEDIA_SIZE,
+};
+use openterface_kvm_essential_core::CoreResult;
 
 /// CH9329 media report IDs (`CMD = 0x03`).
 pub mod media_report {
@@ -152,7 +154,10 @@ mod tests {
         assert_eq!(packet[3], 0x03);
         assert_eq!(packet[4], 0x04);
         assert_eq!(packet[5], 0x02);
-        assert_eq!(packet[9], openterface_core::input::checksum(&packet[..9]));
+        assert_eq!(
+            packet[9],
+            openterface_kvm_essential_core::input::checksum(&packet[..9])
+        );
         // Out-of-range bit indices are ignored instead of panicking.
         media.set_bit(3, 0, true);
         media.set_bit(0, 8, true);

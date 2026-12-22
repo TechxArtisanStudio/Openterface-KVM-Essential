@@ -5,8 +5,8 @@
 
 use std::sync::Mutex;
 
-use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-use openterface_core::{
+use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+use openterface_kvm_essential_core::{
     register_backends, DeviceInfo, HidSession, SerialTransport, UsbMode, UsbModeEndpoint,
     VideoChipController, VideoChipKind,
 };
@@ -24,9 +24,9 @@ fn hid_device() -> DeviceInfo {
         .set_hid_path("mock://hid")
         .set_chip_hint(VideoChipKind::Ms2109)
         .set_interface_flags(
-            openterface_core::interface::HID
-                | openterface_core::interface::CAMERA
-                | openterface_core::interface::AUDIO,
+            openterface_kvm_essential_core::interface::HID
+                | openterface_kvm_essential_core::interface::CAMERA
+                | openterface_kvm_essential_core::interface::AUDIO,
         );
     device
 }
@@ -37,9 +37,11 @@ fn serial_device() -> DeviceInfo {
         .set_vendor_product(0x1A86, 0xFE0C)
         .set_serial_path("mock://serial")
         .set_profile_id("kvm-go")
-        .set_protocol_flags(openterface_core::protocol_flags::CH32V208)
-        .set_interface_flags(openterface_core::interface::SERIAL)
-        .set_capabilities(u64::from(openterface_core::capability::USB_ROLE_SWITCH));
+        .set_protocol_flags(openterface_kvm_essential_core::protocol_flags::CH32V208)
+        .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
+        .set_capabilities(u64::from(
+            openterface_kvm_essential_core::capability::USB_ROLE_SWITCH,
+        ));
     device
 }
 
@@ -160,6 +162,8 @@ fn unregistered_backends_report_not_supported() {
     let status = session.open().expect_err("open should fail");
     assert_eq!(
         status,
-        openterface_core::CoreError::Status(openterface_core::Status::Io)
+        openterface_kvm_essential_core::CoreError::Status(
+            openterface_kvm_essential_core::Status::Io
+        )
     );
 }

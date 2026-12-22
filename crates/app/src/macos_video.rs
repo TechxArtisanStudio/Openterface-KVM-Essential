@@ -2,11 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use openterface_platform::{
+use openterface_kvm_essential_platform::{
     enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports, enumerate_usb,
     match_devices, CameraDescriptor, Generation, MatchedDevice,
 };
-use openterface_video::{
+use openterface_kvm_essential_video::{
     authorization_status, list_avf_devices, list_avf_formats, request_permission, select_format,
     AvfAuthorization, AvfDeviceInfo, AvfVideoSource, CapturePipeline, FrameFormat, PipelineOptions,
     PipelineStatus, VideoFormat,
@@ -482,7 +482,7 @@ pub fn open_preview_source(device_unique_id: &str) -> Result<PreviewSource, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openterface_video::VideoError;
+    use openterface_kvm_essential_video::VideoError;
 
     fn avf_devices() -> Vec<AvfDeviceInfo> {
         vec![

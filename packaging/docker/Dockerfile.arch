@@ -1,4 +1,4 @@
-# Arch Linux packaging environment for Openterface (.pkg.tar.zst via makepkg).
+# Arch Linux packaging environment for Openterface KVM Essential (.pkg.tar.zst via makepkg).
 #
 # Mirrors the build-arch job in .github/workflows/package-linux.yml.
 # Usually invoked through packaging/docker/build-in-docker.sh.

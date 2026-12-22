@@ -5,14 +5,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-use openterface_core::{
+use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+use openterface_kvm_essential_core::{
     capability, interface, protocol_flags, register_backends, BackendRegistration, DeviceInfo,
     Status, UsbMode, VideoChipKind,
 };
-use openterface_kvm::chip::ChipSession;
-use openterface_kvm::serial::SerialSession;
-use openterface_kvm::usb_mode::{
+use openterface_kvm_essential_kvm::chip::ChipSession;
+use openterface_kvm_essential_kvm::serial::SerialSession;
+use openterface_kvm_essential_kvm::usb_mode::{
     DtrPulse, UsbModeChange, UsbModeController, UsbModeError, UsbModeRoute, LEGACY_DTR_PULSE_MS,
 };
 

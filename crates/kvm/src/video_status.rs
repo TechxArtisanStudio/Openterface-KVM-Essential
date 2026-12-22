@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use openterface_core::VideoInputStatus;
+use openterface_kvm_essential_core::VideoInputStatus;
 
 /// Default interval between input status polls.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);

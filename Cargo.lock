@@ -1656,18 +1656,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "openterface-app"
+name = "openterface-kvm-essential-app"
 version = "0.1.0"
 dependencies = [
  "eframe",
  "image",
  "libc",
- "openterface-audio",
- "openterface-core",
- "openterface-input",
- "openterface-kvm",
- "openterface-platform",
- "openterface-video",
+ "openterface-kvm-essential-audio",
+ "openterface-kvm-essential-core",
+ "openterface-kvm-essential-input",
+ "openterface-kvm-essential-kvm",
+ "openterface-kvm-essential-platform",
+ "openterface-kvm-essential-video",
  "serde",
  "serde_json",
  "sys-locale",
@@ -1676,7 +1676,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "openterface-audio"
+name = "openterface-kvm-essential-audio"
 version = "0.1.0"
 dependencies = [
  "cc",
@@ -1687,16 +1687,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "openterface-core"
+name = "openterface-kvm-essential-core"
 version = "0.1.0"
 dependencies = [
- "openterface-core-sys",
+ "openterface-kvm-essential-core-sys",
  "serde_json",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "openterface-core-sys"
+name = "openterface-kvm-essential-core-sys"
 version = "0.1.0"
 dependencies = [
  "bindgen",
@@ -1704,38 +1704,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "openterface-input"
+name = "openterface-kvm-essential-input"
 version = "0.1.0"
 dependencies = [
- "openterface-core",
+ "openterface-kvm-essential-core",
  "serde_json",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "openterface-kvm"
+name = "openterface-kvm-essential-kvm"
 version = "0.1.0"
 dependencies = [
- "openterface-audio",
- "openterface-core",
- "openterface-input",
+ "openterface-kvm-essential-audio",
+ "openterface-kvm-essential-core",
+ "openterface-kvm-essential-input",
  "serde_json",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "openterface-mcp"
+name = "openterface-kvm-essential-mcp"
 version = "0.1.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
-name = "openterface-platform"
+name = "openterface-kvm-essential-platform"
 version = "0.1.0"
 dependencies = [
  "libc",
- "openterface-core",
+ "openterface-kvm-essential-core",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1743,7 +1743,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "openterface-video"
+name = "openterface-kvm-essential-video"
 version = "0.1.0"
 dependencies = [
  "cc",

@@ -10,17 +10,17 @@
 
 use std::time::Instant;
 
-use openterface_core::input::build_keyboard;
-use openterface_core::protocol::{
+use openterface_kvm_essential_core::input::build_keyboard;
+use openterface_kvm_essential_core::protocol::{
     build_usb_switch_packet, parse_usb_switch_response, usb_switch_request, USB_SWITCH_PKT_SIZE,
     USB_SWITCH_RESPONSE_SIZE,
 };
-use openterface_core::{
+use openterface_kvm_essential_core::{
     core_version, core_version_string, DeviceInfo, HidSession, SerialChipKind, SerialTransport,
     UsbMode, UsbModeEndpoint, VideoChipController, VideoChipKind, VideoStatusPoller,
 };
-use openterface_kvm::serial::SerialSession;
-use openterface_platform::{
+use openterface_kvm_essential_kvm::serial::SerialSession;
+use openterface_kvm_essential_platform::{
     default_serial_port, enumerate_cameras, enumerate_hid_interfaces, enumerate_serial_ports,
     enumerate_usb, find_hid_interface, identify, match_devices, Generation, HidInterface,
     MatchedDevice, UsbDevice,
@@ -274,7 +274,7 @@ pub fn run(options: &HardwareOptions) -> HardwareReport {
         ok: false,
     };
 
-    match openterface_platform::register_host_backends() {
+    match openterface_kvm_essential_platform::register_host_backends() {
         Ok(name) => {
             report.backend_registration = name.to_string();
             recorder.pass("backends.register", name);

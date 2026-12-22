@@ -1,4 +1,4 @@
-# Openterface_Rust 多语言键盘布局与粘贴适配方案计划
+# Openterface KVM Essential 多语言键盘布局与粘贴适配方案计划
 
 > 目标：像 Openterface_QT 一样支持多语言目标键盘布局（14 套布局、Shift/AltGr/死键、JIS 键），并同步**适配 Host Paste 粘贴功能**，使粘贴可输入变音字符与 AltGr 符号。
 > 日期：2026-12-21　状态：Phase 1–4 代码与自动化测试已完成（提交 `12c72ce`/`c6046c4`/`e0d94bb`/`e086f01`）；真机矩阵待用户执行
@@ -63,7 +63,7 @@
 
 | 编号 | 决策 | 说明 |
 |---|---|---|
-| K1 | 布局引擎放 `openterface-input` 新模块，资产嵌入二进制 | 新 `crates/input/src/layout.rs`（纯逻辑、无 egui 依赖）+ `crates/input/assets/keyboards/*.json`（`include_str!`）；应用层可加载 `<config>/keyboards/*.json` 覆盖/扩充内置。解析器始终兼容 Qt JSON 字段与命名。 |
+| K1 | 布局引擎放 `openterface-kvm-essential-input` 新模块，资产嵌入二进制 | 新 `crates/input/src/layout.rs`（纯逻辑、无 egui 依赖）+ `crates/input/assets/keyboards/*.json`（`include_str!`）；应用层可加载 `<config>/keyboards/*.json` 覆盖/扩充内置。解析器始终兼容 Qt JSON 字段与命名。 |
 | K2 | 按键映射两层：逻辑/字符优先，物理位置兜底 | 选中布局后，可用逻辑键/`Event::Text` 字符 → 按目标布局解析 `(usage, 目标修饰键)`；解析不到（死键中间态、非拉丁主机布局、IME、未映射键）回退现有 `PhysicalKey::hid_usage()`，保证不丢键、不回归现有 golden 测试。 |
 | K3 | 目标修饰键由布局字符表推导，不盲传主机 Shift | 字符解析 Shift 来自 `need_shift_keys`，AltGr 来自 `need_altgr_keys`（注入 `RALT` 0x40）；主机 Ctrl/Alt/GUI 按住视为快捷键：走目标布局 `key_map` 且不自动加字符 Shift/AltGr，AZERTY 数字行等边角在 Spike/真机验证。 |
 | K4 | 自动修饰键纳入 Router 状态机 | `InputRouter` 记录每个按下键携带的注入修饰键，释放时精确清除；6 键上限、重复键丢弃、`release_all`、失焦、切布局/鼠标模式都清空自动修饰键，防止粘键。 |
@@ -91,7 +91,7 @@
 - `crates/app/src/preview.rs`：布局选择器 UI、当前布局显示、粘贴浮层跳过提示按布局统计。
 - `crates/app/src/main.rs`：`--keyboard-layout <id>`（仅 `--preview` 有效，非法退出码 2 并列出可用 id）、`HELP` 更新。
 - `crates/app/tests/cli.rs`：新参数帮助与用法错误用例。
-- `README.md`、`docs/Openterface_Rust_Plan.md`：更新能力与限制。
+- `README.md`、`docs/Openterface-KVM-Essential_Plan.md`：更新能力与限制。
 
 ---
 
@@ -109,7 +109,7 @@
 
 ---
 
-### Phase 1 — 布局引擎与数据（`openterface-input`）
+### Phase 1 — 布局引擎与数据（`openterface-kvm-essential-input`）
 
 **目标**：完成多语言布局数据模型、解析与内置目录，全部可离线单测。
 
@@ -129,11 +129,11 @@
 - [x] 容错用例：小写 `key_Dead_Acute`、未知键名、非法 JSON、`char_mapping` 值 `U+00C7` 间接引用、数组序列。
 - [x] 自定义目录加载：新增、同名覆盖、坏文件跳过且不影响其他布局。
 
-**验收标准**：`cargo test -p openterface-input` 全绿；Linux CI 上同样通过；US 行为与现有 golden 包不变。
+**验收标准**：`cargo test -p openterface-kvm-essential-input` 全绿；Linux CI 上同样通过；US 行为与现有 golden 包不变。
 
 ---
 
-### Phase 2 — 按键路由布局映射（`openterface-input` + `preview_input` 传递）
+### Phase 2 — 按键路由布局映射（`openterface-kvm-essential-input` + `preview_input` 传递）
 
 **目标**：按键按目标布局映射并正确注入/释放 Shift/AltGr，切换布局不粘键。
 
@@ -196,7 +196,7 @@
 - [x] 集成（`tests/layout_golden.rs` + fixture）：DE/FR/ES 粘贴文本的完整 CH9329 包序列逐字节 golden；`app` mock 串口端到端（启动粘贴→pump→包序与进度→完成）。
 - [x] 交互：粘贴中切换布局/串口设置/失焦取消并发送全释放；粘贴期间主机按键被忽略；粘贴结束恢复主机修饰同步。
 
-**验收标准**：US 粘贴行为与既有 golden 不变；DE/FR/ES 等变音、AltGr、死键序列粘贴包逐字节正确；取消/断开/失焦不残留按键；`cargo test -p openterface-input` 与 app 相关测试全绿。
+**验收标准**：US 粘贴行为与既有 golden 不变；DE/FR/ES 等变音、AltGr、死键序列粘贴包逐字节正确；取消/断开/失焦不残留按键；`cargo test -p openterface-kvm-essential-input` 与 app 相关测试全绿。
 
 ---
 
@@ -266,7 +266,7 @@
 ### 进展记录
 
 - 2026-12-21：方案从合并版拆分为独立计划，并把 Host Paste 适配细化为独立 Phase 3。
-- 2026-12-21 Phase 1（`12c72ce`）：`openterface-input` 新增 `layout.rs`（Qt JSON 容错解析、`LayoutCatalog::builtin()` 嵌入 14 套布局、`parse_layout_json`/`load_from_dir` 同名覆盖与坏文件告警、`usage_for_logical_key`/`steps_for_char`/`ResolvedStep`），59 项 input 单测覆盖 14 布局解析、DE/FR/UK/JP 映射、US 与 Core ASCII 逐字符一致、容错与自定义目录；US 既有 golden 不变。
+- 2026-12-21 Phase 1（`12c72ce`）：`openterface-kvm-essential-input` 新增 `layout.rs`（Qt JSON 容错解析、`LayoutCatalog::builtin()` 嵌入 14 套布局、`parse_layout_json`/`load_from_dir` 同名覆盖与坏文件告警、`usage_for_logical_key`/`steps_for_char`/`ResolvedStep`），59 项 input 单测覆盖 14 布局解析、DE/FR/UK/JP 映射、US 与 Core ASCII 逐字符一致、容错与自定义目录；US 既有 golden 不变。
 - 2026-12-21 Phase 2（`c6046c4`）：`router.rs` 布局感知路由（逻辑键/字符优先 + 物理兜底）、按物理键追踪自动 Shift/AltGr（6 键上限、释放精确清除、`release_all`/失焦/切布局清空）、快捷键不误加字符修饰、`set_layout` 先全释放；`preview_input.rs` 配对 `Event::Key` + `Event::Text`、`HostInput::set_keyboard_layout` 取消粘贴并写全释放包、热键仍消费；`tests/layout_golden.rs` 逐字节 CH9329 包 golden。
 - 2026-12-21 Phase 3（`e0d94bb`）：`PasteJob` 改为步骤队列状态机，新增 `PasteJob::with_layout`（保留 `new` US 兼容包装），支持 `char_mapping` 字符串/数组/`U+XXXX`/`unicode_map` 回退、死键多步序列、Shift/AltGr 推导、`\r\n`/`\n`→Enter、`\t`→Tab、无法映射计入 `skipped_chars`；`PasteProgress` 增加 `total_steps`/`steps_sent`；`preview_input.rs` 按当前布局构造粘贴、粘贴中切布局/串口/失焦取消并全释放、`pasting` 门控忽略主机键与修饰同步；DE/FR/ES 粘贴包序列 golden 与 mock 串口端到端测试。
 - 2026-12-21 UI i18n 并行基础（`fcebf2b`）：en/zh locale 与工具栏语言选择器；Phase 4 布局选择器新增文案同步纳入 en/zh。

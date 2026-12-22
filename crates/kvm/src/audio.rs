@@ -19,7 +19,7 @@
 //! `app` layer feeds it [`AudioSessionEvent`]s from CoreAudio discovery and
 //! [`LoopbackStatus`] / [`LoopbackStats`] snapshots from the loopback thread.
 
-use openterface_audio::{AudioError, LoopbackStats, LoopbackStatus};
+use openterface_kvm_essential_audio::{AudioError, LoopbackStats, LoopbackStatus};
 
 /// Lifecycle state of the audio loopback session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl AudioSessionState {
     }
 }
 
-/// Tunables for a session (mirrors [`openterface_audio::LoopbackOptions`]).
+/// Tunables for a session (mirrors [`openterface_kvm_essential_audio::LoopbackOptions`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioSessionConfig {
     /// Initial volume in the 0.0..=1.0 range.

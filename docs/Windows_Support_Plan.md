@@ -1,7 +1,7 @@
 # Windows 同代码支持计划方案
 
 > 目标：**不 fork、不复制仓库**，在现有 workspace 内通过 `cfg(target_os = "windows")` 增加原生后端，使 Windows 与 macOS 共享同一套核心逻辑、CLI 与预览 UI。
-> 关联文档：[Openterface_Rust_Plan.md](Openterface_Rust_Plan.md)（总体决策 D1–D5、§3.4 约束、Phase 1–8）、[platform-notes.md](platform-notes.md)。
+> 关联文档：[Openterface-KVM-Essential_Plan.md](Openterface-KVM-Essential_Plan.md)（总体决策 D1–D5、§3.4 约束、Phase 1–8）、[platform-notes.md](platform-notes.md)。
 > 当前基线（2026-12-21，Windows 10 x64 + MSYS2 GNU 工具链）：W0–W4 已完成，`cargo test --workspace` **359 passed / 0 failed**，fmt/clippy 全绿；`--probe` 原生 SetupAPI 命中 KVM-GO（含 camera_path），`--hardware` 真机 **34 passed / 0 failed (PASS)**，`--video` 真机 Media Foundation 1920x1080@60 MJPEG 通过（release 120 帧 59.96fps），`--audio` 真机 WASAPI 回环 streaming 0 underrun 通过，`--preview` 在 Windows 可启动窗口并进入 `ready/streaming`（视频 1080p60 MJPEG ~60 fps + 音频 streaming + 串口/控制/HDMI 状态）；交互式键鼠/光标锁定/拔插场景待人工在可见桌面验证；打包 CI 与矩阵（W5/W6）待做。
 
 ---
@@ -13,15 +13,15 @@
 | 模块 | 现状 | Windows 需要做的 |
 |---|---|---|
 | Core FFI（C17 静态库） | 已跨平台（`cc` + `bindgen`） | 无，仅验证 MSVC/GNU 两种链接 |
-| 协议/输入包/解析（`openterface-core`、`openterface-input`） | 纯逻辑 + golden 字节，Windows 测试全过 | 无，仅增加 Windows 后端契约测试 |
-| 视频格式协商/像素转换/MJPEG 解码/帧管线（`openterface-video` 纯逻辑） | 跨平台，Windows 测试全过 | 新增 `mf.rs`、`mf_format.rs`（Media Foundation） |
-| 音频格式/环形缓冲/增益/重采样/回环线程（`openterface-audio` 纯逻辑） | 跨平台，Windows 测试全过 | 新增 `windows.rs`（WASAPI shared mode） |
-| 设备匹配规则（`openterface-platform::match_rules`） | 纯逻辑，Windows 测试全过 | 补齐 Windows 枚举输入（HID/串口/摄像头）+ USB 原生枚举 |
-| 会话编排/热插拔/芯片/串口会话/USB 模式（`openterface-kvm`） | 跨平台 + mock，Windows 测试全过 | 基本无改动；验证 HID/串口后端挂接与芯片启动顺序 |
-| 预览 UI / 键鼠捕获（`openterface-app`） | 全部 `#[cfg(target_os = "macos")]` | 打开 cfg、拆平台硬依赖、接 Windows 后端与光标锁定 |
+| 协议/输入包/解析（`openterface-kvm-essential-core`、`openterface-kvm-essential-input`） | 纯逻辑 + golden 字节，Windows 测试全过 | 无，仅增加 Windows 后端契约测试 |
+| 视频格式协商/像素转换/MJPEG 解码/帧管线（`openterface-kvm-essential-video` 纯逻辑） | 跨平台，Windows 测试全过 | 新增 `mf.rs`、`mf_format.rs`（Media Foundation） |
+| 音频格式/环形缓冲/增益/重采样/回环线程（`openterface-kvm-essential-audio` 纯逻辑） | 跨平台，Windows 测试全过 | 新增 `windows.rs`（WASAPI shared mode） |
+| 设备匹配规则（`openterface-kvm-essential-platform::match_rules`） | 纯逻辑，Windows 测试全过 | 补齐 Windows 枚举输入（HID/串口/摄像头）+ USB 原生枚举 |
+| 会话编排/热插拔/芯片/串口会话/USB 模式（`openterface-kvm-essential-kvm`） | 跨平台 + mock，Windows 测试全过 | 基本无改动；验证 HID/串口后端挂接与芯片启动顺序 |
+| 预览 UI / 键鼠捕获（`openterface-kvm-essential-app`） | 全部 `#[cfg(target_os = "macos")]` | 打开 cfg、拆平台硬依赖、接 Windows 后端与光标锁定 |
 | 打包/CI | 仅 macOS `.app`/DMG workflow | 新增 Windows CI + portable zip |
 
-**必须保留的约束（来自 `docs/Openterface_Rust_Plan.md` §3.4）：**
+**必须保留的约束（来自 `docs/Openterface-KVM-Essential_Plan.md` §3.4）：**
 - 启动时必须先打开芯片 HID 并完成初始化（读 GPIO0 → 同步 SPDIFOUT），否则视频出合法但全黑的帧。
 - Windows HID 打开遵循旧 Qt 实现：`GENERIC_READ` + `FILE_FLAG_OVERLAPPED`，只请求读权限；feature 请求失败时按 report id `0x00` / `0x01` 回退重试。
 - 串口打开后关闭 DTR（避免 CH9329/CH340 被复位/误动作）；USB 切换时按现有流程操作 DTR；Windows 串口独占，进程内保证唯一句柄。
@@ -65,7 +65,7 @@
 
 ## 3. 各子系统详细设计
 
-### 3.1 设备枚举、HID 与串口（`openterface-platform::windows`）
+### 3.1 设备枚举、HID 与串口（`openterface-kvm-essential-platform::windows`）
 
 **USB 枚举**
 - 用 SetupAPI / CfgMgr 原生枚举 `USB\VID_*` 设备节点（`SetupDiGetClassDevsW(SetupAPI)` 或 `CM_Get_Device_ID_ListW`），读取 `DEVPKEY_Device_FriendlyName`、`BusReportedDeviceDesc`、`DEVPKEY_Device_Manufacturer`、`SPDRP_ADDRESS`/instance id 作为 location。
@@ -81,7 +81,7 @@
 - 枚举串口：SetupAPI `GUID_DEVINTERFACE_COMPORT` 或 `QueryDosDeviceW`，返回 `SerialPortDescriptor { path: "\\\\.\\COM15", vendor_id, product_id, location }`；通过 `SetupDiGetDeviceProperty(DEVPKEY_Device_InstanceId)` 向上找父 USB 设备 `VID_xxxx&PID_xxxx`（或读 `SPDRP_HARDWAREID`），映射 `1A86:FE0C` CH32V208、`1A86:7523` CH9329。
 - `WindowsSerialBackend`：`CreateFileW("\\\\.\\COMx", GENERIC_READ|GENERIC_WRITE, 0 /*独占*/, ..., OPEN_EXISTING, FILE_FLAG_OVERLAPPED, ...)`；`GetCommState`/`SetCommState` 配置波特率、8N1、无流控；`SetCommTimeouts`；打开后 `EscapeCommFunction(CLRDTR)`；实现 `read`/`write`/`close`，错误映射 `ERROR_FILE_NOT_FOUND`/`ERROR_ACCESS_DENIED`（被占用）/`ERROR_GEN_FAILURE` → 对应 `Status`。
 - 进程内串口路径规范化（大小写、`\\.\` 前缀）并维护唯一句柄表，避免同一 COM 被二次打开；`pulse_serial_dtr` 用 `EscapeCommFunction(SETDTR)` → sleep → `CLRDTR`。
-- 打开/重连逻辑、`0x17` 探测、CH32V208 固定 115200、CH9329 波特率探测全部复用 `openterface-kvm::serial::SerialSession`，不改协议代码。
+- 打开/重连逻辑、`0x17` 探测、CH32V208 固定 115200、CH9329 波特率探测全部复用 `openterface-kvm-essential-kvm::serial::SerialSession`，不改协议代码。
 
 **摄像头枚举**
 - 用 MF `MFEnumDeviceSources(MFCreateVideoCaptureDeviceSource)` 或 PnP 枚举 `KSCATEGORY_VIDEO_CAMERA` 获取符号链接（形如 `\\?\usb#vid_345f&pid_2132&mi_00#8&...&0000#{...}\global`）。
@@ -91,7 +91,7 @@
 **与 Core 注册**
 - `platform::windows::register()` 调用 `register_backends(WindowsHidBackend, WindowsSerialBackend)`，返回 `"win32"`；`register_host_backends()` 在 Windows 返回该值。
 
-### 3.2 视频：Media Foundation（`openterface-video`）
+### 3.2 视频：Media Foundation（`openterface-kvm-essential-video`）
 
 - **纯逻辑** `mf_format.rs`：
   - `VideoFormat { width, height, fps_milli, PixelFormat }` ↔ MF 子类型 GUID 双向映射（`MFVideoFormat_MJPG` ↔ Mjpeg、`MFVideoFormat_YUY2` ↔ Yuy2、`MFVideoFormat_NV12` ↔ Nv12、`MFVideoFormat_RGB32/ARGB32` ↔ Bgra）。
@@ -108,7 +108,7 @@
   - 注意 COM 初始化：采集线程内 `CoInitializeEx(COINIT_MULTITHREADED)`，所有 MF 对象只在该线程创建/销毁。
 - **App 接入**：新增 `crates/app/src/windows_video.rs`，镜像 `macos_video.rs` 的流程：`platform_snapshot()` → 选择设备/格式 → `MfVideoSource` → `CapturePipeline`；实现 `fill_and_capture`、`prepare_preview`、`open_preview_source`。`VideoReport` 继续复用；`avf_devices` 字段可保持 JSON 兼容或新增 `mf_devices`（实现时二选一并同步 CLI 测试）。`video.rs` 的 `run`/`set_diagnostic_log_path`/`prepare_preview` 按 `cfg` 分发。
 
-### 3.3 音频：WASAPI shared mode（`openterface-audio::windows`）
+### 3.3 音频：WASAPI shared mode（`openterface-kvm-essential-audio::windows`）
 
 - **设备描述扩展**：给 `AudioDeviceDescriptor` 增加 `#[serde(default)] pub vendor_id: Option<u16>, pub product_id: Option<u16>`（macOS 侧根据 `model_uid` 填充或留空）；`matching.rs` 优先用 VID/PID 判断 Openterface，其次保留 `model_uid`/名称规则；更新现有单测 fixture 与 `macos_audio` 构造处。这样 Windows 不依赖名称猜测。
 - **端点枚举**：`IMMDeviceEnumerator::EnumAudioEndpoints(eCapture/eRender, DEVICE_STATE_ACTIVE)`：
@@ -133,10 +133,10 @@
 - **启用预览模块**：`main.rs` 中 `preview`、`preview_input`、`preview_session`、`preview_theme` 从 `#[cfg(target_os = "macos")]` 改为 `#[cfg(any(target_os = "macos", target_os = "windows"))]`；`Cargo.toml` 的 `eframe` 依赖同样放开；`run_preview` 在 Windows 调 `preview::run`。
 - **解除 macOS 硬依赖**（`preview_session.rs` 等）：
   - `crate::macos_audio::present_audio_keys()` → 平台无关 `audio::present_audio_keys()`；
-  - `openterface_platform::macos::default_serial_port` → 平台无关 `platform::default_serial_port()`（Windows 返回 `\\.\COMn`）；
+  - `openterface_kvm_essential_platform::macos::default_serial_port` → 平台无关 `platform::default_serial_port()`（Windows 返回 `\\.\COMn`）；
   - `crate::macos_video::open_preview_source` → `video::open_preview_source(device_unique_id)`（按 cfg 分发到 macos_video / windows_video）；
   - `avf_camera_ids()` / `list_avf_devices()` 在热插拔线程里替换为平台无关的相机设备 id 列表（Windows 可复用 `enumerate_cameras()` 的符号链接集合，或 MF 设备列表；需实测 1s 轮询耗时）。
-  - `hardware.rs` 中 `use openterface_platform::macos::{self, MacHidDevice}` 改为平台无关设备结构/函数（`platform::enumerate_hid_devices` / `find_hid_device` / `default_serial_port`），macOS 实现保持不变，Windows 提供同签名实现；`--hardware` 在 Windows 启用并输出同样的检查项（HID 寄存器读写、固件/HDMI、串口 `GET_INFO`、输入报告写入）。
+  - `hardware.rs` 中 `use openterface_kvm_essential_platform::macos::{self, MacHidDevice}` 改为平台无关设备结构/函数（`platform::enumerate_hid_devices` / `find_hid_device` / `default_serial_port`），macOS 实现保持不变，Windows 提供同签名实现；`--hardware` 在 Windows 启用并输出同样的检查项（HID 寄存器读写、固件/HDMI、串口 `GET_INFO`、输入报告写入）。
 - **输入与光标**：
   - `preview_input.rs` 的 egui `ViewportCommand::CursorGrab(CursorGrab::Locked)` / `CursorVisible` 已存在；`input::capture` 已声明 Windows `Locked` 支持。W4 先做最小 spike：真机验证 winit/eframe 在 Windows 下 `CursorGrab::Locked` 是否产生可用相对位移；若相对位移不足，增加 Windows Raw Input（`RegisterRawInputDevices` + `WM_INPUT`）作为补充，或按现有 `RelativePointerPolicy` 回退 Confined/绝对模式（**不修改 macOS 默认行为**）。
   - 修饰键映射：验证 `modifier_snapshot` 在 Windows 下 Win 键（`mac_cmd`/GUI）→ `LGUI`、Ctrl 仍为 Ctrl；补单测。物理键表已跨平台。
@@ -162,7 +162,7 @@
 **代码改动**
 - [x] Windows 构建环境打通（Rust 1.100.1 GNU host + MSYS2 gcc + clang libclang；本机已验证 `cargo build --workspace --all-targets` 与全量测试）。
 - [x] 修复中文 Windows 下 `--probe` 因 PowerShell GBK 输出导致 JSON 解析失败的枚举问题（`crates/platform/src/enumerate.rs` 强制 UTF-8，并保留为 SetupAPI 为空时的 CIM 降级路径）。
-- [x] 处理 Windows 下 `openterface-app` 的 macOS 专属 dead_code 警告（`video.rs`/`audio.rs` 顶部临时 `#![cfg_attr(not(target_os = "macos"), allow(dead_code))]`，W2/W3 启用 Windows 后端时移除），`clippy --workspace --all-targets -- -D warnings` 在 Windows 通过。
+- [x] 处理 Windows 下 `openterface-kvm-essential-app` 的 macOS 专属 dead_code 警告（`video.rs`/`audio.rs` 顶部临时 `#![cfg_attr(not(target_os = "macos"), allow(dead_code))]`，W2/W3 启用 Windows 后端时移除），`clippy --workspace --all-targets -- -D warnings` 在 Windows 通过。
 - [x] 在 `Cargo.toml` 引入 `windows = "0.101"` workspace 依赖（SetupAPI/HID/串口/COM/Media Foundation/WASAPI features）；`crates/platform/tests/windows_spike.rs` 验证 COM/WASAPI（`CoCreateInstance(MMDeviceEnumerator)`）与 Media Foundation（`MFStartup/MFShutdown`）编译链接，本机 GNU 工具链通过（MSVC 由 CI 首次运行验证）。
 - [x] 新增 `.github/workflows/package-windows.yml`（windows-latest，submodules recursive，Rust 1.100.1，fmt/clippy/test/build --release + portable zip）。
 - [x] README 增加 Windows 开发与测试环境说明（工具链、libclang、`cargo test` 命令）。
@@ -180,7 +180,7 @@
 
 **代码改动**
 - [x] `platform::windows::usb`：SetupAPI 原生枚举整机 USB 节点（`GUID_DEVINTERFACE_USB_DEVICE`），friendly name/manufacturer/instance 解析；纯解析 fixture 测试；`enumerate.rs` 主路径切到 `setupapi`，保留 CIM 降级。
-- [x] `platform::windows::hid`：HID 接口枚举（`HidD_GetHidGuid` + `HidD_GetAttributes`/`HidD_GetPreparsedData` 读取 usage page/usage）；`WindowsHidBackend`（`CreateFileW(GENERIC_READ, FILE_FLAG_OVERLAPPED)`、`HidD_Get/SetFeature`、共享 `hid_report` 规范化/按 Report ID 校验、读取失败时 Report ID 0x00/0x01 回退、错误码映射、`OPENTERFACE_HID_TRACE` 日志）。注：Windows 驱动下报告按旧传输原样发送即可（11 字节 MS2130S 请求验证通过）；描述符读取失败时按透传处理。
+- [x] `platform::windows::hid`：HID 接口枚举（`HidD_GetHidGuid` + `HidD_GetAttributes`/`HidD_GetPreparsedData` 读取 usage page/usage）；`WindowsHidBackend`（`CreateFileW(GENERIC_READ, FILE_FLAG_OVERLAPPED)`、`HidD_Get/SetFeature`、共享 `hid_report` 规范化/按 Report ID 校验、读取失败时 Report ID 0x00/0x01 回退、错误码映射、`OPENTERFACE_KVM_ESSENTIAL_HID_TRACE` 日志）。注：Windows 驱动下报告按旧传输原样发送即可（11 字节 MS2130S 请求验证通过）；描述符读取失败时按透传处理。
 - [x] `platform::windows::serial`：SetupAPI 枚举 `GUID_DEVINTERFACE_COMPORT`（PortName/USB VID/PID 接口属性 + friendly name/path 降级）、`WindowsSerialBackend`（`CreateFileW` 独占打开、DCB 8N1、COMMTIMEOUTS 读写超时、打开前后清 DTR、帧空闲聚合、CH32V208 `0x17` 探测与 `0x31` 复位重试、`pulse_serial_dtr`、错误映射）。独占由 Windows `FILE_SHARE_MODE(0)` 强制（未另加进程内句柄表）。
 - [x] `platform::windows::register()` + `register_host_backends()` 返回 `"win32"`；新增平台无关 `find_hid_interface`、`default_serial_port`，`enumerate_hid_interfaces`/`enumerate_serial_ports`/`pulse_serial_dtr` 按平台分发。
 - [x] `app/hardware.rs` 去掉 macOS 专属 import（改用 `enumerate_hid_interfaces`/`find_hid_interface`/`default_serial_port`），`main.rs` 放开 `--hardware` cfg 到 Windows。
@@ -208,14 +208,14 @@
 - [x] `video::mf`（`cfg(windows)`）：`MFEnumDeviceSources` 设备枚举、`IMFSourceReader` 采集（`GetNativeMediaType` 枚举、`SetStreamSelection`、`SetCurrentMediaType`、同步 `ReadSample`、`ConvertToContiguousBuffer` + `Lock` 拷贝）、MJPEG 用 `decode_mjpeg`、YUY2/NV12/BGRA 用共享转换器、HRESULT→`VideoError` 映射、`set_mf_log_path` 日志、`Drop/stop` Flush + 释放。
 - [x] `platform::camera` Windows 枚举：Media Foundation 符号链接 + friendly name，解析 USB VID/PID 生成 `CameraDescriptor`，`--probe` 输出 `camera_path` 并与 `match_rules::select_camera` 匹配。
 - [x] `app/windows_video.rs`：`fill_and_capture`（`--video` 文本/JSON 报告、`mf devices`、格式协商、帧统计、PPM 导出、退出码）、`prepare_preview`、`open_preview_source`；`app/video.rs` 按平台分发并在 `VideoReport` 增加 `mf_devices`；`windows_video` 在采集前 best-effort 打开 `ChipSession::open_initialized` 同步 GPIO0→SPDIFOUT（失败不影响其它摄像头）。
-- [x] `--log` 路由到 `openterface_video::set_mf_log_path`（打开/启动/停止与错误事件，非逐帧刷屏）。
+- [x] `--log` 路由到 `openterface_kvm_essential_video::set_mf_log_path`（打开/启动/停止与错误事件，非逐帧刷屏）。
 
 **测试**
 - [x] 单元（跨平台）：`mf_format` 6 个测试（子类型双向映射、MF 媒体类型字段解析与拒绝隔行/非视频、格式归一化、YUY2/NV12/BGRA stride 重排与 NV12→RGBA 转换）。
 - [x] 单元（app）：`windows_video` 3 个测试（requested / first-available、KVM-GO 摄像头优先匹配、缺失/空设备列表）；`cargo test --workspace` 全绿。
 - [ ] 集成（mock 样本层驱动 pipeline）：未单独抽象 MF 样本 mock；由真实 `IMFSourceReader` + 现有 `CapturePipeline` 覆盖。
 - [x] 真机（Windows + KVM-GO）：`--probe` 枚举 2 个摄像头（内置 + Openterface），`camera_path` 匹配 KVM-GO；`--video --frames 30 --timeout-ms 5000` 连续两次 **30/30 frames, 1920x1080@30.000 MJPEG, capture streaming, result OK, exit 0**；`--save-frame` 导出 1920x1080 P6 PPM（6,220,817 bytes）；`--video --json` `ok: true, backend: "Media Foundation"`；`--log` 正常写入。
-- [x] 芯片初始化：`OPENTERFACE_VIDEO_TRACE=1` 观察 `chip=Ms2130s`, `gpio0_target=Some(true)`, `spdifout_target=Some(true)`, `spdifout_synced=true`（best-effort 成功）。
+- [x] 芯片初始化：`OPENTERFACE_KVM_ESSENTIAL_VIDEO_TRACE=1` 观察 `chip=Ms2130s`, `gpio0_target=Some(true)`, `spdifout_target=Some(true)`, `spdifout_synced=true`（best-effort 成功）。
 - [ ] 帧内容校验：KVM-GO 真机保存的 PPM 像素为均匀 0x07（近黑）；芯片初始化已成功、HDMI 状态为 1080p60，需在 target 输出可见亮画面时复测确认非全黑（或检查是否仍有 SPDIFOUT/信号源因素）。
 - [ ] HDMI 拔插无信号恢复、摄像头被占用/Windows 隐私拒绝路径真机验证（当前未做物理拔插与拒绝设置测试）。
 
@@ -251,7 +251,7 @@
 
 **代码改动**
 - [x] `crates/app/Cargo.toml` 将 `eframe` 依赖从 macOS 扩到 `cfg(any(target_os = "macos", target_os = "windows"))`；`main.rs` 放开 `preview`/`preview_input`/`preview_session`/`preview_theme` 模块与 `run_preview` 到 Windows，`--preview` 在 Windows 可执行。
-- [x] `preview_session.rs` 去 macOS 硬依赖：相机热插拔 id 改用 `video::native_camera_ids()`（macOS=AVFoundation、Windows=MF 设备列表）；音频 presence 改用 `audio::present_audio_keys()`（macOS=CoreAudio、Windows=WASAPI）；默认串口改用 `openterface_platform::default_serial_port()`；预览源重开改用 `video::open_preview_source()`；文档与错误文案平台无关化。
+- [x] `preview_session.rs` 去 macOS 硬依赖：相机热插拔 id 改用 `video::native_camera_ids()`（macOS=AVFoundation、Windows=MF 设备列表）；音频 presence 改用 `audio::present_audio_keys()`（macOS=CoreAudio、Windows=WASAPI）；默认串口改用 `openterface_kvm_essential_platform::default_serial_port()`；预览源重开改用 `video::open_preview_source()`；文档与错误文案平台无关化。
 - [x] 光标捕获/相对鼠标：现有 `PointerCapture`（Windows 策略 `Locked`）+ egui `ViewportCommand::CursorGrab/CursorVisible` 在 Windows 编译运行；winit Windows 已支持 `CursorGrabMode::Locked`（ClipCursor 居中）并通过 `DeviceEvent::MouseMotion` 由 eframe 转发为 `Event::MouseMoved`；相对位移经 `InputRouter::motion_relative` 分片为 i8 HID 报告；F9/Esc/失焦释放复用既有逻辑。
 - [x] 修饰键：`preview_input::modifier_snapshot` 在 Windows 将 `mac_cmd`（Win 键）映射为 GUI、`command`（Ctrl）映射为 Ctrl；新增 Windows 专项单测。全屏 F10/F11、工具栏/状态栏/诊断栏/错误横幅、音频音量/静音/400ms 首次淡入均复用现有跨平台 UI（预览日志实测首次淡入后 `audio_muted=false`、`audio_status=streaming`）。
 - [x] 清理临时 `allow(dead_code)`（`PreviewSource`/`open_preview_source`/`PreviewAudio`/`prepare_preview_audio`/`present_audio_keys` 已由预览路径使用）；Windows `clippy --workspace --all-targets -- -D warnings` 全绿；CLI 互斥/退出码测试继续通过。
@@ -273,7 +273,7 @@
 - [x] Windows 下 `cargo test --workspace`、`cargo fmt --check`、`cargo clippy -D warnings` 全绿；`--preview` 能启动并进入 `ready/streaming`，视频/音频/串口/控制会话建立无崩溃；
 - [ ] 完整交互（键鼠捕获、全屏、工具栏、拔插恢复）与可见画面验收待人工在 Windows 桌面确认。
 
-> W4 进度（2026-12-21）：预览 UI 已在 Windows 编译运行并进入 `ready/streaming`（视频 ~29fps、音频 streaming 0 underrun、芯片/固件/HDMI/串口状态正常）；修复首轮真机反馈：① 窗口图标改用 `AppIcon.png`（`ViewportBuilder::with_icon`，已确认 `WM_GETICON` 非零）且 exe 嵌入 `AppIcon.ico`（`build.rs` + winresource，提取校验为 32x32 Openterface 图标）；② `--preview` 独占控制台时 `ShowWindow(SW_HIDE)+FreeConsole`，从已有终端启动不隐藏，CLI 行为不变（`CREATE_NEW_CONSOLE` 启动后 `AttachConsole(target)` 失败验证控制台已分离）；③ 无设备时预览画布切换为内嵌占位图 `assets/NoDevice.png`（`PreviewBackend::has_current_device()` 判断，保留 Disconnected 的 Retry 按钮与错误横幅），并已 fast-forward 合并远端 `e5fc251`/`fcb26de`；④ USB Host/Target 切换修复：CH32V208 走 `SerialSession::usb_mode/set_usb_mode` 帧解析（跳过键鼠 ACK，避免 ACK/重复 0x97 帧导致 raw transport 读错位，`ch32v208_usb_switch_skips_input_ack_frames` 单测），真机序列 target→target→host→query(host)→target→query(target) 全通过；⑤ 流畅度优化：共享 `default_preferences` 优先 1080p60/50/30 MJPEG → YUY2 → NV12 → BGRA（macOS 同步生效：无 MJPEG 时优先 YUY2 1080p60，`avf_format` 与 CLI 测试已更新），dev 下为 video 设置 opt-level=2、app opt-level=1；真机 release/debug 预览均达 59.98fps（avg wait 16.9ms，原 debug 30fps 时仅 24.8fps 且 UI 循环 ~500/s），输入 1489 包无错误；⑥ 延迟优化：输入事件处理提前到视频纹理上传/绘制之前、绝对鼠标按帧合并为最新一包（`absolute_pointer_moves_are_coalesced_per_frame` 单测）、Windows 串口后端新增后台读线程持续排空设备 ACK（修复输入 ACK 堆积导致驱动缓冲占满/慢一拍，含管道 reader 单测）、MF SourceReader 设置 `MF_LOW_LATENCY`；⑦ 全屏自动隐藏顶部工具栏：进入全屏默认隐藏，指针在顶部 12px 条带持续悬停 500ms 后才显示（覆盖层不挤压视频、不改变视频坐标映射），离开工具栏 700ms 后隐藏，音频弹窗/下拉菜单打开时保持显示，指针捕获时立即隐藏；覆盖层拦截绝对鼠标事件避免工具栏点击泄漏到 target；`FullscreenToolbarState` 3 个状态机单测；⑩ Host Paste（参考 Openterface_MacOS ClipboardManager）：工具栏新增 Paste 按钮，读取主机剪贴板文本（Windows Win32 `CF_UNICODETEXT` / macOS `pbpaste`），通过 `PasteJob` 以 30ms 按下 + 30ms 间隔逐字符发送 US HID 键盘报告（支持 ASCII/Shift/Enter/Tab/CRLF，跳过并统计非 ASCII 字符）；悬浮进度卡片显示进度与 Stop，Esc 可取消，完成/停止显示短暂提示；粘贴期间屏蔽主机键盘转发避免交错，覆盖层拦截指针避免点击泄漏；日志新增 `input_pasting/input_paste_*` 与 `paste started/complete/cancel` 事件；⑨ CH9329 检测到后串口图标/波特率信息块变为可点击项（与音频图标弹出面板风格一致），点击弹出 Serial 面板选择 9600/115200，选择后实时 `SET_PARA_CFG`+RESET 切换并同步 target HID 释放状态，失败显示错误横幅且保留原连接；选择持久化到用户配置（Windows `%APPDATA%\Openterface\settings.json` / macOS `Application Support/Openterface/settings.json`），重连与重启自动沿用；⑧ CH9329 双波特率串口逻辑对齐 QT：探测 9600/115200，连接后自动通过 `SET_PARA_CFG`+50ms flash 等待+`CMD_RESET` 切到 115200 与 mode 0x02 并重新打开校验（失败/被拒时重试并回退保留原 9600 连接）；旧 CH9329 不再发送仅 CH32V208 支持的 `0x17`（避免 5 字节异常响应卡住帧解析）；预览日志新增 `input_serial_baudrate`；真机 Mini-KVM 从 9600/mode 0x82 自动升级到 115200/mode 0x02，`GET_INFO target_connected=true`、键鼠释放包 ACK 正常；`cargo test --workspace` **348 passed / 0 failed**（含无设备占位图与全屏工具栏状态机断言），fmt/clippy 全绿。限制：自动化会话无法看到/操作 GUI（截屏全黑），交互式键鼠/鼠标锁定/全屏/拔插恢复及“慢一拍”主观手感待用户真机确认；下一步 W5 打包与 CI、W6 真机矩阵。
+> W4 进度（2026-12-21）：预览 UI 已在 Windows 编译运行并进入 `ready/streaming`（视频 ~29fps、音频 streaming 0 underrun、芯片/固件/HDMI/串口状态正常）；修复首轮真机反馈：① 窗口图标改用 `AppIcon.png`（`ViewportBuilder::with_icon`，已确认 `WM_GETICON` 非零）且 exe 嵌入 `AppIcon.ico`（`build.rs` + winresource，提取校验为 32x32 Openterface 图标）；② `--preview` 独占控制台时 `ShowWindow(SW_HIDE)+FreeConsole`，从已有终端启动不隐藏，CLI 行为不变（`CREATE_NEW_CONSOLE` 启动后 `AttachConsole(target)` 失败验证控制台已分离）；③ 无设备时预览画布切换为内嵌占位图 `assets/NoDevice.png`（`PreviewBackend::has_current_device()` 判断，保留 Disconnected 的 Retry 按钮与错误横幅），并已 fast-forward 合并远端 `e5fc251`/`fcb26de`；④ USB Host/Target 切换修复：CH32V208 走 `SerialSession::usb_mode/set_usb_mode` 帧解析（跳过键鼠 ACK，避免 ACK/重复 0x97 帧导致 raw transport 读错位，`ch32v208_usb_switch_skips_input_ack_frames` 单测），真机序列 target→target→host→query(host)→target→query(target) 全通过；⑤ 流畅度优化：共享 `default_preferences` 优先 1080p60/50/30 MJPEG → YUY2 → NV12 → BGRA（macOS 同步生效：无 MJPEG 时优先 YUY2 1080p60，`avf_format` 与 CLI 测试已更新），dev 下为 video 设置 opt-level=2、app opt-level=1；真机 release/debug 预览均达 59.98fps（avg wait 16.9ms，原 debug 30fps 时仅 24.8fps 且 UI 循环 ~500/s），输入 1489 包无错误；⑥ 延迟优化：输入事件处理提前到视频纹理上传/绘制之前、绝对鼠标按帧合并为最新一包（`absolute_pointer_moves_are_coalesced_per_frame` 单测）、Windows 串口后端新增后台读线程持续排空设备 ACK（修复输入 ACK 堆积导致驱动缓冲占满/慢一拍，含管道 reader 单测）、MF SourceReader 设置 `MF_LOW_LATENCY`；⑦ 全屏自动隐藏顶部工具栏：进入全屏默认隐藏，指针在顶部 12px 条带持续悬停 500ms 后才显示（覆盖层不挤压视频、不改变视频坐标映射），离开工具栏 700ms 后隐藏，音频弹窗/下拉菜单打开时保持显示，指针捕获时立即隐藏；覆盖层拦截绝对鼠标事件避免工具栏点击泄漏到 target；`FullscreenToolbarState` 3 个状态机单测；⑩ Host Paste（参考 Openterface_MacOS ClipboardManager）：工具栏新增 Paste 按钮，读取主机剪贴板文本（Windows Win32 `CF_UNICODETEXT` / macOS `pbpaste`），通过 `PasteJob` 以 30ms 按下 + 30ms 间隔逐字符发送 US HID 键盘报告（支持 ASCII/Shift/Enter/Tab/CRLF，跳过并统计非 ASCII 字符）；悬浮进度卡片显示进度与 Stop，Esc 可取消，完成/停止显示短暂提示；粘贴期间屏蔽主机键盘转发避免交错，覆盖层拦截指针避免点击泄漏；日志新增 `input_pasting/input_paste_*` 与 `paste started/complete/cancel` 事件；⑨ CH9329 检测到后串口图标/波特率信息块变为可点击项（与音频图标弹出面板风格一致），点击弹出 Serial 面板选择 9600/115200，选择后实时 `SET_PARA_CFG`+RESET 切换并同步 target HID 释放状态，失败显示错误横幅且保留原连接；选择持久化到用户配置（Windows `%APPDATA%\Openterface KVM Essential\settings.json` / macOS `Application Support/Openterface KVM Essential/settings.json`），重连与重启自动沿用；⑧ CH9329 双波特率串口逻辑对齐 QT：探测 9600/115200，连接后自动通过 `SET_PARA_CFG`+50ms flash 等待+`CMD_RESET` 切到 115200 与 mode 0x02 并重新打开校验（失败/被拒时重试并回退保留原 9600 连接）；旧 CH9329 不再发送仅 CH32V208 支持的 `0x17`（避免 5 字节异常响应卡住帧解析）；预览日志新增 `input_serial_baudrate`；真机 Mini-KVM 从 9600/mode 0x82 自动升级到 115200/mode 0x02，`GET_INFO target_connected=true`、键鼠释放包 ACK 正常；`cargo test --workspace` **348 passed / 0 failed**（含无设备占位图与全屏工具栏状态机断言），fmt/clippy 全绿。限制：自动化会话无法看到/操作 GUI（截屏全黑），交互式键鼠/鼠标锁定/全屏/拔插恢复及“慢一拍”主观手感待用户真机确认；下一步 W5 打包与 CI、W6 真机矩阵。
 
 ---
 
@@ -325,15 +325,15 @@
 本机（Git Bash）测试命令：
 
 ```bash
-cd /e/work/Openterface_Rust
+cd /e/work/Openterface-KVM-Essential
 export PATH="/c/Users/ASUS/.cargo/bin:/c/msys64/mingw64/bin:/c/msys64/mingw64/opt/llvm-21/bin:$PATH"
 export LIBCLANG_PATH="C:\\msys64\\mingw64\\opt\\llvm-21\\bin"
 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p openterface-app -- --probe
-cargo run -p openterface-app -- --probe --all --json
+cargo run -p openterface-kvm-essential-app -- --probe
+cargo run -p openterface-kvm-essential-app -- --probe --all --json
 ```
 
 基线：当前 Windows 272 passed / 0 failed（macOS 325）；每阶段新增测试数量在阶段完成时记录到本文件对应进度行。

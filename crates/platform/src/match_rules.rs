@@ -14,10 +14,10 @@
 //! Core profile ids, flags and capabilities are resolved through the Core
 //! profile registry so Rust rules and C profiles cannot drift apart.
 
-use openterface_core::device::{
+use openterface_kvm_essential_core::device::{
     apply_profile, find_profile_by_id, match_profile_with_hint, ProfileInfo,
 };
-use openterface_core::{
+use openterface_kvm_essential_core::{
     capability, interface, protocol_flags, DeviceInfo, SerialChipKind, VideoChipKind,
 };
 use serde::Serialize;

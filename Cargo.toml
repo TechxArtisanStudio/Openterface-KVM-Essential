@@ -17,16 +17,16 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.85"
-repository = "https://github.com/TechxArtisanStudio/Openterface_Rust"
+repository = "https://github.com/TechxArtisanStudio/Openterface-KVM-Essential"
 
 [workspace.dependencies]
-openterface-core-sys = { path = "crates/core-sys" }
-openterface-core = { path = "crates/core" }
-openterface-input = { path = "crates/input" }
-openterface-platform = { path = "crates/platform" }
-openterface-video = { path = "crates/video" }
-openterface-audio = { path = "crates/audio" }
-openterface-kvm = { path = "crates/kvm" }
+openterface-kvm-essential-core-sys = { path = "crates/core-sys" }
+openterface-kvm-essential-core = { path = "crates/core" }
+openterface-kvm-essential-input = { path = "crates/input" }
+openterface-kvm-essential-platform = { path = "crates/platform" }
+openterface-kvm-essential-video = { path = "crates/video" }
+openterface-kvm-essential-audio = { path = "crates/audio" }
+openterface-kvm-essential-kvm = { path = "crates/kvm" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -66,8 +66,8 @@ codegen-units = 1
 opt-level = 1
 
 # Debug preview must keep up with 1080p30/60 decode and 60 Hz UI repaint.
-[profile.dev.package.openterface-video]
+[profile.dev.package.openterface-kvm-essential-video]
 opt-level = 2
 
-[profile.dev.package.openterface-app]
+[profile.dev.package.openterface-kvm-essential-app]
 opt-level = 1

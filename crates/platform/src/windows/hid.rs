@@ -26,7 +26,7 @@ use crate::hid_report::{
     write_unnumbered_core_response,
 };
 use crate::match_rules::HidInterface;
-use openterface_core::{DeviceInfo, HidBackend, Status};
+use openterface_kvm_essential_core::{DeviceInfo, HidBackend, Status};
 
 /// `IOCTL_HID_GET_REPORT_DESCRIPTOR` (`HID_CTL_CODE(0)`).
 const IOCTL_HID_GET_REPORT_DESCRIPTOR: u32 = 0x000B_0003;
@@ -36,7 +36,7 @@ fn last_error_code() -> u32 {
 }
 
 fn hid_trace(message: &str) {
-    if std::env::var_os("OPENTERFACE_HID_TRACE").is_some() {
+    if std::env::var_os("OPENTERFACE_KVM_ESSENTIAL_HID_TRACE").is_some() {
         eprintln!("[openterface-hid:win] {message}");
     }
 }

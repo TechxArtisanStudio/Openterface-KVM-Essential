@@ -8,7 +8,7 @@ use crate::jsonrpc::{error_response, parse_line, parse_value, result_response, M
 use crate::tools::{self, ToolCallError, ToolConfig};
 
 /// Server name advertised in `initialize`.
-pub const SERVER_NAME: &str = "openterface-kvm";
+pub const SERVER_NAME: &str = "openterface-kvm-essential";
 /// Server version advertised in `initialize`.
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -284,7 +284,7 @@ mod tests {
                         "protocolVersion": version,
                         "capabilities": {"tools": {}},
                         "serverInfo": {
-                            "name": "openterface-kvm",
+                            "name": "openterface-kvm-essential",
                             "version": SERVER_VERSION
                         }
                     }

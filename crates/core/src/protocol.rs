@@ -1,6 +1,6 @@
 //! CH9329 protocol helpers (`op_ch9329_*`).
 
-use openterface_core_sys as sys;
+use openterface_kvm_essential_core_sys as sys;
 
 use crate::status::{check, CoreError, CoreResult, Status};
 

@@ -1,5 +1,5 @@
 [package]
-name = "openterface-platform"
+name = "openterface-kvm-essential-platform"
 description = "Device enumeration and matching rules for Openterface devices"
 version.workspace = true
 edition.workspace = true
@@ -8,7 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-openterface-core.workspace = true
+openterface-kvm-essential-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

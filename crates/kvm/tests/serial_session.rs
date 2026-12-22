@@ -4,13 +4,15 @@
 
 use std::sync::Mutex;
 
-use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-use openterface_core::{register_backends, DeviceInfo, SerialChipKind, Status, UsbMode};
-use openterface_kvm::serial::{
+use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+use openterface_kvm_essential_core::{
+    register_backends, DeviceInfo, SerialChipKind, Status, UsbMode,
+};
+use openterface_kvm_essential_kvm::serial::{
     build_set_para_cfg, ChipInfo, SerialError, SerialSession, CH9329_BAUDRATE_HIGH,
     CH9329_BAUDRATE_LOW, CH9329_PREFERRED_BAUDRATE,
 };
-use openterface_kvm::serial::{CMD_GET_INFO, CMD_RESET};
+use openterface_kvm_essential_kvm::serial::{CMD_GET_INFO, CMD_RESET};
 
 static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 
@@ -24,7 +26,7 @@ fn serial_device(vid: u16, pid: u16, baudrate: u32) -> DeviceInfo {
         .set_vendor_product(vid, pid)
         .set_serial_path("mock://serial")
         .set_profile_id("mock")
-        .set_interface_flags(openterface_core::interface::SERIAL)
+        .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
         .set_default_baudrate(baudrate);
     device
 }
@@ -141,7 +143,7 @@ fn ch32v208_session_uses_fixed_baudrate_switches_usb_and_sends_packets() {
     assert_eq!(session.set_baudrate(115200), Ok(()));
 
     // Keyboard packet goes out verbatim with a single checksum.
-    let mut keyboard = openterface_input::KeyboardState::new();
+    let mut keyboard = openterface_kvm_essential_input::KeyboardState::new();
     keyboard.press_usage(0x04);
     let expected = keyboard.packet(0x01).expect("keyboard packet");
     session
@@ -393,8 +395,8 @@ fn ch32v208_usb_switch_skips_input_ack_frames() {
 
     // Keyboard/mouse reports are acknowledged by the device; those ACK frames
     // sit in front of the 0x97 USB-switch reply and must be skipped.
-    let keyboard = openterface_core::input::build_keyboard(0, &[], 0).unwrap();
-    let mouse = openterface_core::input::build_mouse_abs(0, 2048, 2048, 0).unwrap();
+    let keyboard = openterface_kvm_essential_core::input::build_keyboard(0, &[], 0).unwrap();
+    let mouse = openterface_kvm_essential_core::input::build_mouse_abs(0, 2048, 2048, 0).unwrap();
     session.send_packet(&keyboard).unwrap();
     session.send_packet(&mouse).unwrap();
     assert_eq!(session.usb_mode().expect("query after ACKs"), UsbMode::Host);

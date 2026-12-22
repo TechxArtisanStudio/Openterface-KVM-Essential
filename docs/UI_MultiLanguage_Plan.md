@@ -1,4 +1,4 @@
-# Openterface_Rust 界面多语言（UI i18n）方案计划
+# Openterface KVM Essential 界面多语言（UI i18n）方案计划
 
 > 目标：像 Openterface_QT 一样支持界面多语言——运行时切换语言、跟随系统语言、选择持久化，覆盖 `--preview` 全部用户可见文案，并提供中日韩/西里尔等字体回退。
 > 日期：2026-12-21　状态：Phase 0–2 完成；Phase 3 的 11 种语言目录、长文案精简、自动化测试与文档完成（13 语言全覆盖）；Windows/macOS 手动截图走查待人工
@@ -77,7 +77,7 @@
 - `crates/app/src/preview_theme.rs`、`preview_input.rs`、`preview_session.rs`、`clipboard.rs`：用户可见文案外置（错误前缀/摘要保留底层英文详情）。
 - `crates/app/src/main.rs`：`--language <auto|code>` 解析/校验/帮助与模块注册。
 - `crates/app/tests/cli.rs`：新参数帮助与用法错误用例。
-- `README.md`：语言列表、贡献翻译说明、限制；`docs/Openterface_Rust_Plan.md` 进度备注。
+- `README.md`：语言列表、贡献翻译说明、限制；`docs/Openterface-KVM-Essential_Plan.md` 进度备注。
 
 ---
 
@@ -145,7 +145,7 @@
 **代码改动**
 - [x] 补齐 `de/fr/es/it/pt/ru/ja/ko/da/sv/ro` 目录（自行重译，未复制 Qt `.ts`）；每个目录 184 个 key 与 `en.json` 完全对应，含键盘布局与串口重置等新增 key，`raw_catalog()` 已用 `include_str!` 接入全部 13 种语言。
 - [x] 长文案适配：工具栏按钮与标签采用精简译法（如俄语 `toolbar.serial` 用 `COM`、`toolbar.retry` 用 `Повторить`）；popup 固定宽度内按钮占满可用宽度、说明文字由 `label` 自动换行、长解释放在 hover tooltip；语言/布局 popup 名称使用本族语短名并由滚动区承载列表。真实窗口渲染与截断仍待双平台截图走查确认。
-- [x] `README.md` 增加完整 13 种语言列表与新增语言步骤；`docs/Openterface_Rust_Plan.md` 更新多语言 UI 状态与限制。
+- [x] `README.md` 增加完整 13 种语言列表与新增语言步骤；`docs/Openterface-KVM-Essential_Plan.md` 更新多语言 UI 状态与限制。
 
 **测试与验收**
 - [x] 全部语言目录一致性与源码 key 扫描通过（`all_embedded_catalogs_are_valid_subsets_with_matching_placeholders`、`every_catalog_is_complete_and_available` 断言 13 种语言 key 全覆盖且非空、`Language::available()` 返回全部 13 种；`source_translation_keys_exist_in_english_catalog`）。
@@ -197,17 +197,17 @@
   - 新增 `crates/app/locales/en.json`、`zh.json`（完整覆盖，含占位符）；新增 `crates/app/src/preview_fonts.rs` 系统字体回退与诊断日志。
   - `preview_settings.rs` 新增 `ui_language` 字段、sanitize 与兼容测试；`main.rs` 新增 `--language <auto|code>` 解析/校验/帮助（仅 `--preview` 有效，非法/缺值退出码 2 并列出支持代码）；`tests/cli.rs` 增加对应用例。
   - `preview.rs`：工具栏/音频与串口 popover/诊断栏/空状态/错误横幅/粘贴浮层/指针捕获提示全部本地化；工具栏新增语言按钮与语言 popup（跟随系统 + 本族语显示名列表，切换即时重绘并保存）；`session_state_text`/`error_class_text`/`pipeline_status_text`/`loopback_status_text`/`generation_text`/`localize_error`/`pointer_policy_text` 处理动态文案；`preview_theme.rs` 新增 `IconKind::Language` 地球图标。日志 `start` 行追加 `ui_language=<code>`，切换写 `ui language changed preference=... code=...`，字体报告写 `fonts loaded=[...] missing=[...] failed=[...]`。
-  - 测试：`cargo test -p openterface-app` 84 项单测（含多语言相关 29 项）+ 9 项 CLI 测试全通过，`cargo test --workspace` 全绿；`cargo clippy -p openterface-app --all-targets` 本次改动无警告；本次改动文件 `rustfmt` 干净。
+  - 测试：`cargo test -p openterface-kvm-essential-app` 84 项单测（含多语言相关 29 项）+ 9 项 CLI 测试全通过，`cargo test --workspace` 全绿；`cargo clippy -p openterface-kvm-essential-app --all-targets` 本次改动无警告；本次改动文件 `rustfmt` 干净。
   - 待办：其余 11 种语言目录、Windows/macOS 手动界面走查与长文案适配（Phase 3）。
 - 2026-12-21：完成 Phase 3 的目录补齐与自动化部分。
   - 新增 `crates/app/locales/ja.json`、`ko.json`、`de.json`、`fr.json`、`es.json`、`it.json`、`pt.json`、`ru.json`、`da.json`、`sv.json`、`ro.json`（各 184 个 key，完整覆盖 `en.json`，值非空且占位符集合一致；自行翻译，未复制 Qt `.ts`）。
   - `i18n.rs::raw_catalog()` 为全部 13 种语言增加 `include_str!` 分支；`Language::available()` 现返回全部 13 种语言，语言菜单与 `--language` 自动可选全部语言。
   - 测试：`chinese_catalog_is_complete` 扩展为 `every_catalog_is_complete_and_available`（13 种语言逐 key 完整、非空，`available() == Language::ALL`）；占位符一致性测试与源码 key 扫描继续通过。
-  - `README.md` 更新完整 13 种语言列表；`docs/Openterface_Rust_Plan.md` 更新多语言 UI 状态。
-  - 验证：`cargo test --workspace` 全绿（app 94 单测 + 10 CLI 测试）、`cargo fmt --check`、`cargo clippy -p openterface-app --all-targets` 全绿。
+  - `README.md` 更新完整 13 种语言列表；`docs/Openterface-KVM-Essential_Plan.md` 更新多语言 UI 状态。
+  - 验证：`cargo test --workspace` 全绿（app 94 单测 + 10 CLI 测试）、`cargo fmt --check`、`cargo clippy -p openterface-kvm-essential-app --all-targets` 全绿。
   - 待人工：Windows/macOS 下 13 种语言真实窗口截图走查（字体无豆腐块、长文案无截断、运行时切换与重启持久化）。
 - 2026-12-21：新增无窗口界面截图集成测试（Phase 3 自动化走查）。
-  - 新增 `crates/app/src/preview/screenshot.rs`：构造真实 `PreviewApp` 与 `SessionOrchestrator`，用系统字体回退（`preview_fonts::install`）执行真实 egui 布局/绘制，再以软件光栅器复刻 `egui_glow` 预乘 sRGB 混合输出 PNG；全程不创建窗口/GL 上下文，不触碰串口、摄像头、音频（`cfg(test)` 后端钩子，poller 分离，测试期不写用户设置）。运行：`cargo test -p openterface-app --bin openterface render_preview_ui_screenshots`（13 语言 × 6 场景 78 张）与 `render_preview_ui_state_screenshots`（en/zh/ja/de/ru × 7 状态 35 张），输出到 `<workspace>/target/ui-screenshots/{lang}_{scene}.png`（`target/` 已忽略，不入库）。
+  - 新增 `crates/app/src/preview/screenshot.rs`：构造真实 `PreviewApp` 与 `SessionOrchestrator`，用系统字体回退（`preview_fonts::install`）执行真实 egui 布局/绘制，再以软件光栅器复刻 `egui_glow` 预乘 sRGB 混合输出 PNG；全程不创建窗口/GL 上下文，不触碰串口、摄像头、音频（`cfg(test)` 后端钩子，poller 分离，测试期不写用户设置）。运行：`cargo test -p openterface-kvm-essential-app --bin openterface render_preview_ui_screenshots`（13 语言 × 6 场景 78 张）与 `render_preview_ui_state_screenshots`（en/zh/ja/de/ru × 7 状态 35 张），输出到 `<workspace>/target/ui-screenshots/{lang}_{scene}.png`（`target/` 已忽略，不入库）。
   - 状态测试经真实状态机驱动：`Discovering` 空状态、`Ready → Reconnecting(attempts 1/5) → Disconnected`（`max_reconnect_attempts` 耗尽 + Retry CTA）、多设备下拉、USB Target 切换、全屏覆盖工具栏、指针捕获胶囊；并把 `time += 1.0s` 跳过 egui `Area` 淡入（`Area` 首帧不产出几何，需先布局一帧再推进时间）后光栅化。
   - 走查发现并修复：
     1. 多设备下拉 + 长译文（ru/ja/de 等）时工具栏右侧信息溢出并覆盖左侧按钮：原可选信息块使用初始 `right_space` 阈值判断，未扣除已放置的右侧核心项和累计宽度；改为按 `ui.available_width()` 实时预算，新增 `preview_theme::two_line_info_width`/`two_line_info_button_width` 精确测量，空间不足时依次折叠/隐藏 HDMI 分辨率、串口信息或鼠标状态，并为紧凑显示器图标预留空间，保证任何语言都不重叠。

@@ -1,12 +1,12 @@
 //! Golden snapshots pinning the wire shape of `initialize` and `tools/list`.
 //!
-//! Regenerate intentionally with `UPDATE_GOLDEN=1 cargo test -p openterface-mcp --test golden`.
+//! Regenerate intentionally with `UPDATE_GOLDEN=1 cargo test -p openterface-kvm-essential-mcp --test golden`.
 
 use std::path::PathBuf;
 
-use openterface_mcp::controller::FakeController;
-use openterface_mcp::protocol::{McpServer, PROTOCOL_VERSIONS};
-use openterface_mcp::ToolConfig;
+use openterface_kvm_essential_mcp::controller::FakeController;
+use openterface_kvm_essential_mcp::protocol::{McpServer, PROTOCOL_VERSIONS};
+use openterface_kvm_essential_mcp::ToolConfig;
 use serde_json::{json, Value};
 
 fn golden_path(name: &str) -> PathBuf {

@@ -1,11 +1,11 @@
-# openterface install scriptlet
+# openterface-kvm-essential install scriptlet
 
 post_install() {
     udevadm control --reload-rules 2>/dev/null || true
     udevadm trigger 2>/dev/null || true
     cat <<'EOF'
 
-  Openterface has been installed.
+  Openterface KVM Essential has been installed.
 
   To access the KVM device without root, add your user to the
   'audio' and 'video' groups, then log out and back in:

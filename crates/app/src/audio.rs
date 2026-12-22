@@ -12,7 +12,7 @@
 use std::fs;
 use std::path::Path;
 
-use openterface_audio::{AudioError, AudioFormat, AudioLoopback, LoopbackStats};
+use openterface_kvm_essential_audio::{AudioError, AudioFormat, AudioLoopback, LoopbackStats};
 use serde::Serialize;
 
 pub const EXIT_OK: u8 = 0;
@@ -221,15 +221,15 @@ pub struct PreviewAudio {
 pub fn set_diagnostic_log_path(path: Option<&Path>) {
     #[cfg(target_os = "macos")]
     {
-        openterface_audio::set_audio_log_path(path);
+        openterface_kvm_essential_audio::set_audio_log_path(path);
     }
     #[cfg(target_os = "linux")]
     {
-        openterface_audio::set_audio_log_path(path);
+        openterface_kvm_essential_audio::set_audio_log_path(path);
     }
     #[cfg(target_os = "windows")]
     {
-        openterface_audio::set_audio_log_path(path);
+        openterface_kvm_essential_audio::set_audio_log_path(path);
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -376,7 +376,7 @@ fn audio_permission_message(error: &AudioError) -> String {
 pub fn render_text(report: &AudioReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "Openterface audio diagnostics ({})\n",
+        "Openterface KVM Essential audio diagnostics ({})\n",
         report.backend
     ));
     out.push_str(&format!("app version: {}\n", report.app_version));
@@ -528,7 +528,7 @@ pub fn render_json(report: &AudioReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openterface_audio::LoopbackStatus;
+    use openterface_kvm_essential_audio::LoopbackStatus;
 
     fn sample_report() -> AudioReport {
         let mut report = AudioReport::new();
@@ -581,7 +581,7 @@ mod tests {
     #[test]
     fn text_renderer_contains_all_sections() {
         let text = render_text(&sample_report());
-        assert!(text.contains("Openterface audio diagnostics (CoreAudio)"));
+        assert!(text.contains("Openterface KVM Essential audio diagnostics (CoreAudio)"));
         assert!(text.contains("authorization: authorized (permission requested: yes)"));
         assert!(text.contains("coreaudio devices: 1"));
         assert!(text.contains("model_uid=USB3 Digital Audio:345F:2132"));

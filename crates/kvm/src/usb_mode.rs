@@ -18,7 +18,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use openterface_core::{
+use openterface_kvm_essential_core::{
     protocol_flags, CoreError, DeviceInfo, SerialTransport, Status, UsbMode, UsbModeEndpoint,
     VideoChipKind,
 };

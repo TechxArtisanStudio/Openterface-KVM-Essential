@@ -67,9 +67,9 @@ jobs:
       - name: Smoke test packages
         run: |
           set -euo pipefail
-          DEB="$(ls dist/linux/openterface_*_amd64.deb | head -n1)"
-          RPM="$(ls dist/linux/openterface-*-1.x86_64.rpm | head -n1)"
-          APPIMAGE="$(ls dist/linux/Openterface-*-linux-x86_64.AppImage | head -n1)"
+          DEB="$(ls dist/linux/openterface-kvm-essential_*_amd64.deb | head -n1)"
+          RPM="$(ls dist/linux/openterface-kvm-essential-*-1.x86_64.rpm | head -n1)"
+          APPIMAGE="$(ls dist/linux/Openterface-KVM-Essential-*-linux-x86_64.AppImage | head -n1)"
 
           echo "== deb metadata =="
           dpkg-deb -I "$DEB"
@@ -83,13 +83,13 @@ jobs:
 
           echo "== install deb and run CLI =="
           sudo apt-get install -y "./$DEB"
-          openterface --version
-          test -f /usr/bin/openterface
-          test -f /usr/lib/udev/rules.d/99-openterface.rules
-          test -f /usr/share/applications/com.openterface.openterface.desktop
-          test -f /usr/share/metainfo/com.openterface.openterface.metainfo.xml
-          test -f /usr/share/icons/hicolor/1024x1024/apps/openterface.png
-          dpkg -L openterface
+          openterface-kvm-essential --version
+          test -f /usr/bin/openterface-kvm-essential
+          test -f /usr/lib/udev/rules.d/99-openterface-kvm-essential.rules
+          test -f /usr/share/applications/com.openterface.kvm-essential.desktop
+          test -f /usr/share/metainfo/com.openterface.kvm-essential.metainfo.xml
+          test -f /usr/share/icons/hicolor/1024x1024/apps/openterface-kvm-essential.png
+          dpkg -L openterface-kvm-essential
 
           echo "== run AppImage =="
           chmod +x "$APPIMAGE"
@@ -98,7 +98,7 @@ jobs:
       - name: Upload .deb
         uses: actions/upload-artifact@v5
         with:
-          name: Openterface-linux-amd64-deb
+          name: Openterface-KVM-Essential-linux-amd64-deb
           path: dist/linux/*.deb
           if-no-files-found: error
           retention-days: 14
@@ -106,7 +106,7 @@ jobs:
       - name: Upload .rpm
         uses: actions/upload-artifact@v5
         with:
-          name: Openterface-linux-x86_64-rpm
+          name: Openterface-KVM-Essential-linux-x86_64-rpm
           path: dist/linux/*.rpm
           if-no-files-found: error
           retention-days: 14
@@ -114,7 +114,7 @@ jobs:
       - name: Upload .AppImage
         uses: actions/upload-artifact@v5
         with:
-          name: Openterface-linux-x86_64-AppImage
+          name: Openterface-KVM-Essential-linux-x86_64-AppImage
           path: dist/linux/*.AppImage
           if-no-files-found: error
           retention-days: 14
@@ -131,7 +131,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm
           # Runtime libraries are installed up front so the extracted binary can
-          # be smoke-tested (openterface --version) in the verify step.
+          # be smoke-tested (openterface-kvm-essential --version) in the verify step.
           pacman -S --noconfirm --needed base-devel git sudo \
             mesa libxkbcommon libx11 libxcursor libxi libxrandr libxcb wayland alsa-lib
 
@@ -161,8 +161,8 @@ jobs:
           sudo -H -u builder mkdir -p "${BUILD_DIR}"
 
           # Source tarball from the current checkout (submodule sources included).
-          tar czf "${BUILD_DIR}/openterface-${VERSION}.tar.gz" \
-            --transform "s,^\.,openterface-${VERSION}," \
+          tar czf "${BUILD_DIR}/openterface-kvm-essential-${VERSION}.tar.gz" \
+            --transform "s,^\.,openterface-kvm-essential-${VERSION}," \
             --exclude='./.git' \
             --exclude='./target' \
             --exclude='./dist' \
@@ -171,8 +171,8 @@ jobs:
             .
 
           cp packaging/linux/archlinux/PKGBUILD "${BUILD_DIR}/PKGBUILD"
-          cp packaging/linux/archlinux/openterface.install "${BUILD_DIR}/openterface.install"
-          cp packaging/linux/openterface-udev.rules "${BUILD_DIR}/openterface-udev.rules"
+          cp packaging/linux/archlinux/openterface-kvm-essential.install "${BUILD_DIR}/openterface-kvm-essential.install"
+          cp packaging/linux/openterface-kvm-essential-udev.rules "${BUILD_DIR}/openterface-kvm-essential-udev.rules"
           sed -i "s/@VERSION@/${VERSION}/g" "${BUILD_DIR}/PKGBUILD"
           chown -R builder:builder "${BUILD_DIR}"
           ls -lh "${BUILD_DIR}"
@@ -202,15 +202,15 @@ jobs:
           pacman -Qip "$pkg"
           pacman -Qlp "$pkg"
           # The archive is a tar (with .zst members); use bsdtar from libarchive.
-          bsdtar -tf "$pkg" | grep -E 'usr/bin/openterface|usr/lib/udev/rules.d/99-openterface.rules|usr/share/applications/com.openterface.openterface.desktop|usr/share/metainfo/com.openterface.openterface.metainfo.xml'
+          bsdtar -tf "$pkg" | grep -E 'usr/bin/openterface-kvm-essential|usr/lib/udev/rules.d/99-openterface-kvm-essential.rules|usr/share/applications/com.openterface.kvm-essential.desktop|usr/share/metainfo/com.openterface.kvm-essential.metainfo.xml'
           mkdir -p /tmp/archpkg-root
           bsdtar -xf "$pkg" -C /tmp/archpkg-root
-          /tmp/archpkg-root/usr/bin/openterface --version
+          /tmp/archpkg-root/usr/bin/openterface-kvm-essential --version
 
       - name: Upload Arch Linux package
         uses: actions/upload-artifact@v5
         with:
-          name: Openterface-linux-x86_64-arch-pkg
+          name: Openterface-KVM-Essential-linux-x86_64-arch-pkg
           path: /home/builder/archpkg/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: 14

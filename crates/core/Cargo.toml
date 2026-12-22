@@ -1,5 +1,5 @@
 [package]
-name = "openterface-core"
+name = "openterface-kvm-essential-core"
 description = "Safe wrappers, backend bridging and device helpers for Openterface_Core"
 version.workspace = true
 edition.workspace = true
@@ -8,7 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-openterface-core-sys.workspace = true
+openterface-kvm-essential-core-sys.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

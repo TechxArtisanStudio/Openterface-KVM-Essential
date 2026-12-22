@@ -11,7 +11,7 @@
 //! point: replace [`PhysicalKey::hid_usage`] with a per-layout table while
 //! keeping every caller in this crate unchanged.
 
-use openterface_core::input::modifiers;
+use openterface_kvm_essential_core::input::modifiers;
 
 macro_rules! physical_keys {
     ($( $variant:ident => $label:literal, $usage:expr );* $(;)?) => {
@@ -325,7 +325,7 @@ mod tests {
             assert_eq!(hid_usage(key), Some(expected), "{}", key.label());
             // Rust table and Core C lookup must stay byte-identical.
             assert_eq!(
-                openterface_core::input::hid_code_from_name(name),
+                openterface_kvm_essential_core::input::hid_code_from_name(name),
                 Some(expected),
                 "Core lookup for {name}"
             );

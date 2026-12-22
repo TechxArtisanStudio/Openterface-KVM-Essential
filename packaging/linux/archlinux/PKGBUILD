@@ -1,10 +1,10 @@
 # Maintainer: TechxArtisan <info@techxartisan.com>
-pkgname=openterface
+pkgname=openterface-kvm-essential
 pkgver=@VERSION@
 pkgrel=1
-pkgdesc="Lightweight cross-platform KVM host application for Openterface devices"
+pkgdesc="Openterface KVM Essential - lightweight cross-platform KVM host application"
 arch=('x86_64' 'aarch64')
-url="https://github.com/TechxArtisanStudio/Openterface_Rust"
+url="https://github.com/TechxArtisanStudio/Openterface-KVM-Essential"
 license=('MIT')
 depends=(
     'glibc'
@@ -30,7 +30,7 @@ makedepends=(
 )
 source=(
     "${pkgname}-${pkgver}.tar.gz"
-    "openterface-udev.rules"
+    "openterface-kvm-essential-udev.rules"
 )
 sha256sums=(
     'SKIP'
@@ -45,27 +45,28 @@ options=('!lto')
 
 build() {
     cd "${pkgname}-${pkgver}"
-    cargo build --release --locked -p openterface-app
+    cargo build --release --locked -p openterface-kvm-essential-app
 }
 
 package() {
     cd "${pkgname}-${pkgver}"
 
-    install -Dm755 target/release/openterface "${pkgdir}/usr/bin/openterface"
+    install -Dm755 target/release/openterface-kvm-essential \
+        "${pkgdir}/usr/bin/openterface-kvm-essential"
 
-    install -Dm644 packaging/linux/com.openterface.openterface.desktop \
-        "${pkgdir}/usr/share/applications/com.openterface.openterface.desktop"
+    install -Dm644 packaging/linux/com.openterface.kvm-essential.desktop \
+        "${pkgdir}/usr/share/applications/com.openterface.kvm-essential.desktop"
 
     install -Dm644 crates/app/assets/AppIcon.png \
-        "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/openterface.png"
+        "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/openterface-kvm-essential.png"
 
     mkdir -p "${pkgdir}/usr/share/metainfo"
     sed -e "s/@VERSION@/${pkgver}/g" -e "s/@DATE@/$(date -u +%F)/g" \
-        packaging/linux/com.openterface.openterface.metainfo.xml.in \
-        > "${pkgdir}/usr/share/metainfo/com.openterface.openterface.metainfo.xml"
+        packaging/linux/com.openterface.kvm-essential.metainfo.xml.in \
+        > "${pkgdir}/usr/share/metainfo/com.openterface.kvm-essential.metainfo.xml"
 
-    install -Dm644 "${srcdir}/openterface-udev.rules" \
-        "${pkgdir}/usr/lib/udev/rules.d/99-openterface.rules"
+    install -Dm644 "${srcdir}/openterface-kvm-essential-udev.rules" \
+        "${pkgdir}/usr/lib/udev/rules.d/99-openterface-kvm-essential.rules"
 
-    install -Dm644 README.md "${pkgdir}/usr/share/doc/openterface/README.md"
+    install -Dm644 README.md "${pkgdir}/usr/share/doc/openterface-kvm-essential/README.md"
 }

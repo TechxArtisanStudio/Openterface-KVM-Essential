@@ -1,10 +1,10 @@
 //! Keyboard state machine producing complete CH9329 keyboard packets.
 
-use openterface_core::input::{
+use openterface_kvm_essential_core::input::{
     build_keyboard, hid_code_from_char, hid_code_from_name, keyboard_flags, modifiers,
     PKT_KEYBOARD_SIZE,
 };
-use openterface_core::CoreResult;
+use openterface_kvm_essential_core::CoreResult;
 
 /// Maximum simultaneous non-modifier HID usages in a boot keyboard report.
 pub const MAX_PRESSED_KEYS: usize = 6;
@@ -159,7 +159,7 @@ impl KeyboardState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openterface_core::input::checksum;
+    use openterface_kvm_essential_core::input::checksum;
 
     #[test]
     fn press_and_release_char_produces_golden_packet() {

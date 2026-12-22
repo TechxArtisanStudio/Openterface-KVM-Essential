@@ -20,10 +20,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use openterface_core::{UsbMode, VideoInputStatus};
-use openterface_input::{KeyChord, MouseButton, PasteProgress, PhysicalKey};
-use openterface_kvm::{SessionOrchestrator, SessionState, Subsystem};
-use openterface_video::{Frame, PipelineStatus};
+use openterface_kvm_essential_core::{UsbMode, VideoInputStatus};
+use openterface_kvm_essential_input::{KeyChord, MouseButton, PasteProgress, PhysicalKey};
+use openterface_kvm_essential_kvm::{SessionOrchestrator, SessionState, Subsystem};
+use openterface_kvm_essential_video::{Frame, PipelineStatus};
 use serde::Serialize;
 
 use crate::preview_input::{HostInput, InjectedText};
@@ -421,7 +421,7 @@ impl KvmHost {
     }
 }
 
-fn packet_bytes(packets: &[openterface_input::InputPacket]) -> Vec<u8> {
+fn packet_bytes(packets: &[openterface_kvm_essential_input::InputPacket]) -> Vec<u8> {
     packets
         .iter()
         .flat_map(|packet| packet.as_bytes().iter().copied())

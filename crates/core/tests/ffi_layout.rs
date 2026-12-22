@@ -2,12 +2,12 @@
 
 use std::mem::size_of;
 
-use openterface_core::chip::ChipRegisters;
-use openterface_core::device::{
+use openterface_kvm_essential_core::chip::ChipRegisters;
+use openterface_kvm_essential_core::device::{
     capability, find_profile_by_id, interface, match_profile, protocol_flags, DeviceFamily,
 };
-use openterface_core::sys;
-use openterface_core::{
+use openterface_kvm_essential_core::sys;
+use openterface_kvm_essential_core::{
     core_native_version, core_version, core_version_string, DeviceInfo, SerialChipKind,
     VideoChipKind,
 };

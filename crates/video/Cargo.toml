@@ -1,5 +1,5 @@
 [package]
-name = "openterface-video"
+name = "openterface-kvm-essential-video"
 description = "Video format negotiation, frame pipeline and source abstraction"
 version.workspace = true
 edition.workspace = true

@@ -1,9 +1,9 @@
-# Ubuntu 22.04 packaging environment for Openterface Linux packages.
+# Ubuntu 22.04 packaging environment for Openterface KVM Essential Linux packages.
 #
 # Mirrors .github/workflows/package-linux.yml (build-shared):
 #   docker build -f packaging/docker/Dockerfile.ubuntu \
-#     --build-arg HOST_UID=$(id -u) -t openterface-pkg-ubuntu:22.04 packaging/docker
-#   docker run --rm --user $(id -u):$(id -g) ... openterface-pkg-ubuntu:22.04
+#     --build-arg HOST_UID=$(id -u) -t openterface-kvm-essential-pkg-ubuntu:22.04 packaging/docker
+#   docker run --rm --user $(id -u):$(id -g) ... openterface-kvm-essential-pkg-ubuntu:22.04
 # Usually invoked through packaging/docker/build-in-docker.sh.
 FROM ubuntu:22.04
 
@@ -48,7 +48,7 @@ RUN if getent passwd "${HOST_UID}" >/dev/null; then \
 ENV HOME=/home/builder \
     CARGO_HOME=/home/builder/.cargo \
     CARGO_TARGET_DIR=/build/target \
-    OPENTERFACE_DIST_DIR=/out
+    OPENTERFACE_KVM_ESSENTIAL_DIST_DIR=/out
 
 USER builder
 WORKDIR /src

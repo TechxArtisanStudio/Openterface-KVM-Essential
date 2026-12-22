@@ -1,9 +1,9 @@
-# Openterface_Rust 截图与 MCP 服务方案计划
+# Openterface KVM Essential 截图与 MCP 服务方案计划
 
 > 目标：为目标机画面增加完整的**截图**能力（核心 API / GUI 按钮与快捷键 / CLI / 设置与日志），并实现 **MCP 服务**，让 Claude Code、Claude Desktop、Cursor 等任意 MCP 客户端通过 **stdio 或 HTTP** 对 target 执行「截图 → 观察 → 移动/点击鼠标、输入文字/快捷键 → 再截图」的闭环操作。
 > 日期：2026-12-22　状态：待评审（仅方案，尚未开始编码）
 > 参考实现：`../Openterface_QT/server/mcp/`（MCP 工具与传输）、`../Openterface_QT/docs/mcp_client_configuration.md`、`../Openterface_QT/host/cameramanager.cpp`（截图保存）、`../Openterface_QT/ui/initializer/mainwindowinitializer.cpp`（`Ctrl+Shift+S`）
-> 相关文档：[总体计划](./Openterface_Rust_Plan.md)、[多键盘布局计划](./Keyboard_Layout_Plan.md)（`keyboard_type_text` 的布局/粘贴引擎直接复用）、[UI 多语言计划](./UI_MultiLanguage_Plan.md)（新增工具栏文案需补齐 13 种语言）
+> 相关文档：[总体计划](./Openterface-KVM-Essential_Plan.md)、[多键盘布局计划](./Keyboard_Layout_Plan.md)（`keyboard_type_text` 的布局/粘贴引擎直接复用）、[UI 多语言计划](./UI_MultiLanguage_Plan.md)（新增工具栏文案需补齐 13 种语言）
 
 ---
 
@@ -20,13 +20,13 @@
 | 会话 | `SessionOrchestrator<SessionBackend>` 状态机 + 统一热插拔；`PreviewBackend` 实现串口/控制/视频/音频打开与重连（依赖 GUI 线程 tick）；**没有** headless 会话模式与本地服务 | `crates/kvm/src/orchestrator.rs`；`crates/app/src/preview_session.rs` |
 | 依赖 | `image 0.25`（features `png`，已在 macOS/Windows/Linux 目标引入）与 `png`/`zune-jpeg` 已在 `Cargo.lock`；workspace 已有 `serde`/`serde_json`；无 tokio/axum/rmcp 直接依赖 | `Cargo.toml`、`crates/app/Cargo.toml`、`Cargo.lock` |
 
-总计划当前把「MCP/本地服务、AI 聊天、录制/截图」列为非目标（`docs/Openterface_Rust_Plan.md` §1.3），本方案立项后需把「截图 + MCP 服务」移出非目标。
+总计划当前把「MCP/本地服务、AI 聊天、录制/截图」列为非目标（`docs/Openterface-KVM-Essential_Plan.md` §1.3），本方案立项后需把「截图 + MCP 服务」移出非目标。
 
 ### 1.2 Openterface_QT 参考模型
 
 - **MCP 结构**（`server/mcp/`，约 5400 行 C++）：
-  - `mcpServer`：JSON-RPC 2.0 分发 `initialize`、`notifications/initialized`、`tools/list`、`tools/call`、`ping`；协议版本 `2024-11-05`，server name `openterface-kvm`。
-  - `mcpSseTransport`：HTTP SSE `GET /sse` + `POST /messages`，默认端口 8080，15 s keepalive，会话 30 min 超时，最多 16 会话；另有 stdio（`--mcp-stdio`，stdin/stdout 逐行 JSON）与 Windows 命名管道（`openterface-mcp`）。
+  - `mcpServer`：JSON-RPC 2.0 分发 `initialize`、`notifications/initialized`、`tools/list`、`tools/call`、`ping`；协议版本 `2024-11-05`，server name `openterface-kvm-essential-kvm`。
+  - `mcpSseTransport`：HTTP SSE `GET /sse` + `POST /messages`，默认端口 8080，15 s keepalive，会话 30 min 超时，最多 16 会话；另有 stdio（`--mcp-stdio`，stdin/stdout 逐行 JSON）与 Windows 命名管道（`openterface-kvm-essential-mcp`）。
   - `mcpToolHandler`：25 个工具——鼠标 `mouse_move_absolute/click/move_relative/scroll`；键盘 `keyboard_press_key/type_text/send_keys/function_key/ctrl_alt_del/set_layout`；截图 `capture_screen/capture_last_image`；脚本 `execute_script/validate_script`；`system_status`、`usb_switch`；OCR/CV 类 `screen_to_markdown/detect_cursor/screen_diff/navigate_to_menu_item/run_command_and_wait`；固件/KeyMod 类 `firmware_check/update/keymod_scan/flash`。
   - 鼠标工具坐标用 **0–4096 归一化**（`MCP_x = pixel_x / screen_width * 4096`）；`keyboard_press_key` 接受 Qt key code/键名 + Qt 修饰位掩码整数；`keyboard_send_keys` 走 AutoHotkey 风格脚本引擎。
 - **截图**：
@@ -40,7 +40,7 @@
 - **MCP 规范**：主流客户端在 `initialize` 协商 `protocolVersion`（`2024-11-05` / `2025-03-26` / `2025-06-18`），只声明 `tools` 能力即可；`tools/call` 结果的 `content` 支持 `text` 与 `image`（`{type:"image", data:<base64>, mimeType}`）。HTTP 传输现行标准是 Streamable HTTP（`POST/GET /mcp`，可选 `Mcp-Session-Id`，`Accept` 协商 JSON 或 SSE），旧版 SSE（`/sse` + `/messages`）仍有旧配置在使用。
 - **stdio 约束**：一行一个 JSON；**stdout 只能输出协议帧**，日志/进度必须走 stderr 或 `--log`；Windows 的 `hide_own_console_for_gui()`/`FreeConsole` 会破坏 stdio，`--mcp-stdio` 模式禁止隐藏控制台。
 - **帧共享冲突（必须先解决）**：`LatestFrameSlot::take()` 后槽为空，GUI 消费与截图/MCP 抓图会互相抢帧（截图把帧拿走 → GUI 卡一帧；GUI 拿走 → 截图只能等下一帧或超时）。需要把槽改为「保留最新帧 + 按 `Arc` 共享 + 支持等待更新帧」。
-- **编码依赖**：PNG 与 JPEG 编码都能用已锁定的 `image 0.25` 完成（`png` 已在用；`jpeg` 特性只引入锁文件已有的 `zune-jpeg`，JPEG 编码器在 `image` 内建），无需新增大 crate。BGRA/RGB24→RGBA 的逻辑下沉到 `openterface-video::convert` 统一复用。
+- **编码依赖**：PNG 与 JPEG 编码都能用已锁定的 `image 0.25` 完成（`png` 已在用；`jpeg` 特性只引入锁文件已有的 `zune-jpeg`，JPEG 编码器在 `image` 内建），无需新增大 crate。BGRA/RGB24→RGBA 的逻辑下沉到 `openterface-kvm-essential-video::convert` 统一复用。
 - **不引入异步运行时**：不引入 tokio/axum/rmcp/reqwest；MCP 协议核心为纯同步函数，HTTP/SSE 用 `std::net::TcpListener` + 有界线程，便于单测并减少构建/网络拉取成本。
 
 ---
@@ -68,17 +68,17 @@
 
 | 编号 | 决策 | 说明 |
 |---|---|---|
-| S1 | **截图编码放在 `openterface-video::snapshot`** | 新增 `SnapshotRequest { region, format(png/jpeg), quality, max_width }`、`Snapshot { bytes, mime, width, height, source_width, source_height, sequence, age_ms }`、`encode_snapshot(&Frame, &SnapshotRequest)`。RGBA 归一化/裁剪/缩放/编码均在此；app 只负责保存目录、UI、CLI。`frame_to_rgba` 从 `preview.rs` 的 `expand_bgra/expand_rgb24` 下沉合并。 |
+| S1 | **截图编码放在 `openterface-kvm-essential-video::snapshot`** | 新增 `SnapshotRequest { region, format(png/jpeg), quality, max_width }`、`Snapshot { bytes, mime, width, height, source_width, source_height, sequence, age_ms }`、`encode_snapshot(&Frame, &SnapshotRequest)`。RGBA 归一化/裁剪/缩放/编码均在此；app 只负责保存目录、UI、CLI。`frame_to_rgba` 从 `preview.rs` 的 `expand_bgra/expand_rgb24` 下沉合并。 |
 | S2 | **`SharedFrameSlot` 改为 `Arc<Frame>` 保留最新帧** | 内部 `Option<Arc<Frame>>`：`publish` 每帧只做一次 `Arc::new`（零像素拷贝）；新增 `latest_arc()` 与 `wait_newer(after_seq, timeout)`（`Condvar` 通知，返回 `Arc<Frame>`）。保留 `take()/latest()/take_timeout()` 兼容签名（返回 owned clone，旧测试不变）。GUI `consume_latest_frame` 改为 `wait_newer(last_sequence, …)` / `latest_arc()`，**不再消费槽** → GUI、截图、MCP 可同时读同一帧。掉帧统计按 sequence 观察，更新 slot 单测断言。 |
 | S3 | **截图输出与保存策略** | GUI/CLI 文件默认 PNG（文本/BIOS 无损）保存到 `<Pictures>/Openterface/openterface_<YYYYMMDD-HHMMSS-mmm>.png`；MCP `capture_screen` 默认返回 JPEG（q=85，体积/视觉 token 友好），`format:"png"` 可选；`max_width` 只缩小返回图，不改变坐标空间（metadata 带 `scale` 与原始 `video_width/video_height`）。目录优先级：CLI `--output` > 设置 `screenshot_dir` > 系统 Pictures 目录（macOS `$HOME/Pictures`；Windows `%USERPROFILE%\Pictures`；Linux `XDG_PICTURES_DIR`，否则 `$HOME/Pictures`，再回退当前目录）。写同目录临时文件后 `rename` 原子落盘；文件名冲突追加 `-1`、`-2`。记录「最近截图路径」供 `capture_last_image` 与 MCP `system_status` 使用（写 `last_screenshot.json` 或内存 + 扫描目录）。 |
 | S4 | **截图触发入口** | GUI 工具栏新增快照图标按钮 + `Ctrl+Shift+S`（macOS 展示 `⌘⇧S`，与 Qt 一致；不与现有 `F9/F10/F11/Esc` 冲突），保存成功显示 toast 并在全屏模式下也生效；失败走错误横幅。CLI 新增 `--screenshot` 诊断模式（退出码沿用 `--video` 约定：0 成功 / 2 用法 / 3 权限 / 4 无设备 / 5 超时）。MCP `capture_screen` 默认只返回图像（不落盘），`save:true` 时额外写入截图目录并在 metadata 返回路径。 |
-| S5 | **MCP 协议子集** | JSON-RPC 2.0：`initialize`（协议版本协商：客户端请求版本在白名单内则回显，否则返回最新支持 `2025-03-26`；`capabilities:{tools:{}}`、`serverInfo:{name:"openterface-kvm", version}`）、`notifications/initialized`（无响应）、`ping`、`tools/list`（`{tools:[{name, description, inputSchema}]}`，静态 schema）、`tools/call`（`{content:[...], isError}`）。错误码：`-32700` 解析错误、`-32600` 非法请求、`-32601` 未知方法、`-32602` 参数错误、`-32603` 内部/后端错误；未知 notification 静默忽略；不支持 batch（按规范 2025-06-18 移除）→ 返回 `-32600`。参数手工校验 `serde_json::Value`，错误信息指明字段名。 |
+| S5 | **MCP 协议子集** | JSON-RPC 2.0：`initialize`（协议版本协商：客户端请求版本在白名单内则回显，否则返回最新支持 `2025-03-26`；`capabilities:{tools:{}}`、`serverInfo:{name:"openterface-kvm-essential-kvm", version}`）、`notifications/initialized`（无响应）、`ping`、`tools/list`（`{tools:[{name, description, inputSchema}]}`，静态 schema）、`tools/call`（`{content:[...], isError}`）。错误码：`-32700` 解析错误、`-32600` 非法请求、`-32601` 未知方法、`-32602` 参数错误、`-32603` 内部/后端错误；未知 notification 静默忽略；不支持 batch（按规范 2025-06-18 移除）→ 返回 `-32600`。参数手工校验 `serde_json::Value`，错误信息指明字段名。 |
 | S6 | **传输与部署模式** | ① **headless stdio**：`openterface --mcp-stdio`（客户端拉起子进程，占设备，适合本机单客户端）；② **headless HTTP**：`openterface --mcp-http [--mcp-bind 127.0.0.1:8080] [--mcp-token <t>]`（常驻、多客户端共享，工具调用全局串行）；③ **GUI 内嵌 HTTP**：`openterface --preview --mcp-http …`（复用窗口的活动会话，MCP 操作在界面上实时可见；这是 GUI 与 MCP 同时使用的推荐方式）。HTTP 实现 Streamable HTTP：`POST /mcp`（JSON 响应；`Accept: text/event-stream` 时 SSE 单事件响应）、`GET /mcp`（SSE 流 + 15 s keepalive）、`DELETE /mcp`（结束会话），可选 `Mcp-Session-Id`；Phase 5 增加旧版 SSE 兼容路由 `GET /sse` + `POST /messages?sessionId=`。限制：≤16 会话、请求体 ≤4 MiB、请求头 ≤16 KiB、单请求读写超时 30 s、固定路径。**默认只绑定 `127.0.0.1`；绑定非回环地址必须同时提供 `--mcp-token`**（校验 `Authorization: Bearer <t>` 或 `X-Openterface-Token`，常量时间比较），否则启动失败。 |
-| S7 | **会话宿主抽离与单线程所有权** | 把 `PreviewBackend` + 发现轮询 + orchestrator tick + `HostInput` 驱动从 `preview.rs` 抽成与 egui 无关的 `KvmHost`（app 内模块），GUI 与 headless 共用。`openterface-mcp` 定义 `KvmController` trait（`status`、`screenshot`、`mouse_*`、`keyboard_*` 等），由 app 实现。**GUI 宿主**：MCP 线程把 `HostCommand` 经 mpsc 投递到 GUI，`update()` 开头集中 drain 执行并用 oneshot 回执（串口/输入只由 owner 线程接触）；**headless 宿主**：专用会话线程 60 Hz tick + drain 命令队列。会话未 Ready 时工具调用可等 `wait_ready_ms`（默认 5000，0=立即返回错误），超时返回结构化错误 `{code:"not_ready", state, error}`。 |
-| S8 | **输入命令层（`openterface-input::command`）** | 新增与 egui 无关的直控 API：键名/组合键解析（`KeyChord`，如 `"ctrl+shift+s"`、`"alt+F4"`、`"Enter"`、`"F5"`）、鼠标绝对坐标直接 0..4096（不经过 `Viewport`）、按钮、滚轮、相对位移、`release_all`；文本输入 `type_text` 复用 `PasteJob::with_layout`（布局 Shift/AltGr/死键步骤）。`HostInput` 暴露 `inject_*` 方法，复用同一 `InputRouter` 与 `emit` 写串口路径，保持 6 键上限、自动修饰追踪、失焦/断开全释放语义。 |
+| S7 | **会话宿主抽离与单线程所有权** | 把 `PreviewBackend` + 发现轮询 + orchestrator tick + `HostInput` 驱动从 `preview.rs` 抽成与 egui 无关的 `KvmHost`（app 内模块），GUI 与 headless 共用。`openterface-kvm-essential-mcp` 定义 `KvmController` trait（`status`、`screenshot`、`mouse_*`、`keyboard_*` 等），由 app 实现。**GUI 宿主**：MCP 线程把 `HostCommand` 经 mpsc 投递到 GUI，`update()` 开头集中 drain 执行并用 oneshot 回执（串口/输入只由 owner 线程接触）；**headless 宿主**：专用会话线程 60 Hz tick + drain 命令队列。会话未 Ready 时工具调用可等 `wait_ready_ms`（默认 5000，0=立即返回错误），超时返回结构化错误 `{code:"not_ready", state, error}`。 |
+| S8 | **输入命令层（`openterface-kvm-essential-input::command`）** | 新增与 egui 无关的直控 API：键名/组合键解析（`KeyChord`，如 `"ctrl+shift+s"`、`"alt+F4"`、`"Enter"`、`"F5"`）、鼠标绝对坐标直接 0..4096（不经过 `Viewport`）、按钮、滚轮、相对位移、`release_all`；文本输入 `type_text` 复用 `PasteJob::with_layout`（布局 Shift/AltGr/死键步骤）。`HostInput` 暴露 `inject_*` 方法，复用同一 `InputRouter` 与 `emit` 写串口路径，保持 6 键上限、自动修饰追踪、失焦/断开全释放语义。 |
 | S9 | **坐标与返回格式** | 鼠标工具默认 `space:"pixels"`：`x/y` 为当前视频**原始像素**（与 `capture_screen` metadata 的 `video_width/video_height` 一致），越界钳制并在结果回显实际落点；`space:"normalized"` 时用 0–4096（兼容 Qt 工具与旧提示词）。每个工具固定返回一个 `text` content（JSON 字符串：`ok`、实际动作、耗时、必要元数据）；`capture_screen` 额外带一个 `image` content；工具级失败返回 `isError:true` + 文本错误（参数错误走 JSON-RPC `-32602`）。 |
 | S10 | **安全、并发与审计** | 工具调用全局互斥串行；单调用超时默认 10 s，`keyboard_type_text` 为 `max(10s, len × 30 ms + 5 s)`；`keyboard_key_down` 悬空的按键 5 s 无后续调用/连接关闭/会话退出时自动 `release_all`；`--mcp-tools <a,b>` 白名单裁剪暴露工具；`usb_switch` 等危险工具默认不暴露（`--mcp-enable-usb-tools` 才注册）；`--log` 写审计行 `mcp tool=<name> ok=<bool> ms=<n>`（不写图像/文本内容）。 |
-| S11 | **依赖策略** | 新 crate `openterface-mcp` 仅依赖 `serde`/`serde_json`（base64 编解码 ~30 行自实现，避免新增 crate）；HTTP/SSE 纯 std；`openterface-video` 增 `image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }`（锁文件已有 `png` 与 `zune-jpeg`，无需新拉包）；不引入 tokio/rmcp。 |
+| S11 | **依赖策略** | 新 crate `openterface-kvm-essential-mcp` 仅依赖 `serde`/`serde_json`（base64 编解码 ~30 行自实现，避免新增 crate）；HTTP/SSE 纯 std；`openterface-kvm-essential-video` 增 `image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }`（锁文件已有 `png` 与 `zune-jpeg`，无需新拉包）；不引入 tokio/rmcp。 |
 
 ---
 
@@ -125,7 +125,7 @@
 ### 4.1 新增
 
 - `crates/video/src/snapshot.rs`：`SnapshotRequest`/`Snapshot`/`SnapshotError`/`encode_snapshot`、区域裁剪、缩放、PNG/JPEG 编码。
-- `crates/mcp/`（新 crate `openterface-mcp`）：`Cargo.toml`；`src/lib.rs`；`src/jsonrpc.rs`（请求/响应/错误/单行 framing、base64）；`src/protocol.rs`（initialize/ping/tools 分发与版本协商）；`src/tools.rs`（工具 schema 表 + 参数解析/校验）；`src/controller.rs`（`KvmController` trait、`ToolError`、结果辅助）；`src/transport.rs`（`Transport` trait + 有界通道）；`src/transport/stdio.rs`；`src/transport/http.rs`（Streamable HTTP/SSE + token 鉴权）。
+- `crates/mcp/`（新 crate `openterface-kvm-essential-mcp`）：`Cargo.toml`；`src/lib.rs`；`src/jsonrpc.rs`（请求/响应/错误/单行 framing、base64）；`src/protocol.rs`（initialize/ping/tools 分发与版本协商）；`src/tools.rs`（工具 schema 表 + 参数解析/校验）；`src/controller.rs`（`KvmController` trait、`ToolError`、结果辅助）；`src/transport.rs`（`Transport` trait + 有界通道）；`src/transport/stdio.rs`；`src/transport/http.rs`（Streamable HTTP/SSE + token 鉴权）。
 - `crates/input/src/command.rs`：`KeyChord`/键名解析、`NamedKey` 表、`InputCommand`、布局感知的组合键/文本计划（或扩展 `router.rs` + `paste.rs`）。
 - `crates/app/src/snapshots.rs`：截图目录解析（3 平台）、文件名生成、原子写入、最近截图记录、JPEG/PNG 选择（避免与测试模块 `preview::screenshot` 混淆）。
 - `crates/app/src/screenshot_mode.rs`：`--screenshot` 一次性诊断模式（复用 `video::prepare_preview` + `CapturePipeline`）。
@@ -146,7 +146,7 @@
 - `crates/app/src/main.rs`：`--screenshot`、`--mcp-stdio`、`--mcp-http`、`--mcp-bind`、`--mcp-token`、`--mcp-tools`、`--mcp-enable-usb-tools`、`--output`/`--format`/`--quality`/`--region`/`--max-width` 等参数解析、互斥校验、HELP；stdio 模式禁用 `hide_own_console_for_gui`。
 - `crates/app/locales/*.json`（13 种）：新增截图按钮/快捷键/成功 toast/失败/目录错误/MCP 状态等 key（i18n 测试要求 13 目录完整覆盖）。
 - `Cargo.toml`、`crates/app/Cargo.toml`：workspace 加入 `crates/mcp`、依赖声明。
-- `docs/Openterface_Rust_Plan.md`（非目标与范围更新）、`README.md`、`docs/platform-notes.md`（实现与真机记录）。
+- `docs/Openterface-KVM-Essential_Plan.md`（非目标与范围更新）、`README.md`、`docs/platform-notes.md`（实现与真机记录）。
 
 ---
 
@@ -209,7 +209,7 @@
 ### Phase 6 — 文档、客户端配置与真机验收（跨平台）
 
 - `docs/mcp_client_configuration.md`（stdio / Streamable HTTP / 旧 SSE 三种配置、Claude Code `claude mcp add`、Claude Desktop/Cursor/Windsurf/Cline/Continue JSON 片段、Python/TS SDK 示例、工具表、坐标约定、workflow 示例、排障）。
-- README 增加截图与 MCP 章节与 CLI 示例；`docs/Openterface_Rust_Plan.md` 更新范围与非目标；`docs/platform-notes.md` 记录真机结论。
+- README 增加截图与 MCP 章节与 CLI 示例；`docs/Openterface-KVM-Essential_Plan.md` 更新范围与非目标；`docs/platform-notes.md` 记录真机结论。
 - 真机矩阵：
   - 设备：KVM-GO（MS2130S + CH32V208，115200）、Mini-KVM（MS2109 + CH9329，9600/115200）。
   - 平台：macOS（主）、Windows、Linux。

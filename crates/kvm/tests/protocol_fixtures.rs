@@ -6,16 +6,18 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use openterface_core::mock::{MockHidBackend, MockSerialBackend};
-use openterface_core::protocol::{
+use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+use openterface_kvm_essential_core::protocol::{
     build_usb_switch_packet, parse_ch9329_packet, usb_switch_request,
 };
-use openterface_core::stream::StreamParser;
-use openterface_core::{
+use openterface_kvm_essential_core::stream::StreamParser;
+use openterface_kvm_essential_core::{
     register_backends, CoreError, DeviceInfo, SerialTransport, Status, UsbMode,
 };
-use openterface_kvm::serial::{build_set_para_cfg, ChipInfo, SerialError, SerialSession};
-use openterface_kvm::serial::{CMD_GET_INFO, CMD_GET_PARA_CFG, CMD_RESET};
+use openterface_kvm_essential_kvm::serial::{
+    build_set_para_cfg, ChipInfo, SerialError, SerialSession,
+};
+use openterface_kvm_essential_kvm::serial::{CMD_GET_INFO, CMD_GET_PARA_CFG, CMD_RESET};
 use serde_json::Value;
 
 static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
@@ -58,7 +60,7 @@ fn serial_device(vid: u16, pid: u16, baudrate: u32) -> DeviceInfo {
         .set_vendor_product(vid, pid)
         .set_serial_path("mock://serial")
         .set_profile_id("mock")
-        .set_interface_flags(openterface_core::interface::SERIAL)
+        .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
         .set_default_baudrate(baudrate);
     device
 }
@@ -153,7 +155,8 @@ fn protocol_response_fixtures_parse_with_core() {
             let error =
                 parse_ch9329_packet(packet).expect_err("strict parser rejects bad checksum");
             assert_eq!(error, CoreError::Status(Status::Io));
-            let (parsed, status) = openterface_core::protocol::parse_ch9329_packet_lenient(packet);
+            let (parsed, status) =
+                openterface_kvm_essential_core::protocol::parse_ch9329_packet_lenient(packet);
             assert!(!parsed.valid);
             assert_eq!(status, Status::Io);
             assert_eq!(parsed.data[2], 0x04);

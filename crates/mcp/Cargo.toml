@@ -1,5 +1,5 @@
 [package]
-name = "openterface-mcp"
+name = "openterface-kvm-essential-mcp"
 description = "MCP protocol core: JSON-RPC 2.0 subset, tool schema and stdio transport"
 version.workspace = true
 edition.workspace = true

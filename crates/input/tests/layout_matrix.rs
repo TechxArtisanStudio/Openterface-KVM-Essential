@@ -14,8 +14,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
-use openterface_core::input::modifiers;
-use openterface_input::{HostModifiers, KeyboardLayout, LayoutCatalog, ResolvedStep};
+use openterface_kvm_essential_core::input::modifiers;
+use openterface_kvm_essential_input::{HostModifiers, KeyboardLayout, LayoutCatalog, ResolvedStep};
 
 const LAYOUT_IDS: [&str; 14] = [
     "azerty_be",
