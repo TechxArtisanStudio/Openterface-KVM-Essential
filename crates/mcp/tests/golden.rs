@@ -28,6 +28,9 @@ fn check_golden(name: &str, actual: &Value) {
     }
     let expected = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("missing golden {}: {error}", path.display()));
+    // Windows checkouts may convert the checked-in fixtures to CRLF while the
+    // server always emits LF-delimited JSON; normalize before comparing.
+    let expected = expected.replace("\r\n", "\n");
     assert_eq!(
         text, expected,
         "golden mismatch for {name}: review the diff and rerun with UPDATE_GOLDEN=1"
