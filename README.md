@@ -109,6 +109,8 @@ xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 cargo run -p openterface-kvm-essential-a
 - `build-shared`（ubuntu-22.04，x86_64）：fmt/clippy/test 后执行 `scripts/linux-package.sh deb rpm appimage`，产出 `openterface-kvm-essential_<version>_amd64.deb`、`openterface-kvm-essential-<version>-1.x86_64.rpm`、`Openterface-KVM-Essential-<version>-linux-x86_64.AppImage`，并做 `dpkg -I/-c`、`rpm -qip/-qlp`、apt 安装后 `openterface-kvm-essential --version` 与 AppImage 冒烟运行验证。
 - `build-arch`（`archlinux:latest` 容器）：按 `packaging/linux/archlinux/PKGBUILD` 用 `makepkg -s` 从源码构建 `openterface-kvm-essential-<version>-1-x86_64.pkg.tar.zst`，输出目录用 `pacman -Qip/-Qlp` 与 `--version` 冒烟验证，并附 `namcap` 检查（仅提示）。
 
+日常改动由统一 CI 工作流 `.github/workflows/ci.yml` 在 push 到 `main`、PR 与手动触发时执行：三平台并行编译（Linux/Windows 跑 fmt/clippy/test；macOS 跑 fmt + release 构建）并打包全部格式（Linux 的 deb/rpm/AppImage/Arch、Windows zip/Inno Setup 安装包、macOS arm64/x86_64 DMG），完成冒烟校验后以 artifacts 上传，最后在 job summary 汇总各平台结果；tag `v*` 发版打包仍由 `package-linux.yml` / `package-windows.yml` / `package-macos.yml` 负责。
+
 本地也可直接打包（Ubuntu 22.04 上已用于 CI；需要 `dpkg-dev`、`rpm`、`squashfs-tools`、`curl` 与 Rust 1.100.1）：
 
 ```sh
