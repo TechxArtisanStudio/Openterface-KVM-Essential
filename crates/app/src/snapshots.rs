@@ -177,9 +177,22 @@ fn local_time_from_unix_ms_impl(unix_ms: u64) -> Option<LocalDateTime> {
 }
 
 #[cfg(target_os = "windows")]
-fn local_time_from_unix_ms_impl(_unix_ms: u64) -> Option<LocalDateTime> {
-    use windows::Win32::System::SystemInformation::GetLocalTime;
-    let time = unsafe { GetLocalTime() };
+fn local_time_from_unix_ms_impl(unix_ms: u64) -> Option<LocalDateTime> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+
+    // FILETIME counts 100 ns intervals since 1601-01-01 UTC.
+    const EPOCH_DIFF_MS: u64 = 11_644_473_600_000;
+    let intervals = unix_ms.checked_add(EPOCH_DIFF_MS)?.checked_mul(10_000)?;
+    let file_time = FILETIME {
+        dwLowDateTime: intervals as u32,
+        dwHighDateTime: (intervals >> 32) as u32,
+    };
+    let mut local = FILETIME::default();
+    unsafe { FileTimeToLocalFileTime(&file_time, &mut local) }.ok()?;
+    let mut time = SYSTEMTIME::default();
+    unsafe { FileTimeToSystemTime(&local, &mut time) }.ok()?;
     if time.wYear == 0 {
         return None;
     }
@@ -190,7 +203,7 @@ fn local_time_from_unix_ms_impl(_unix_ms: u64) -> Option<LocalDateTime> {
         hour: u32::from(time.wHour),
         minute: u32::from(time.wMinute),
         second: u32::from(time.wSecond),
-        millisecond: u32::from(time.wMilliseconds),
+        millisecond: (unix_ms % 1000) as u32,
     })
 }
 
