@@ -108,15 +108,9 @@ mod platform {
     pub fn read_text() -> Result<String, String> {
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
         let ordered: Vec<&Reader> = if wayland {
-            WAYLAND_READERS
-                .iter()
-                .chain(X11_READERS.iter())
-                .collect()
+            WAYLAND_READERS.iter().chain(X11_READERS.iter()).collect()
         } else {
-            X11_READERS
-                .iter()
-                .chain(WAYLAND_READERS.iter())
-                .collect()
+            X11_READERS.iter().chain(WAYLAND_READERS.iter()).collect()
         };
         let mut errors = Vec::new();
         for reader in ordered {

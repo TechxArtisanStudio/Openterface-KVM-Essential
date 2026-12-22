@@ -187,7 +187,10 @@ fn candidate_path(candidate: &FontCandidate) -> PathBuf {
     {
         PathBuf::from(PLATFORM_FONT_DIR).join(candidate.file)
     }
-    #[cfg(any(target_os = "linux", not(any(target_os = "macos", target_os = "windows"))))]
+    #[cfg(any(
+        target_os = "linux",
+        not(any(target_os = "macos", target_os = "windows"))
+    ))]
     {
         path
     }
