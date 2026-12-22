@@ -22,7 +22,7 @@ use openterface_audio::{LoopbackStats, LoopbackStatus};
 use openterface_core::{UsbMode, VideoInputStatus};
 use openterface_input::{LayoutCatalog, DEFAULT_LAYOUT_ID};
 use openterface_kvm::serial::{CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
-use openterface_kvm::{ErrorClass, SessionConfig, SessionOrchestrator, SessionState, Subsystem};
+use openterface_kvm::{ErrorClass, SessionConfig, SessionOrchestrator, SessionState};
 use openterface_platform::Generation;
 use openterface_video::{
     encode_snapshot_with_age, frame_to_rgba_into, letterbox, Frame, FrameFormat, PipelineStatus,
@@ -31,9 +31,10 @@ use openterface_video::{
 
 use crate::clipboard::read_clipboard_text;
 use crate::i18n::{resolve_language, Catalog, Language, LanguagePreference};
+use crate::kvm_host::KvmHost;
 use crate::preview_fonts;
 use crate::preview_input::VideoGeometry;
-use crate::preview_session::{spawn_discovery_poll, DiscoveryPoller, PreviewBackend, RawSnapshot};
+use crate::preview_session::{spawn_discovery_poll, DiscoveryPoller, PreviewBackend};
 use crate::preview_settings::PreviewSettings;
 use crate::preview_theme::{self, palette, IconKind};
 use crate::video::PreviewSource;
@@ -499,9 +500,7 @@ struct TestToolbarAnchors {
 }
 
 struct PreviewApp {
-    session: SessionOrchestrator<PreviewBackend>,
-    poller: DiscoveryPoller,
-    latest_snapshot: Option<RawSnapshot>,
+    host: KvmHost,
     texture: Option<egui::TextureHandle>,
     no_device_texture: Option<egui::TextureHandle>,
     frame_size: Option<[usize; 2]>,
@@ -530,7 +529,7 @@ struct PreviewApp {
     usb_mode_polled: bool,
     device_select_error: Option<String>,
     last_device_count: usize,
-    last_presence: Option<(bool, bool, bool, bool)>,
+    last_presence: Option<[bool; 4]>,
     closing_cleanup_done: bool,
     diagnostics_open: bool,
     audio_popup_open: bool,
@@ -695,10 +694,9 @@ impl PreviewApp {
             active_layout_id,
             layout_source,
         ));
+        let host = KvmHost::new(session, poller);
         Self {
-            session,
-            poller,
-            latest_snapshot: None,
+            host,
             texture: None,
             no_device_texture: load_no_device_texture(ctx),
             frame_size: None,
@@ -803,12 +801,20 @@ impl PreviewApp {
     /// choice and log it. The router releases held keys/buttons first, and an
     /// in-flight Host Paste is cancelled.
     fn change_keyboard_layout(&mut self, id: &str) {
-        let was_pasting = self.session.backend().input().paste_progress().is_some();
-        self.session
+        let was_pasting = self
+            .host
+            .session
+            .backend()
+            .input()
+            .paste_progress()
+            .is_some();
+        self.host
+            .session
             .backend_mut()
             .input_mut()
             .suppress_next_pointer_frame();
         match self
+            .host
             .session
             .backend_mut()
             .input_mut()
@@ -816,7 +822,7 @@ impl PreviewApp {
         {
             Ok(packets) => {
                 let (actual_id, name) = {
-                    let input = self.session.backend().input();
+                    let input = self.host.session.backend().input();
                     (
                         input.keyboard_layout_id().to_string(),
                         input.keyboard_layout().name.clone(),
@@ -864,7 +870,7 @@ impl PreviewApp {
     fn consume_latest_frame(&mut self, ctx: &egui::Context) {
         // Read the retained shared frame without consuming it, so screenshot
         // and MCP capture readers can share the same frame.
-        let frame = match self.session.backend().pipeline() {
+        let frame = match self.host.session.backend().pipeline() {
             Some(pipeline) => pipeline.slot().latest_arc(),
             None => None,
         };
@@ -936,6 +942,7 @@ impl PreviewApp {
     fn capture_screenshot(&mut self) {
         self.screenshot_error = None;
         let latest = self
+            .host
             .session
             .backend()
             .pipeline()
@@ -992,13 +999,13 @@ impl PreviewApp {
             return;
         }
         self.last_stats_at = Instant::now();
-        self.audio_stats = self.session.backend().audio_stats();
+        self.audio_stats = self.host.session.backend().audio_stats();
         let frame_age_ms = self
             .last_frame_at
             .map(|at| at.elapsed().as_secs_f32() * 1000.0);
         let last_sequence = self.last_sequence;
         let identical_streak = self.identical_streak;
-        let pipeline_snapshot = self.session.backend().pipeline().map(|pipeline| {
+        let pipeline_snapshot = self.host.session.backend().pipeline().map(|pipeline| {
             let stats = pipeline.stats();
             let slot_stats = pipeline.slot_stats();
             (
@@ -1069,7 +1076,7 @@ impl PreviewApp {
         } else {
             0.0
         };
-        let audio_error = self.session.audio_error().map(str::to_string);
+        let audio_error = self.host.session.audio_error().map(str::to_string);
         let audio_summary = match &self.audio_stats {
             Some(stats) => format!(
                 "audio_status={} audio_frames_written={} audio_peak={} audio_underruns={} audio_reconnects={} audio_volume={:.2} audio_muted={}",
@@ -1086,8 +1093,8 @@ impl PreviewApp {
                 audio_error.as_deref().unwrap_or("-")
             ),
         };
-        let machine = self.session.machine();
-        let backend = self.session.backend();
+        let machine = self.host.session.machine();
+        let backend = self.host.session.backend();
         let hdmi_summary = match backend.last_hdmi() {
             Some(status) => format!(
                 "hdmi_connected={} hdmi_resolution={}x{} hdmi_fps_milli={}",
@@ -1097,20 +1104,20 @@ impl PreviewApp {
         };
         let session_summary = format!(
             "session_state={} session_error={} session_error_class={} session_attempts={}/{} serial_open={} control_open={} video_started={} audio_started={} session_video_error={} session_audio_error={} device_count={} device_id={} generation={} profile={} chip={} firmware={} {} usb_mode={} usb_error={}",
-            self.session.state().label(),
+            self.host.session.state().label(),
             machine.last_error().unwrap_or("-"),
-            self.session
+            self.host.session
                 .last_error_class()
                 .map(|class| class.label())
                 .unwrap_or("-"),
             machine.reconnect_attempts(),
-            self.session.config().max_reconnect_attempts,
-            self.session.serial_open(),
-            self.session.control_open(),
-            self.session.video_started(),
-            self.session.audio_started(),
-            self.session.video_error().unwrap_or("-"),
-            self.session.audio_error().unwrap_or("-"),
+            self.host.session.config().max_reconnect_attempts,
+            self.host.session.serial_open(),
+            self.host.session.control_open(),
+            self.host.session.video_started(),
+            self.host.session.audio_started(),
+            self.host.session.video_error().unwrap_or("-"),
+            self.host.session.audio_error().unwrap_or("-"),
             backend.devices().len(),
             backend.device_unique_id(),
             backend.generation().label(),
@@ -1197,25 +1204,31 @@ impl PreviewApp {
 
     fn error_banner_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        let state = self.session.state();
+        let state = self.host.session.state();
         match state {
             SessionState::Reconnecting => {
                 let error = self
+                    .host
                     .session
                     .machine()
                     .last_error()
                     .unwrap_or_else(|| self.t("error.device_disconnected"));
                 let mut text = self.tf("banner.reconnecting", &[("error", error)]);
-                if let Some(class) = self.session.last_error_class() {
+                if let Some(class) = self.host.session.last_error_class() {
                     text.push_str(&self.tf(
                         "banner.error_class_suffix",
                         &[("class", error_class_text(&self.i18n, class))],
                     ));
                 }
-                let attempts = self.session.machine().reconnect_attempts();
+                let attempts = self.host.session.machine().reconnect_attempts();
                 if attempts > 0 {
                     let attempts = attempts.to_string();
-                    let max = self.session.config().max_reconnect_attempts.to_string();
+                    let max = self
+                        .host
+                        .session
+                        .config()
+                        .max_reconnect_attempts
+                        .to_string();
                     text.push_str(&self.tf(
                         "banner.attempt_suffix",
                         &[("attempts", &attempts), ("max", &max)],
@@ -1225,6 +1238,7 @@ impl PreviewApp {
             }
             SessionState::Disconnected => {
                 let error = self
+                    .host
                     .session
                     .machine()
                     .last_error()
@@ -1234,7 +1248,7 @@ impl PreviewApp {
             _ => {}
         }
         if state == SessionState::Ready {
-            if let Some(error) = self.session.video_error() {
+            if let Some(error) = self.host.session.video_error() {
                 lines.push(self.tf("banner.video", &[("error", error)]));
             }
         }
@@ -1256,7 +1270,7 @@ impl PreviewApp {
                 }
             }
         }
-        let input = self.session.backend().input();
+        let input = self.host.session.backend().input();
         if let Some(error) = input.serial_error() {
             let detail = localize_error(&self.i18n, error);
             lines.push(self.tf("banner.input", &[("error", &detail)]));
@@ -1289,10 +1303,10 @@ impl PreviewApp {
     }
 
     fn retry_session(&mut self) {
-        self.session.restart();
-        if self.latest_snapshot.is_some() {
-            let presence = self.session.backend().presence();
-            self.session.poll(Instant::now(), presence);
+        self.host.session.restart();
+        if self.host.latest_snapshot.is_some() {
+            let presence = self.host.session.backend().presence();
+            self.host.session.poll(Instant::now(), presence);
         }
         self.usb_mode_polled = false;
         self.device_select_error = None;
@@ -1327,18 +1341,18 @@ impl PreviewApp {
     }
 
     fn switch_device(&mut self, device_id: &str) {
-        match self.session.backend_mut().select_device(device_id) {
+        match self.host.session.backend_mut().select_device(device_id) {
             Ok(()) => {
-                self.session.restart();
-                if let Some(raw) = self.latest_snapshot.clone() {
-                    self.session.backend_mut().update_discovery(&raw);
-                    let presence = self.session.backend().presence();
-                    self.session.poll(Instant::now(), presence);
+                self.host.session.restart();
+                if let Some(raw) = self.host.latest_snapshot.clone() {
+                    self.host.session.backend_mut().update_discovery(&raw);
+                    let presence = self.host.session.backend().presence();
+                    self.host.session.poll(Instant::now(), presence);
                 }
                 self.reset_device_view_state();
                 self.log.line(&format!(
                     "device selected id={device_id} device={} format=pending",
-                    self.session.backend().device_unique_id()
+                    self.host.session.backend().device_unique_id()
                 ));
             }
             Err(error) => {
@@ -1351,7 +1365,7 @@ impl PreviewApp {
     }
 
     fn apply_usb_mode(&mut self, mode: UsbMode) {
-        match self.session.backend_mut().set_usb_mode(mode) {
+        match self.host.session.backend_mut().set_usb_mode(mode) {
             Ok(change) => self.log.line(&format!(
                 "usb mode set mode={} route={} dtr_pulsed={:?}",
                 change.mode.label(),
@@ -1369,32 +1383,38 @@ impl PreviewApp {
         // While pointer capture is active the cursor is locked/hidden and
         // mouse buttons go to the target; disable interactive controls so a
         // click cannot also trigger the widget under the frozen cursor.
-        let state = self.session.state();
-        let machine_error = self.session.machine().last_error().map(str::to_string);
-        let attempts = self.session.machine().reconnect_attempts();
-        let max_attempts = self.session.config().max_reconnect_attempts;
-        let error_class = self.session.last_error_class();
-        let serial_open = self.session.serial_open();
-        let control_open = self.session.control_open();
-        let video_started = self.session.video_started();
-        let audio_started = self.session.audio_started();
-        let audio_error = self.session.audio_error().map(str::to_string);
-        let hdmi: Option<VideoInputStatus> = self.session.backend().last_hdmi();
-        let serial_port_path: Option<String> =
-            self.session.backend().serial_port().map(str::to_string);
-        let serial_baudrate: Option<u32> = self.session.backend().serial_baudrate();
+        let state = self.host.session.state();
+        let machine_error = self.host.session.machine().last_error().map(str::to_string);
+        let attempts = self.host.session.machine().reconnect_attempts();
+        let max_attempts = self.host.session.config().max_reconnect_attempts;
+        let error_class = self.host.session.last_error_class();
+        let serial_open = self.host.session.serial_open();
+        let control_open = self.host.session.control_open();
+        let video_started = self.host.session.video_started();
+        let audio_started = self.host.session.audio_started();
+        let audio_error = self.host.session.audio_error().map(str::to_string);
+        let hdmi: Option<VideoInputStatus> = self.host.session.backend().last_hdmi();
+        let serial_port_path: Option<String> = self
+            .host
+            .session
+            .backend()
+            .serial_port()
+            .map(str::to_string);
+        let serial_baudrate: Option<u32> = self.host.session.backend().serial_baudrate();
         let serial_baud_error = self.serial_baud_error.clone();
         let serial_reset_error = self.serial_reset_error.clone();
-        let is_ch9329 = self.session.backend().is_ch9329();
-        let paste_progress = self.session.backend().input().paste_progress();
+        let is_ch9329 = self.host.session.backend().is_ch9329();
+        let paste_progress = self.host.session.backend().input().paste_progress();
         let pasting = paste_progress.is_some();
         let active_layout_id = self
+            .host
             .session
             .backend()
             .input()
             .keyboard_layout_id()
             .to_string();
         let active_layout_name = self
+            .host
             .session
             .backend()
             .input()
@@ -1402,6 +1422,7 @@ impl PreviewApp {
             .name
             .clone();
         let layout_options: Vec<(String, String)> = self
+            .host
             .session
             .backend()
             .input()
@@ -1413,26 +1434,27 @@ impl PreviewApp {
         let pipeline_status_label =
             pipeline_status_text(&self.i18n, &self.stats.status).to_string();
         let selected_device_id = self
+            .host
             .session
             .backend()
             .target_device_id()
             .map(str::to_string);
-        let devices = self.session.backend().devices().to_vec();
-        let device_name = self.session.backend().device_name().to_string();
-        let generation = self.session.backend().generation();
-        let profile = self.session.backend().profile().to_string();
-        let device_unique_id = self.session.backend().device_unique_id().to_string();
-        let selection_reason = self.session.backend().selection_reason().to_string();
-        let negotiated_format: Option<VideoFormat> = self.session.backend().video_format();
-        let usb_mode = self.session.backend().usb_mode();
-        let usb_error = self.session.backend().usb_error().map(str::to_string);
-        let supports_usb = self.session.backend().supports_usb_switch();
-        let chip_label = self.session.backend().chip_label().map(str::to_string);
-        let firmware = self.session.backend().firmware_label();
-        let target_chip = self.session.backend().target_chip_summary();
-        let control_degraded = self.session.backend().control_degraded();
-        let audio_available = self.session.backend().audio_available();
-        let input = self.session.backend().input().snapshot();
+        let devices = self.host.session.backend().devices().to_vec();
+        let device_name = self.host.session.backend().device_name().to_string();
+        let generation = self.host.session.backend().generation();
+        let profile = self.host.session.backend().profile().to_string();
+        let device_unique_id = self.host.session.backend().device_unique_id().to_string();
+        let selection_reason = self.host.session.backend().selection_reason().to_string();
+        let negotiated_format: Option<VideoFormat> = self.host.session.backend().video_format();
+        let usb_mode = self.host.session.backend().usb_mode();
+        let usb_error = self.host.session.backend().usb_error().map(str::to_string);
+        let supports_usb = self.host.session.backend().supports_usb_switch();
+        let chip_label = self.host.session.backend().chip_label().map(str::to_string);
+        let firmware = self.host.session.backend().firmware_label();
+        let target_chip = self.host.session.backend().target_chip_summary();
+        let control_degraded = self.host.session.backend().control_degraded();
+        let audio_available = self.host.session.backend().audio_available();
+        let input = self.host.session.backend().input().snapshot();
         let video_format = negotiated_format
             .map(|format| format.to_string())
             .unwrap_or_else(|| self.t("status.pending").to_string());
@@ -2816,21 +2838,34 @@ impl PreviewApp {
             // forward it (or any motion from this frame) to the target.
             self.audio_popup_open = false;
             self.keyboard_layout_popup_open = false;
-            self.session
+            self.host
+                .session
                 .backend_mut()
                 .input_mut()
                 .suppress_next_pointer_frame();
-            let _ = self.session.backend_mut().input_mut().set_capture(true);
+            let _ = self
+                .host
+                .session
+                .backend_mut()
+                .input_mut()
+                .set_capture(true);
         }
         if request_toggle_relative {
-            self.session
+            self.host
+                .session
                 .backend_mut()
                 .input_mut()
                 .suppress_next_pointer_frame();
-            let _ = self.session.backend_mut().input_mut().toggle_relative();
+            let _ = self
+                .host
+                .session
+                .backend_mut()
+                .input_mut()
+                .toggle_relative();
         }
         if request_fullscreen {
-            self.session
+            self.host
+                .session
                 .backend_mut()
                 .input_mut()
                 .suppress_next_pointer_frame();
@@ -2843,11 +2878,17 @@ impl PreviewApp {
             self.switch_device(&device_id);
         }
         if let Some(baudrate) = requested_baudrate {
-            self.session
+            self.host
+                .session
                 .backend_mut()
                 .input_mut()
                 .suppress_next_pointer_frame();
-            match self.session.backend_mut().set_serial_baudrate(baudrate) {
+            match self
+                .host
+                .session
+                .backend_mut()
+                .set_serial_baudrate(baudrate)
+            {
                 Ok(actual) => {
                     self.serial_baud_error = None;
                     self.serial_reset_error = None;
@@ -2869,11 +2910,12 @@ impl PreviewApp {
             }
         }
         if request_reset_serial {
-            self.session
+            self.host
+                .session
                 .backend_mut()
                 .input_mut()
                 .suppress_next_pointer_frame();
-            match self.session.backend_mut().reset_serial() {
+            match self.host.session.backend_mut().reset_serial() {
                 Ok(()) => {
                     self.serial_reset_error = None;
                     self.serial_baud_error = None;
@@ -2894,19 +2936,21 @@ impl PreviewApp {
             self.paste_error = None;
             match read_clipboard_text() {
                 Ok(text) => {
-                    self.session
+                    self.host
+                        .session
                         .backend_mut()
                         .input_mut()
                         .suppress_next_pointer_frame();
                     let now = Instant::now();
                     match self
+                        .host
                         .session
                         .backend_mut()
                         .input_mut()
                         .start_paste(&text, now)
                     {
                         Ok(()) => {
-                            let input = self.session.backend().input();
+                            let input = self.host.session.backend().input();
                             let progress = input.paste_progress();
                             let (total, skipped, steps) = progress
                                 .map(|progress| {
@@ -2937,11 +2981,12 @@ impl PreviewApp {
             }
         }
         if request_cancel_paste {
-            self.session
+            self.host
+                .session
                 .backend_mut()
                 .input_mut()
                 .suppress_next_pointer_frame();
-            if self.session.backend_mut().input_mut().cancel_paste() {
+            if self.host.session.backend_mut().input_mut().cancel_paste() {
                 self.notice = Some((
                     self.t("paste.stopped").to_string(),
                     Instant::now() + Duration::from_millis(1500),
@@ -2954,19 +2999,22 @@ impl PreviewApp {
         }
         if volume != self.audio_volume_percent {
             self.audio_volume_percent = volume;
-            self.session.backend_mut().set_audio_volume_percent(volume);
+            self.host
+                .session
+                .backend_mut()
+                .set_audio_volume_percent(volume);
         }
         if muted != self.audio_muted {
             self.audio_muted = muted;
-            self.session.backend_mut().set_audio_muted(muted);
+            self.host.session.backend_mut().set_audio_muted(muted);
             if user_toggled_mute {
-                self.session.backend_mut().cancel_audio_auto_unmute();
+                self.host.session.backend_mut().cancel_audio_auto_unmute();
             }
         }
     }
 
     fn draw_paste_overlay(&mut self, ctx: &egui::Context) -> bool {
-        let progress = self.session.backend().input().paste_progress();
+        let progress = self.host.session.backend().input().paste_progress();
         if let Some((_, until)) = &self.notice {
             if Instant::now() >= *until {
                 self.notice = None;
@@ -2984,7 +3032,7 @@ impl PreviewApp {
         };
 
         let paste_layout = progress.as_ref().map(|_| {
-            let layout = self.session.backend().input().keyboard_layout();
+            let layout = self.host.session.backend().input().keyboard_layout();
             (layout.name.clone(), layout.id.clone())
         });
 
@@ -3076,12 +3124,19 @@ impl PreviewApp {
 
     fn draw_video(&mut self, ctx: &egui::Context) {
         let banner_lines = self.error_banner_lines();
-        let capturing = self.session.backend().input().snapshot().capture.active;
-        let state = self.session.state();
-        let attempts = self.session.machine().reconnect_attempts();
-        let max_attempts = self.session.config().max_reconnect_attempts;
+        let capturing = self
+            .host
+            .session
+            .backend()
+            .input()
+            .snapshot()
+            .capture
+            .active;
+        let state = self.host.session.state();
+        let attempts = self.host.session.machine().reconnect_attempts();
+        let max_attempts = self.host.session.config().max_reconnect_attempts;
         let mut overlay_retry = false;
-        let no_device = !self.session.backend().has_current_device();
+        let no_device = !self.host.session.backend().has_current_device();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette::BG_DEEP))
             .show(ctx, |ui| {
@@ -3356,9 +3411,13 @@ impl PreviewApp {
         // still processed by eframe in this closing frame.
         if ctx.input(|input| input.viewport().close_requested()) && !self.closing_cleanup_done {
             self.closing_cleanup_done = true;
-            if self.session.backend().input().capture_state().active {
-                self.session.backend_mut().input_mut().release_input();
-                self.session.backend_mut().input_mut().sync_viewport(ctx);
+            if self.host.session.backend().input().capture_state().active {
+                self.host.session.backend_mut().input_mut().release_input();
+                self.host
+                    .session
+                    .backend_mut()
+                    .input_mut()
+                    .sync_viewport(ctx);
             }
         }
 
@@ -3368,9 +3427,15 @@ impl PreviewApp {
         if toggle_requested {
             self.toggle_fullscreen(ctx);
         }
-        if self.session.backend().input().paste_progress().is_some()
+        if self
+            .host
+            .session
+            .backend()
+            .input()
+            .paste_progress()
+            .is_some()
             && ctx.input(|input| input.key_pressed(egui::Key::Escape))
-            && self.session.backend_mut().input_mut().cancel_paste()
+            && self.host.session.backend_mut().input_mut().cancel_paste()
         {
             self.notice = Some((
                 self.t("paste.stopped").to_string(),
@@ -3391,79 +3456,62 @@ impl PreviewApp {
         }
 
         // 1. Drain the latest discovery snapshot and drive the session.
-        let mut got_snapshot = false;
-        while let Ok(raw) = self.poller.receiver.try_recv() {
-            self.latest_snapshot = Some(raw);
-            got_snapshot = true;
+        let discovery = self.host.poll_discovery(Instant::now());
+        if let Some(device_id) = discovery.auto_selected {
+            self.reset_device_view_state();
+            let log_line = format!(
+                "device auto-selected id={device_id} device={} format=pending",
+                self.host.session.backend().device_unique_id()
+            );
+            self.log.line(&log_line);
         }
-        if got_snapshot {
-            if let Some(raw) = self.latest_snapshot.clone() {
-                self.session.backend_mut().update_discovery(&raw);
-                if let Some(device_id) = self.session.backend_mut().take_auto_selected_target() {
-                    self.session.restart();
-                    self.reset_device_view_state();
-                    let log_line = format!(
-                        "device auto-selected id={device_id} device={} format=pending",
-                        self.session.backend().device_unique_id()
-                    );
-                    self.log.line(&log_line);
-                }
-                let presence = self.session.backend().presence();
-                let flags = (
-                    presence.has(Subsystem::Hid),
-                    presence.has(Subsystem::Serial),
-                    presence.has(Subsystem::Camera),
-                    presence.has(Subsystem::Audio),
-                );
-                if self.last_presence != Some(flags) {
-                    self.last_presence = Some(flags);
-                    self.log.line(&format!(
-                        "hotplug hid={} serial={} camera={} audio={} devices={}",
-                        flags.0,
-                        flags.1,
-                        flags.2,
-                        flags.3,
-                        self.session.backend().devices().len()
-                    ));
-                }
-                let device_count = self.session.backend().devices().len();
-                if device_count != self.last_device_count {
-                    self.last_device_count = device_count;
-                    self.log.line(&format!(
-                        "discovery devices={} target={} device={}",
-                        device_count,
-                        self.session.backend().target_device_id().unwrap_or("-"),
-                        self.session.backend().device_unique_id()
-                    ));
-                }
-                self.session.poll(Instant::now(), presence);
+        if let Some(flags) = discovery.presence {
+            if self.last_presence != Some(flags) {
+                self.last_presence = Some(flags);
+                self.log.line(&format!(
+                    "hotplug hid={} serial={} camera={} audio={} devices={}",
+                    flags[0],
+                    flags[1],
+                    flags[2],
+                    flags[3],
+                    discovery.device_count.unwrap_or(0)
+                ));
+            }
+            let device_count = discovery.device_count.unwrap_or(0);
+            if device_count != self.last_device_count {
+                self.last_device_count = device_count;
+                self.log.line(&format!(
+                    "discovery devices={} target={} device={}",
+                    device_count,
+                    self.host
+                        .session
+                        .backend()
+                        .target_device_id()
+                        .unwrap_or("-"),
+                    self.host.session.backend().device_unique_id()
+                ));
             }
         }
         let now = Instant::now();
-        // Re-observe a pending snapshot so the debounce window commits even
-        // between 1 s enumeration polls.
-        if let Some(pending) = self.session.pending_presence() {
-            self.session.poll(now, pending);
-        }
-        self.session.tick(now);
+        self.host.tick(now);
 
         // 2. Log state transitions and adapt UI-side session state.
-        let state = self.session.state();
+        let state = self.host.session.state();
         if state != self.last_state {
-            let machine = self.session.machine();
+            let machine = self.host.session.machine();
             self.log.line(&format!(
                 "session transition {} -> {} attempts={} error_class={} error={} serial_open={} video_started={} audio_started={}",
                 self.last_state.label(),
                 state.label(),
                 machine.reconnect_attempts(),
-                self.session
+                self.host.session
                     .last_error_class()
                     .map(|class| class.label())
                     .unwrap_or("-"),
                 machine.last_error().unwrap_or("-"),
-                self.session.serial_open(),
-                self.session.video_started(),
-                self.session.audio_started(),
+                self.host.session.serial_open(),
+                self.host.session.video_started(),
+                self.host.session.audio_started(),
             ));
             self.last_state = state;
             if state == SessionState::Ready {
@@ -3477,72 +3525,62 @@ impl PreviewApp {
         }
 
         // 3. Periodic HID status poll (HDMI/resolution) and USB role query.
-        if state == SessionState::Ready && self.session.control_open() {
+        if state == SessionState::Ready && self.host.session.control_open() {
             if now.duration_since(self.last_status_poll_at) >= STATUS_INTERVAL {
                 self.last_status_poll_at = now;
-                let _ = self.session.backend_mut().poll_hdmi_status();
+                let _ = self.host.poll_hdmi_status();
             }
             if !self.usb_mode_polled {
                 self.usb_mode_polled = true;
-                let _ = self.session.backend_mut().query_usb_mode();
+                let _ = self.host.query_usb_mode();
             }
         }
 
         // 4. Fatal capture pipeline errors rebuild the video subsystem while
         //    the rest of the session stays up.
-        let video_failed = self
-            .session
-            .backend()
-            .pipeline()
-            .is_some_and(|pipeline| matches!(pipeline.status(), PipelineStatus::Failed(_)));
-        if video_failed && state == SessionState::Ready {
-            let message = self
-                .session
-                .backend()
-                .pipeline()
-                .and_then(|pipeline| pipeline.last_error())
-                .unwrap_or_else(|| "capture pipeline failed".to_string());
+        if let Some(message) = self.host.restart_failed_video() {
             self.log.line(&format!(
                 "video pipeline failed ({message}); restarting video"
             ));
-            self.session.restart_video();
         }
 
         // 5. Audio first-connect fade-in and manual volume/mute state.
         let now = Instant::now();
-        self.session.backend_mut().schedule_audio_fade_in(now);
-        if self.session.backend_mut().take_due_audio_unmute(now) {
+        if self.host.service_audio(now) {
             self.audio_muted = false;
         }
 
-        let paste_before = self.session.backend().input().paste_progress();
-        self.session.backend_mut().input_mut().pump_paste(now);
-        if let Some(progress) = paste_before {
-            if self.session.backend().input().paste_progress().is_none() {
-                let count = progress.total_chars.to_string();
-                let notice = if progress.skipped_chars > 0 {
-                    let skipped = progress.skipped_chars.to_string();
-                    self.tf(
-                        "paste.complete_skipped",
-                        &[("count", count.as_str()), ("skipped", skipped.as_str())],
-                    )
-                } else {
-                    self.tf("paste.complete", &[("count", count.as_str())])
-                };
-                self.notice = Some((notice, now + Duration::from_millis(1800)));
-                self.log.line(&format!(
-                    "paste complete total={} skipped={} total_steps={} steps_sent={} layout={}",
-                    progress.total_chars,
-                    progress.skipped_chars,
-                    progress.total_steps,
-                    progress.steps_sent,
-                    self.session.backend().input().keyboard_layout_id(),
-                ));
-            }
+        if let Some(progress) = self.host.pump_injection(now) {
+            let count = progress.total_chars.to_string();
+            let notice = if progress.skipped_chars > 0 {
+                let skipped = progress.skipped_chars.to_string();
+                self.tf(
+                    "paste.complete_skipped",
+                    &[("count", count.as_str()), ("skipped", skipped.as_str())],
+                )
+            } else {
+                self.tf("paste.complete", &[("count", count.as_str())])
+            };
+            self.notice = Some((notice, now + Duration::from_millis(1800)));
+            self.log.line(&format!(
+                "paste complete total={} skipped={} total_steps={} steps_sent={} layout={}",
+                progress.total_chars,
+                progress.skipped_chars,
+                progress.total_steps,
+                progress.steps_sent,
+                self.host.session.backend().input().keyboard_layout_id(),
+            ));
         }
 
         self.refresh_stats();
-        let capturing_now = self.session.backend().input().snapshot().capture.active;
+        let capturing_now = self
+            .host
+            .session
+            .backend()
+            .input()
+            .snapshot()
+            .capture
+            .active;
         let popup_open = self.audio_popup_open
             || self.serial_popup_open
             || self.language_popup_open
@@ -3575,8 +3613,8 @@ impl PreviewApp {
                 input.pointer.latest_pos(),
             )
         });
-        let input_ready = self.session.state() == SessionState::Ready
-            && self.session.backend().input().connected();
+        let input_ready = self.host.session.state() == SessionState::Ready
+            && self.host.session.backend().input().connected();
         if input_ready {
             // The fullscreen toolbar floats above the video, so the full-screen
             // video geometry still covers the bar area. Drop absolute pointer
@@ -3595,7 +3633,7 @@ impl PreviewApp {
             } else {
                 self.video_geometry
             };
-            self.session.backend_mut().input_mut().handle_frame(
+            self.host.session.backend_mut().input_mut().handle_frame(
                 &events,
                 modifiers,
                 focused,
@@ -3604,7 +3642,11 @@ impl PreviewApp {
                 pointer,
             );
         }
-        self.session.backend_mut().input_mut().sync_viewport(ctx);
+        self.host
+            .session
+            .backend_mut()
+            .input_mut()
+            .sync_viewport(ctx);
 
         self.consume_latest_frame(ctx);
         self.log_tick();
@@ -3629,9 +3671,9 @@ impl eframe::App for PreviewApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.session.shutdown();
-        let state = self.session.state();
-        let input_summary = self.session.backend().input().summary();
+        self.host.session.shutdown();
+        let state = self.host.session.state();
+        let input_summary = self.host.session.backend().input().summary();
         self.log.line(&format!(
             "exit t={:.1}s session={} shown={} ui_updates={} identical_total={} last_sequence={} audio_volume={} audio_muted={} input {}",
             self.started.elapsed().as_secs_f32(),

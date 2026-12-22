@@ -17,6 +17,8 @@ mod clipboard;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod hardware;
 mod i18n;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod kvm_host;
 #[cfg(target_os = "linux")]
 mod linux_audio;
 #[cfg(target_os = "linux")]

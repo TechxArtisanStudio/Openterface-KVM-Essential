@@ -20,8 +20,12 @@
 //!   and character → target HID usage/Shift/AltGr resolution
 //! - [`PasteJob`]: Host Paste queue that types clipboard text as keyboard HID
 //!   reports with hold/gap timing
+//! - [`command`]: direct-control helpers for MCP/non-window callers (key chord
+//!   parsing, pixel → 0..=4096 mapping, drag interpolation, layout-aware text
+//!   plans)
 
 pub mod capture;
+pub mod command;
 pub mod keymap;
 pub mod layout;
 pub mod media;
@@ -33,6 +37,10 @@ pub mod router;
 pub use capture::{
     detect_linux_session, relative_pointer_policy, GrabMode, HostPlatform, MouseMode,
     PointerCapture, PointerCaptureState, RelativePointerPolicy,
+};
+pub use command::{
+    abs_from_normalized, abs_from_pixels, clamp_abs, drag_points, is_modifier_name, parse_key_name,
+    parse_modifier_name, plan_text, ChordError, KeyChord, TextPlan, MAX_DRAG_STEPS, MAX_TEXT_CHARS,
 };
 pub use keymap::KeyboardState;
 pub use layout::{

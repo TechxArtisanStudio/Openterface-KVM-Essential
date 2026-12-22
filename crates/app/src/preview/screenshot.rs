@@ -24,6 +24,7 @@ use openterface_video::{
 };
 
 use super::*;
+use crate::preview_session::RawSnapshot;
 
 const SCREEN_W: usize = 1280;
 const SCREEN_H: usize = 800;
@@ -486,7 +487,7 @@ impl Fixture {
         };
         let mut app = PreviewApp::build(&ctx, startup);
         {
-            let backend = app.session.backend_mut();
+            let backend = app.host.session.backend_mut();
             backend.enable_test_hardware();
             backend.set_test_audio_available(audio);
             if audio {
@@ -518,7 +519,7 @@ impl Fixture {
                 collected_at: Instant::now(),
             });
         }
-        app.latest_snapshot = Some(RawSnapshot {
+        app.host.latest_snapshot = Some(RawSnapshot {
             matched,
             audio_keys: if audio {
                 vec!["test-audio-input".to_string()]
@@ -530,11 +531,12 @@ impl Fixture {
         // Prime the orchestrator: first poll starts the debounce window, the
         // second commits it after the OS debounce window and opens the session.
         // Linux uses a longer debounce (1.5 s) than macOS/Windows (400 ms).
-        let debounce = Duration::from_millis(app.session.config().debounce_for_current_os());
+        let debounce = Duration::from_millis(app.host.session.config().debounce_for_current_os());
         let t0 = Instant::now();
-        let presence = app.session.backend().presence();
-        app.session.poll(t0, presence.clone());
-        app.session
+        let presence = app.host.session.backend().presence();
+        app.host.session.poll(t0, presence.clone());
+        app.host
+            .session
             .poll(t0 + debounce + Duration::from_millis(100), presence);
         Self {
             ctx,
@@ -608,7 +610,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        self.app.session.shutdown();
+        self.app.host.session.shutdown();
     }
 }
 
@@ -643,7 +645,7 @@ fn hdmi_1080p() -> VideoInputStatus {
 
 fn configure_ready_fixture(fixture: &mut Fixture) {
     assert_eq!(
-        fixture.app.session.state(),
+        fixture.app.host.session.state(),
         SessionState::Ready,
         "simulated hardware should reach Ready"
     );
@@ -651,6 +653,7 @@ fn configure_ready_fixture(fixture: &mut Fixture) {
     loop {
         let streaming = fixture
             .app
+            .host
             .session
             .backend()
             .pipeline()
@@ -739,6 +742,7 @@ fn render_preview_ui_screenshots() {
         fixture.app.keyboard_layout_popup_open = false;
         let started = fixture
             .app
+            .host
             .session
             .backend_mut()
             .input_mut()
@@ -750,6 +754,7 @@ fn render_preview_ui_screenshots() {
         fixture.shot(&format!("{code}_paste"));
         assert!(fixture
             .app
+            .host
             .session
             .backend()
             .input()
@@ -762,12 +767,14 @@ fn render_preview_ui_screenshots() {
 fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
     let matched = fixture
         .app
+        .host
         .latest_snapshot
         .as_ref()
         .map(|snapshot| snapshot.matched.clone())
         .unwrap_or_default();
     fixture
         .app
+        .host
         .session
         .backend_mut()
         .set_test_open_failures(Some("simulated serial open failure"), None);
@@ -775,7 +782,7 @@ fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
     // Device disappears: the debounced presence commit moves the session to
     // Reconnecting and schedules the first retry. Timings follow the host
     // OS debounce (400 ms on macOS/Windows, 1.5 s on Linux).
-    let config = fixture.app.session.config();
+    let config = fixture.app.host.session.config();
     let debounce = Duration::from_millis(config.debounce_for_current_os());
     let reconnect_interval = Duration::from_millis(config.reconnect_interval_ms);
     let absent = RawSnapshot {
@@ -783,14 +790,23 @@ fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
         audio_keys: Vec::new(),
         collected_at: Instant::now(),
     };
-    fixture.app.session.backend_mut().update_discovery(&absent);
+    fixture
+        .app
+        .host
+        .session
+        .backend_mut()
+        .update_discovery(&absent);
     let t0 = Instant::now();
-    let absent_presence = fixture.app.session.backend().presence();
-    fixture.app.session.poll(t0, absent_presence.clone());
+    let absent_presence = fixture.app.host.session.backend().presence();
+    fixture.app.host.session.poll(t0, absent_presence.clone());
     let loss_committed = t0 + debounce + Duration::from_millis(20);
-    fixture.app.session.poll(loss_committed, absent_presence);
+    fixture
+        .app
+        .host
+        .session
+        .poll(loss_committed, absent_presence);
     assert_eq!(
-        fixture.app.session.state(),
+        fixture.app.host.session.state(),
         SessionState::Reconnecting,
         "device loss should enter Reconnecting"
     );
@@ -804,31 +820,32 @@ fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
     };
     fixture
         .app
+        .host
         .session
         .backend_mut()
         .update_discovery(&restored);
-    fixture.app.latest_snapshot = Some(restored);
-    let present = fixture.app.session.backend().presence();
+    fixture.app.host.latest_snapshot = Some(restored);
+    let present = fixture.app.host.session.backend().presence();
     let observed = loss_committed + Duration::from_millis(10);
-    fixture.app.session.poll(observed, present.clone());
+    fixture.app.host.session.poll(observed, present.clone());
     let restored_committed = observed + debounce + Duration::from_millis(10);
-    fixture.app.session.poll(restored_committed, present);
+    fixture.app.host.session.poll(restored_committed, present);
     // On Linux the debounce (1.5 s) outlasts the reconnect interval (1 s), so
     // committing the restored device already triggers the first retry. Elsewhere
     // the retry is due after the interval and driven explicitly with `tick`.
-    let first_retry_at = if fixture.app.session.machine().reconnect_attempts() == 0 {
+    let first_retry_at = if fixture.app.host.session.machine().reconnect_attempts() == 0 {
         let due = loss_committed + reconnect_interval + Duration::from_millis(20);
-        fixture.app.session.tick(due);
+        fixture.app.host.session.tick(due);
         due
     } else {
         restored_committed
     };
     assert_eq!(
-        fixture.app.session.state(),
+        fixture.app.host.session.state(),
         SessionState::Reconnecting,
         "failed reopen should stay in Reconnecting"
     );
-    assert_eq!(fixture.app.session.machine().reconnect_attempts(), 1);
+    assert_eq!(fixture.app.host.session.machine().reconnect_attempts(), 1);
     first_retry_at + reconnect_interval
 }
 
@@ -850,7 +867,7 @@ fn render_preview_ui_state_screenshots() {
         // No device discovered: localized empty state (English keeps the
         // bundled artwork).
         let mut fixture = Fixture::new(language, default_settings(), Vec::new(), false, None);
-        assert_eq!(fixture.app.session.state(), SessionState::Discovering);
+        assert_eq!(fixture.app.host.session.state(), SessionState::Discovering);
         fixture.shot(&format!("{code}_empty"));
 
         // Reconnecting banner with attempt counter.
@@ -867,14 +884,14 @@ fn render_preview_ui_state_screenshots() {
 
         // Retry budget exhausted: terminal Disconnected state with retry CTA.
         for _ in 0..16 {
-            if fixture.app.session.state() == SessionState::Disconnected {
+            if fixture.app.host.session.state() == SessionState::Disconnected {
                 break;
             }
             now += Duration::from_millis(1100);
-            fixture.app.session.tick(now);
+            fixture.app.host.session.tick(now);
         }
         assert_eq!(
-            fixture.app.session.state(),
+            fixture.app.host.session.state(),
             SessionState::Disconnected,
             "reconnect attempts should be exhausted"
         );
@@ -893,18 +910,19 @@ fn render_preview_ui_state_screenshots() {
             Some(hdmi_1080p()),
         );
         configure_ready_fixture(&mut fixture);
-        assert!(fixture.app.session.backend().devices().len() >= 2);
+        assert!(fixture.app.host.session.backend().devices().len() >= 2);
         fixture.shot(&format!("{code}_devices"));
 
         fixture
             .app
+            .host
             .session
             .backend_mut()
             .set_test_usb_mode(UsbMode::Target);
         fixture.app.usb_mode_polled = false;
         fixture.shot(&format!("{code}_usb_target"));
         assert_eq!(
-            fixture.app.session.backend().usb_mode(),
+            fixture.app.host.session.backend().usb_mode(),
             Some(UsbMode::Target)
         );
 
@@ -915,6 +933,7 @@ fn render_preview_ui_state_screenshots() {
 
         let _ = fixture
             .app
+            .host
             .session
             .backend_mut()
             .input_mut()
@@ -922,6 +941,7 @@ fn render_preview_ui_state_screenshots() {
         assert!(
             fixture
                 .app
+                .host
                 .session
                 .backend()
                 .input()

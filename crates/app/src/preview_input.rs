@@ -26,9 +26,10 @@ use eframe::egui;
 use openterface_core::input::{build_keyboard, keyboard_flags};
 use openterface_core::{SerialChipKind, SerialTransport, UsbMode};
 use openterface_input::{
-    GrabMode, HostModifiers, HostPlatform, InputPacket, InputRouter, InputStats, KeyboardLayout,
-    LayoutCatalog, LayoutKeyInput, LayoutLoadReport, ModifierSnapshot, MouseButton, MouseMode,
-    PasteJob, PasteProgress, PhysicalKey, PointerCapture, PointerCaptureState, Viewport,
+    drag_points, plan_text, GrabMode, HostModifiers, HostPlatform, InputPacket, InputRouter,
+    InputStats, KeyChord, KeyboardLayout, LayoutCatalog, LayoutKeyInput, LayoutLoadReport,
+    ModifierSnapshot, MouseButton, MouseMode, PasteJob, PasteProgress, PhysicalKey, PointerCapture,
+    PointerCaptureState, Viewport, MAX_TEXT_CHARS,
 };
 use openterface_kvm::serial::{SerialSession, CH9329_BAUDRATE_HIGH, CH9329_BAUDRATE_LOW};
 
@@ -38,6 +39,25 @@ pub const CAPTURE_HOTKEY: egui::Key = egui::Key::F9;
 pub const POINTS_PER_WHEEL_LINE: f32 = 40.0;
 /// Lines emitted per page scroll event.
 pub const PAGE_WHEEL_LINES: i32 = 10;
+/// Auto-release deadline for keys held through [`HostInput::inject_key_down`].
+pub const INJECTED_KEY_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Result of starting a programmatic text injection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InjectedText {
+    /// Supported characters queued for typing.
+    pub total_chars: usize,
+    /// Characters skipped because the target layout cannot type them.
+    pub skipped_chars: usize,
+    /// Distinct skipped characters in first-seen order.
+    pub unsupported: Vec<char>,
+}
+
+#[derive(Debug, Clone)]
+struct InjectedHold {
+    key: PhysicalKey,
+    release_at: Instant,
+}
 
 /// Map an egui logical/physical key to a US-layout [`PhysicalKey`].
 ///
@@ -358,6 +378,7 @@ pub struct HostInput {
     /// capture/mouse mode (the click belonged to the UI, not the target).
     suppress_pointer_frame: bool,
     paste: Option<PasteJob>,
+    injected_holds: Vec<InjectedHold>,
     sent_packets: u64,
 }
 
@@ -385,6 +406,7 @@ impl HostInput {
             button_events: 0,
             suppress_pointer_frame: false,
             paste: None,
+            injected_holds: Vec::new(),
             sent_packets: 0,
         }
     }
@@ -409,6 +431,7 @@ impl HostInput {
     /// Close and release the serial transport (called by the orchestrator).
     pub fn close_serial(&mut self) {
         self.paste = None;
+        self.injected_holds.clear();
         if let Some(mut session) = self.serial.take() {
             let _ = session.close();
         }
@@ -444,6 +467,7 @@ impl HostInput {
     /// and drop pointer capture. Used on teardown/reconnect.
     pub fn release_input(&mut self) {
         self.cancel_paste();
+        self.injected_holds.clear();
         if let Ok(packets) = self.router.release_all() {
             let _ = self.emit(packets);
         }
@@ -498,6 +522,7 @@ impl HostInput {
         let Some(layout) = self.layouts.get(id).cloned() else {
             return Err(format!("unknown keyboard layout '{id}'"));
         };
+        self.injected_holds.clear();
         let mut packets = self.take_cancelled_paste_packets().unwrap_or_default();
         packets.extend(
             self.router
@@ -521,6 +546,7 @@ impl HostInput {
     /// HID state (the chip resets as part of the switch).
     pub fn set_serial_baudrate(&mut self, target: u32) -> Result<u32, String> {
         self.cancel_paste();
+        self.injected_holds.clear();
         if target != CH9329_BAUDRATE_LOW && target != CH9329_BAUDRATE_HIGH {
             return Err(format!("unsupported CH9329 baudrate {target}"));
         }
@@ -557,6 +583,7 @@ impl HostInput {
     /// previous HID report state.
     pub fn reset_serial(&mut self) -> Result<(), String> {
         self.cancel_paste();
+        self.injected_holds.clear();
         {
             let session = self
                 .serial
@@ -671,6 +698,226 @@ impl HostInput {
         packet.is_some() || finished
     }
 
+    /// Tick programmatic input: auto-release held keys past their deadline and
+    /// advance any active text injection. Returns true when anything was sent.
+    pub fn pump_injection(&mut self, now: Instant) -> bool {
+        let mut produced = false;
+        let expired: Vec<PhysicalKey> = self
+            .injected_holds
+            .iter()
+            .filter(|hold| now >= hold.release_at)
+            .map(|hold| hold.key)
+            .collect();
+        for key in expired {
+            self.injected_holds.retain(|hold| hold.key != key);
+            if let Ok(Some(packet)) = self
+                .router
+                .handle_layout_key(LayoutKeyInput::new(key, false))
+            {
+                let _ = self.emit(vec![packet]);
+                produced = true;
+            }
+        }
+        if self.pump_paste(now) {
+            produced = true;
+        }
+        produced
+    }
+
+    /// Direct-control key press: send a chord (press then release) on the
+    /// active keyboard layout.
+    pub fn inject_key_chord(&mut self, chord: &KeyChord) -> Result<Vec<InputPacket>, String> {
+        let mut packets = self
+            .router
+            .press_chord(chord)
+            .map_err(|error| error.to_string())?;
+        packets.extend(
+            self.router
+                .release_chord(chord)
+                .map_err(|error| error.to_string())?,
+        );
+        self.serial_error = None;
+        self.send_error = None;
+        Ok(self.emit(packets))
+    }
+
+    /// Hold a single key down (tracked for auto-release after 5 s or on
+    /// [`HostInput::inject_release_all`] / focus loss / disconnect).
+    pub fn inject_key_down(
+        &mut self,
+        key: PhysicalKey,
+        now: Instant,
+    ) -> Result<Vec<InputPacket>, String> {
+        let packet = self
+            .router
+            .handle_layout_key(LayoutKeyInput::new(key, true))
+            .map_err(|error| error.to_string())?;
+        self.injected_holds.retain(|hold| hold.key != key);
+        self.injected_holds.push(InjectedHold {
+            key,
+            release_at: now + INJECTED_KEY_HOLD_TIMEOUT,
+        });
+        self.serial_error = None;
+        self.send_error = None;
+        Ok(self.emit(packet.into_iter().collect()))
+    }
+
+    /// Release a key held by [`HostInput::inject_key_down`].
+    pub fn inject_key_up(&mut self, key: PhysicalKey) -> Result<Vec<InputPacket>, String> {
+        self.injected_holds.retain(|hold| hold.key != key);
+        let packet = self
+            .router
+            .handle_layout_key(LayoutKeyInput::new(key, false))
+            .map_err(|error| error.to_string())?;
+        Ok(self.emit(packet.into_iter().collect()))
+    }
+
+    /// Cancel text injection and release every key/button held by direct input.
+    pub fn inject_release_all(&mut self) -> Vec<InputPacket> {
+        let mut packets = self.take_cancelled_paste_packets().unwrap_or_default();
+        self.injected_holds.clear();
+        if let Ok(released) = self.router.release_all() {
+            packets.extend(released);
+        }
+        self.emit(packets)
+    }
+
+    /// Move the absolute mouse pointer to normalized 0..=4096 coordinates.
+    pub fn inject_mouse_move_absolute(
+        &mut self,
+        x: u16,
+        y: u16,
+    ) -> Result<Vec<InputPacket>, String> {
+        let packet = self
+            .router
+            .pointer_absolute(x, y)
+            .map_err(|error| error.to_string())?;
+        Ok(self.emit(packet.into_iter().collect()))
+    }
+
+    /// Press or release a mouse button at the current absolute position
+    /// (or emit a zero-delta relative report in relative mode).
+    pub fn inject_mouse_button(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+    ) -> Result<Vec<InputPacket>, String> {
+        let packet = self
+            .router
+            .pointer_button_injected(button, pressed)
+            .map_err(|error| error.to_string())?;
+        Ok(self.emit(packet.into_iter().collect()))
+    }
+
+    /// Scroll the wheel by signed HID lines (positive = up).
+    pub fn inject_mouse_scroll(&mut self, lines: i32) -> Result<Vec<InputPacket>, String> {
+        let packets = self
+            .router
+            .wheel(lines)
+            .map_err(|error| error.to_string())?;
+        Ok(self.emit(packets))
+    }
+
+    /// Move relatively by `(dx, dy)` counts (only emits in relative mode).
+    pub fn inject_mouse_move_relative(
+        &mut self,
+        dx: i32,
+        dy: i32,
+    ) -> Result<Vec<InputPacket>, String> {
+        self.router.motion_relative(dx as f32, dy as f32);
+        let packets = self
+            .router
+            .flush_relative()
+            .map_err(|error| error.to_string())?;
+        Ok(self.emit(packets))
+    }
+
+    /// Press at `from`, interpolate through `steps` moves to `to`, release.
+    pub fn inject_mouse_drag(
+        &mut self,
+        from: (u16, u16),
+        to: (u16, u16),
+        button: MouseButton,
+        steps: usize,
+    ) -> Result<Vec<InputPacket>, String> {
+        if self.router.mode() != MouseMode::Absolute {
+            return Err("mouse drag requires absolute mouse mode".to_string());
+        }
+        let mut packets = Vec::new();
+        if let Some(packet) = self
+            .router
+            .pointer_absolute(from.0, from.1)
+            .map_err(|error| error.to_string())?
+        {
+            packets.push(packet);
+        }
+        if let Some(packet) = self
+            .router
+            .pointer_button_injected(button, true)
+            .map_err(|error| error.to_string())?
+        {
+            packets.push(packet);
+        }
+        for (x, y) in drag_points(from, to, steps) {
+            if let Some(packet) = self
+                .router
+                .pointer_absolute(x, y)
+                .map_err(|error| error.to_string())?
+            {
+                packets.push(packet);
+            }
+        }
+        if let Some(packet) = self
+            .router
+            .pointer_button_injected(button, false)
+            .map_err(|error| error.to_string())?
+        {
+            packets.push(packet);
+        }
+        Ok(self.emit(packets))
+    }
+
+    /// Queue `text` for target typing through the active keyboard layout.
+    ///
+    /// Cancels any previous injection first and releases held keys so the
+    /// layout job starts from a clean report. The job is driven by
+    /// [`HostInput::pump_injection`] / [`HostInput::pump_paste`].
+    pub fn inject_type_text(&mut self, text: &str, now: Instant) -> Result<InjectedText, String> {
+        if text.is_empty() {
+            return Err("text is empty".to_string());
+        }
+        if text.chars().count() > MAX_TEXT_CHARS {
+            return Err(format!("text exceeds {MAX_TEXT_CHARS} characters"));
+        }
+        let flags = self.router.keyboard_flags();
+        let plan = plan_text(text, self.router.layout(), flags, now);
+        let progress = plan.job.progress();
+        if progress.total_chars == 0 {
+            return Err(if progress.skipped_chars > 0 {
+                format!(
+                    "text has no typeable characters on layout '{}' ({} skipped)",
+                    self.keyboard_layout_id(),
+                    progress.skipped_chars
+                )
+            } else {
+                "text is empty".to_string()
+            });
+        }
+        let _ = self.cancel_paste();
+        self.injected_holds.clear();
+        if let Ok(released) = self.router.release_all() {
+            let _ = self.emit(released);
+        }
+        self.serial_error = None;
+        self.send_error = None;
+        self.paste = Some(plan.job);
+        Ok(InjectedText {
+            total_chars: progress.total_chars,
+            skipped_chars: progress.skipped_chars,
+            unsupported: plan.unsupported,
+        })
+    }
+
     pub fn serial_error(&self) -> Option<&str> {
         self.serial_error.as_deref()
     }
@@ -768,6 +1015,7 @@ impl HostInput {
     /// Release everything and drop capture (focus loss / window shutdown).
     pub fn focus_lost(&mut self) -> Vec<InputPacket> {
         let mut produced = self.take_cancelled_paste_packets().unwrap_or_default();
+        self.injected_holds.clear();
         self.capture.focus_lost();
         if let Ok(packets) = self.router.release_all() {
             produced.extend(self.emit(packets));
@@ -2841,5 +3089,223 @@ mod tests {
             host.reset_serial(),
             Err("serial reset is only supported on CH9329".to_string())
         );
+    }
+
+    #[test]
+    fn injected_chord_writes_golden_packets_to_mock_serial() {
+        use openterface_core::input::{build_keyboard, keyboard_flags};
+        use openterface_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_core::DeviceInfo;
+
+        let _backends = lock_backends();
+        let serial = MockSerialBackend::new();
+        let state = serial.state();
+        state.lock().unwrap().device_baudrate = Some(115200);
+        let _registration = openterface_core::register_backends(MockHidBackend::new(), serial)
+            .expect("register mock backends");
+        let mut device = DeviceInfo::new();
+        device
+            .set_vendor_product(0x1A86, 0xFE0C)
+            .set_serial_path("mock://serial")
+            .set_profile_id("mock")
+            .set_interface_flags(openterface_core::interface::SERIAL)
+            .set_default_baudrate(115200);
+        let session = SerialSession::open(&device).expect("open mock serial session");
+        let start = state.lock().unwrap().written.len();
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        host.serial = Some(session);
+
+        let chord = KeyChord::parse("ctrl+c").unwrap();
+        let packets = host.inject_key_chord(&chord).expect("ctrl+c injected");
+        let expected = [
+            build_keyboard(modifiers::LCTRL, &[], keyboard_flags::NONE).unwrap(),
+            build_keyboard(modifiers::LCTRL, &[0x06], keyboard_flags::NONE).unwrap(),
+            build_keyboard(modifiers::LCTRL, &[], keyboard_flags::NONE).unwrap(),
+            build_keyboard(0, &[], keyboard_flags::NONE).unwrap(),
+        ];
+        assert_eq!(packets.len(), 4);
+        let mut expected_bytes = Vec::new();
+        for (packet, expected) in packets.iter().zip(&expected) {
+            assert_eq!(packet.as_bytes(), expected.as_slice());
+            expected_bytes.extend_from_slice(expected);
+        }
+
+        let alt_f4 = KeyChord::parse("alt+F4").unwrap();
+        let f4_packets = host.inject_key_chord(&alt_f4).expect("alt+F4 injected");
+        assert_eq!(f4_packets.len(), 4);
+        assert_eq!(
+            f4_packets[1].as_bytes(),
+            build_keyboard(modifiers::LALT, &[0x3D], keyboard_flags::NONE)
+                .unwrap()
+                .as_slice()
+        );
+        assert_eq!(
+            f4_packets[3].as_bytes(),
+            build_keyboard(0, &[], keyboard_flags::NONE)
+                .unwrap()
+                .as_slice()
+        );
+
+        // The chord packets were written verbatim to the mock serial link.
+        let written = state.lock().unwrap().written.clone();
+        let tail = &written[start..];
+        assert!(tail.starts_with(&expected_bytes));
+        // Disconnect releases every held key/button through the same path.
+        host.shutdown();
+        assert_eq!(host.sent_packets(), 8 + 2);
+    }
+
+    #[test]
+    fn injected_key_down_auto_releases_and_release_all_cancels_text() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let t0 = Instant::now();
+        let shift = openterface_input::parse_key_name("shift").unwrap();
+        let packets = host.inject_key_down(shift, t0).expect("shift down");
+        assert_eq!(packets.len(), 1);
+        assert_eq!(keyboard_bytes(&packets[0])[5], modifiers::LSHIFT);
+
+        // Before the 5 s deadline nothing is released.
+        assert!(!host.pump_injection(t0 + Duration::from_millis(4_999)));
+        // At the deadline the held key is auto-released.
+        assert!(host.pump_injection(t0 + Duration::from_millis(5_000)));
+        assert_eq!(host.router().keyboard().modifiers(), 0);
+        assert!(host.router().keyboard().pressed_keys().is_empty());
+
+        // Explicit down/up and duplicate down refresh the hold deadline.
+        let key_a = openterface_input::parse_key_name("a").unwrap();
+        let _ = host.inject_key_down(key_a, t0).unwrap();
+        let _ = host
+            .inject_key_down(key_a, t0 + Duration::from_secs(1))
+            .unwrap();
+        assert!(!host.pump_injection(t0 + Duration::from_secs(5)));
+        let up = host.inject_key_up(key_a).expect("key up");
+        assert_eq!(up.len(), 1);
+        assert!(host.router().keyboard().pressed_keys().is_empty());
+
+        // Text injection is cancelled by release_all and releases modifiers.
+        let started = host
+            .inject_type_text("abc", t0)
+            .expect("text injection queued");
+        assert_eq!(started.total_chars, 3);
+        assert!(host.paste_progress().is_some());
+        let _ = host.inject_key_down(shift, t0).unwrap();
+        let released = host.inject_release_all();
+        assert!(host.paste_progress().is_none());
+        assert_eq!(host.router().keyboard().modifiers(), 0);
+        assert!(released.iter().any(|packet| packet.kind() == "keyboard"));
+        // The last release packet is a full zero keyboard report.
+        let last_keyboard = released
+            .iter()
+            .rev()
+            .find(|packet| packet.kind() == "keyboard")
+            .expect("keyboard release packet");
+        assert_eq!(&keyboard_bytes(last_keyboard)[5..13], &[0u8; 8]);
+    }
+
+    #[test]
+    fn injected_text_uses_target_layout_and_reports_skipped_chars() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let t0 = Instant::now();
+        host.set_keyboard_layout("qwertz_de")
+            .expect("german layout");
+
+        let started = host
+            .inject_type_text("@ä中", t0)
+            .expect("german text queued");
+        assert_eq!(started.total_chars, 2, "@ and ä are typeable");
+        assert_eq!(started.skipped_chars, 1);
+        assert_eq!(started.unsupported, vec!['中']);
+        assert_eq!(host.paste_progress().map(|p| p.total_chars), Some(2));
+
+        // Drive the job to completion with pump_injection.
+        let mut now = t0;
+        let mut guard = 0;
+        while host.paste_progress().is_some() && guard < 200 {
+            guard += 1;
+            host.pump_injection(now);
+            now += Duration::from_millis(15);
+        }
+        assert!(host.paste_progress().is_none(), "job should finish");
+
+        // Text with no typeable characters is rejected with a clear error.
+        let error = host.inject_type_text("中", t0).unwrap_err();
+        assert!(error.contains("no typeable characters"), "{error}");
+        assert!(error.contains("qwertz_de"), "{error}");
+        assert!(host.inject_type_text("", t0).is_err());
+        let too_long = "a".repeat(openterface_input::MAX_TEXT_CHARS + 1);
+        assert!(host
+            .inject_type_text(&too_long, t0)
+            .unwrap_err()
+            .contains("exceeds"));
+
+        // Switching layouts cancels any in-flight text job.
+        assert!(host.inject_type_text("hello", t0).is_ok());
+        host.set_keyboard_layout("qwerty_us").expect("us layout");
+        assert!(host.paste_progress().is_none());
+    }
+
+    #[test]
+    fn injected_mouse_move_click_scroll_and_drag_emit_absolute_packets() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let moved = host.inject_mouse_move_absolute(1024, 2048).unwrap();
+        assert_eq!(moved.len(), 1);
+        match &moved[0] {
+            InputPacket::MouseAbsolute(bytes) => {
+                assert_eq!(bytes[6], 0);
+                assert_eq!(u16::from_le_bytes([bytes[7], bytes[8]]), 1024);
+                assert_eq!(u16::from_le_bytes([bytes[9], bytes[10]]), 2048);
+            }
+            other => panic!("expected abs packet, got {}", other.kind()),
+        }
+        let click = host
+            .inject_mouse_button(openterface_input::MouseButton::Left, true)
+            .unwrap();
+        match &click[0] {
+            InputPacket::MouseAbsolute(bytes) => {
+                assert_eq!(bytes[6], openterface_input::MouseButton::Left.bit())
+            }
+            other => panic!("expected abs packet, got {}", other.kind()),
+        }
+        let _ = host
+            .inject_mouse_button(openterface_input::MouseButton::Left, false)
+            .unwrap();
+        let scroll = host.inject_mouse_scroll(3).unwrap();
+        assert_eq!(scroll.len(), 1);
+        match &scroll[0] {
+            InputPacket::MouseAbsolute(bytes) => assert_eq!(bytes[11] as i8, 3),
+            other => panic!("expected abs packet, got {}", other.kind()),
+        }
+
+        let drag = host
+            .inject_mouse_drag((0, 0), (200, 100), openterface_input::MouseButton::Left, 2)
+            .unwrap();
+        // move to from, press, 2 interpolated moves, release == 5 packets.
+        assert_eq!(drag.len(), 5);
+        let decode = |packet: &InputPacket| match packet {
+            InputPacket::MouseAbsolute(bytes) => (
+                bytes[6],
+                u16::from_le_bytes([bytes[7], bytes[8]]),
+                u16::from_le_bytes([bytes[9], bytes[10]]),
+            ),
+            other => panic!("expected abs packet, got {}", other.kind()),
+        };
+        let left = openterface_input::MouseButton::Left.bit();
+        assert_eq!(decode(&drag[0]), (0, 0, 0));
+        assert_eq!(decode(&drag[1]), (left, 0, 0));
+        assert_eq!(decode(&drag[2]), (left, 100, 50));
+        assert_eq!(decode(&drag[3]), (left, 200, 100));
+        assert_eq!(decode(&drag[4]), (0, 200, 100));
+
+        // Relative motion only emits in relative (captured) mode.
+        assert!(host.inject_mouse_move_relative(50, -20).unwrap().is_empty());
+        let _ = host.set_capture(true);
+        let _ = host.set_relative(true);
+        let rel = host.inject_mouse_move_relative(50, -20).unwrap();
+        assert!(!rel.is_empty());
+        assert!(rel.iter().all(|packet| packet.kind() == "mouse_rel"));
+        assert!(host
+            .inject_mouse_drag((0, 0), (10, 10), openterface_input::MouseButton::Left, 2)
+            .unwrap_err()
+            .contains("requires absolute"));
     }
 }

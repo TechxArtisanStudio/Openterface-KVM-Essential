@@ -172,13 +172,14 @@
 - 测试：`snapshot` 各格式/裁剪/缩放/非法参数；slot 并发（1 生产者 + GUI/截图 2 消费者）与 `wait_newer` 超时；`snapshots` 命名/目录/冲突（临时目录注入）；`--screenshot` CLI 集成。
 - 实现位置：`crates/video/src/snapshot.rs`、`crates/app/src/snapshots.rs`、`crates/app/src/screenshot_mode.rs`；`preview.rs` 工具栏 `IconKind::Snapshot` + `COMMAND|SHIFT+S`；`PreviewSettings.screenshot_dir`。真机验收留待 Phase 6 矩阵（当前环境无硬件，Fake 源 + 临时目录已覆盖）。
 
-### Phase 2 — 输入命令层与 `KvmHost` 抽离（`input` + `app`）
+### Phase 2 — 输入命令层与 `KvmHost` 抽离（`input` + `app`） ✅ 已完成（2026-12-22）
 
 - `input::command`：键名表（字母数字、Enter/Return、Esc、Tab、Backspace、Delete、Insert、Space、方向键、Home/End/PageUp/PageDown、F1–F12、CapsLock/NumLock/ScrollLock/PrintScreen/Pause/Menu、修饰键左右）、`KeyChord` 解析、直控绝对坐标（0..4096）、按钮/滚轮/相对、文本 `type_text`（复用 `PasteJob` 的布局步骤）、down/up 追踪与自动释放。
 - `HostInput::inject_*`：不依赖 egui 事件，复用 router/emit；文本注入由 tick 驱动（hold/gap 可配），支持取消与进度。
 - `KvmHost` 抽离：发现轮询、orchestrator 生命周期、视频/音频/串口、状态快照、最近帧获取、输入注入；`preview.rs` 改为使用 `KvmHost`（GUI 行为与 UI 快照保持不变）。
 - 验收：mock 串口 golden 逐字节验证 `qwerty_us`/`qwertz_de`（`@`、`ä` 死键）/`azerty_fr`/`japanese`（`¥`）文本与 `ctrl+c`、`alt+F4`、鼠标点击/拖拽包；现有输入/预览测试全绿。
 - 测试：chord 解析表、坐标钳制与归一化、拖拽插值、类型输入 skipped 统计、按住超时释放、`release_all`。
+- 实现位置：`crates/input/src/command.rs`（chord 解析/键名/坐标/拖拽/`plan_text`）、`router.rs`（`press_chord`/`release_chord`/`pointer_absolute`/`pointer_button_injected`）、`crates/app/src/preview_input.rs`（`HostInput::inject_*`、5 s 自动释放、文本注入）、`crates/app/src/kvm_host.rs`（`KvmHost`：发现轮询/`tick`/状态轮询/视频失败重启/音频淡入/`pump_injection`/最近帧 `latest_frame`+`wait_newer_frame`/`HostStatus`/`inject_*`）、`preview.rs` 与 `preview/screenshot.rs` 迁移到 `host.session`/`host.latest_snapshot`。测试：`input` 72、`app` 114 + CLI 12；mock 串口逐字节验证 `ctrl+c`/`alt+F4`/鼠标点击拖拽，4 布局文本计划与跳过统计（DE `@ä`、FR `éàç€`、JP `¥`、US）；`fmt`/`clippy -D warnings`/`workspace test` 全绿。MCP 专用 `KvmHost::inject_*`/`status` 暂以 `allow(dead_code)` 保留供 Phase 4。
 
 ### Phase 3 — MCP 协议核心 crate（`crates/mcp`）
 

@@ -38,7 +38,7 @@ use crate::capture::MouseMode;
 use crate::keymap::KeyboardState;
 use crate::layout::{builtin_default_layout, HostModifiers, KeyboardLayout, ResolvedStep};
 use crate::mouse::{
-    MouseButton, MouseState, RelativeMotion, Viewport, DEFAULT_MAX_REL_PACKETS, REL_STEP,
+    MouseButton, MouseState, RelativeMotion, Viewport, ABS_MAX, DEFAULT_MAX_REL_PACKETS, REL_STEP,
 };
 use crate::physical::{modifier_bit, PhysicalKey};
 
@@ -562,6 +562,58 @@ impl InputRouter {
                 self.last_abs = position;
                 self.has_abs_position = true;
                 let packet = build_mouse_abs(self.mouse.buttons(), position.0, position.1, 0)?;
+                self.stats.mouse_absolute_packets += 1;
+                Ok(Some(InputPacket::MouseAbsolute(packet)))
+            }
+            MouseMode::Relative => {
+                let packet = build_mouse_rel(self.mouse.buttons(), 0, 0, 0)?;
+                self.stats.mouse_relative_packets += 1;
+                Ok(Some(InputPacket::MouseRelative(packet)))
+            }
+        }
+    }
+
+    /// Move the absolute pointer to programmatic 0..=4096 coordinates.
+    ///
+    /// Used by direct-control inputs (MCP) that have no window pointer; only
+    /// emits in absolute mode and clamps out-of-range values.
+    pub fn pointer_absolute(&mut self, x: u16, y: u16) -> CoreResult<Option<InputPacket>> {
+        if self.mode != MouseMode::Absolute {
+            return Ok(None);
+        }
+        let position = (x.min(ABS_MAX), y.min(ABS_MAX));
+        self.last_abs = position;
+        self.has_abs_position = true;
+        let packet = build_mouse_abs(self.mouse.buttons(), position.0, position.1, 0)?;
+        self.stats.mouse_absolute_packets += 1;
+        Ok(Some(InputPacket::MouseAbsolute(packet)))
+    }
+
+    /// Press or release a mouse button at the last absolute position.
+    ///
+    /// Unlike [`InputRouter::pointer_button`] this does not need a viewport
+    /// event: absolute mode reuses the last position set by
+    /// [`InputRouter::pointer_absolute`] or [`InputRouter::pointer_move`]
+    /// (falling back to the origin).
+    pub fn pointer_button_injected(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+    ) -> CoreResult<Option<InputPacket>> {
+        if self.mouse.is_button_down(button) == pressed {
+            return Ok(None);
+        }
+        self.mouse.set_mouse_button(button, pressed);
+        match self.mode {
+            MouseMode::Absolute => {
+                let (x, y) = if self.has_abs_position {
+                    self.last_abs
+                } else {
+                    (0, 0)
+                };
+                self.last_abs = (x, y);
+                self.has_abs_position = true;
+                let packet = build_mouse_abs(self.mouse.buttons(), x, y, 0)?;
                 self.stats.mouse_absolute_packets += 1;
                 Ok(Some(InputPacket::MouseAbsolute(packet)))
             }
