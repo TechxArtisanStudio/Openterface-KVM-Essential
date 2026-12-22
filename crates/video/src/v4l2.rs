@@ -515,9 +515,7 @@ fn enumerate_native_formats(fd: RawFd) -> Result<Vec<(VideoFormat, u32)>, VideoE
         let Some(pixel_format) = pixel_format_for_fourcc(fourcc) else {
             log_line(&format!(
                 "skipping unsupported fourcc 0x{fourcc:08x} ({})",
-                String::from_utf8_lossy(&desc.description)
-                    .trim_end_matches('\0')
-                    .to_string()
+                String::from_utf8_lossy(&desc.description).trim_end_matches('\0')
             ));
             continue;
         };

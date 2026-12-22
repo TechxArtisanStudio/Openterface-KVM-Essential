@@ -100,7 +100,24 @@ fn main() {
         );
 
     let out_path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("bindings.rs");
-    bindings
-        .write_to_file(out_path)
-        .expect("failed to write bindings.rs");
+
+    // MSVC's C ABI gives plain `enum`s a signed `int` underlying type, so
+    // bindgen emits the `op_*_t` enum typedefs as `c_int` on Windows while
+    // Unix targets get `c_uint` (the Itanium ABI picks unsigned when no
+    // enumerator is negative). All of those enums are non-negative codes,
+    // flags or kind discriminants and the safe wrapper uses `u32` for them on
+    // every platform, so normalize the generated aliases to `c_uint`.
+    let code = bindings
+        .to_string()
+        .lines()
+        .map(|line| {
+            if line.starts_with("pub type op_") && line.ends_with("= ::std::os::raw::c_int;") {
+                line.replacen("= ::std::os::raw::c_int;", "= ::std::os::raw::c_uint;", 1)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(out_path, code).expect("failed to write bindings.rs");
 }
