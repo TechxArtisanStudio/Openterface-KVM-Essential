@@ -1,7 +1,7 @@
 # 性能测试与预算（Performance Suite）
 
 > 对应实现：`crates/perf/`（可执行文件 `openterface-kvm-essential-perf`）。
-> 目标：把「60 Hz 预览帧 / 10 ms 音频块 / 每次按键与鼠标事件 / 串口报文framing / MCP JSON-RPC」这些实时性要求写成可重复运行的性能测试，并同时统计每次操作的堆分配次数与字节数，用来发现性能退化与实现缺陷。
+> 目标：把「60 Hz 预览帧 / 10 ms 音频块 / 每次按键与鼠标事件 / 串口报文framing」这些实时性要求写成可重复运行的性能测试，并同时统计每次操作的堆分配次数与字节数，用来发现性能退化与实现缺陷。
 > 最近一次全量结果与结论见 §4（本机 macOS arm64，Apple Silicon，rustc 1.100.1，release）；第一批修复复测见 §4.4，第二批见 §4.5，第三批见 §4.6。
 
 ## 1. 运行方式
@@ -18,13 +18,7 @@ cargo run --release -p openterface-kvm-essential-perf -- --quick              # 
 cargo run --release -p openterface-kvm-essential-perf -- --filter video       # 只跑名称包含子串的用例
 cargo run --release -p openterface-kvm-essential-perf -- --check              # 预算违例时退出码 1（可用于夜间/自托管 CI）
 cargo run --release -p openterface-kvm-essential-perf -- --json /tmp/perf.json # 机器可读结果
-
-# MCP 套件：`crates/mcp` 是 debug-only（`#![cfg(debug_assertions)]`），
-# 所以需要 `perf` 配置（继承 release + 打开 debug assertions）并启用 `mcp` feature
-cargo run --profile perf -p openterface-kvm-essential-perf --features mcp -- --filter mcp
 ```
-
-`--profile perf` 下所有 crate 都带 debug assertions（边界/溢出检查），只用于让 MCP 套件可编译；视频/输入/音频的绝对值请以 release 结果为准。
 
 统计方式：
 
@@ -47,21 +41,19 @@ cargo run --profile perf -p openterface-kvm-essential-perf --features mcp -- --f
 | input | `router/pointer_move_absolute` | 2 µs/事件 + 0 分配 | 拖动时每显示帧多次的绝对指针映射 |
 | input | `router/relative_accumulate_flush` | 2 µs/flush | 相对模式累积与 flush |
 | input | `paste/build_job_1k_chars`、`10k_chars` | 16.67 ms/任务 | 粘贴开始同步跑在 UI 线程，不能掉帧 |
-| input | `command/plan_text_1k_chars`、`10k_chars` | 16.67 ms/任务 | MCP `type_text` 的规划（`PasteJob` + 不支持字符扫描） |
+| input | `command/plan_text_1k_chars`、`10k_chars` | 16.67 ms/任务 | 文本粘贴规划（`PasteJob` + 不支持字符扫描） |
 | input | `layout/catalog_builtin_load` | 100 ms/次 | 解析全部内置布局 JSON 的一次性成本 |
 | input | `layout/steps_for_char_us` | 5 µs/字符 + **0 分配** | 字符 → 键步骤解析（每次按键/粘贴字符都会调用） |
 | video | `convert/yuy2_to_rgba`、`nv12_to_rgba`、`bgra_to_rgba`、`bgra_to_rgb24` | 16.67 ms/帧 | 1080p 像素转换，含 8.29 MB 输出分配 |
 | video | `convert/frame_to_rgba_into_bgra`、`_rgb24` | 16.67 ms/帧 + **0 分配** | 预览渲染器的复用缓冲路径 |
 | video | `decode/mjpeg_1080p_to_rgba`、`_bgra` | 16.67 ms/帧 | 默认偏好是 1080p60 MJPEG；素材为本仓库 `crates/perf/assets/frame_1080p.jpg`（1920×1080，~114 KB） |
-| video | `snapshot/jpeg_1080p_q85`、`png_1080p` | 信息性（0.5 s / 2 s 上限） | MCP 截图编码路径 |
+| video | `snapshot/jpeg_1080p_q85`、`png_1080p` | 信息性（0.5 s / 2 s 上限） | 截图保存编码路径 |
 | video | `slot/latest_arc_1080p` | 5 µs/帧 + 0 分配 | 预览/截图共享最新帧 |
 | video | `slot/publish_then_take_1080p` | 16.67 ms/帧 + **0 分配** | `take()` 应交接所有权，不应拷贝像素 |
 | audio | `loopback/48k_stereo_pass_through`、`48k_to_44_1k_stereo`、`48k_mono_to_44_1k_stereo` | 1 ms/10 ms 块 | 音频块处理必须远低于 10 ms 实时预算；直通路径 0 分配 |
 | audio | `format/resample_1s_48k_to_44_1k`、`convert_channels_2to1` | 10 ms/任务 | 1 秒音频处理成本预算为实时的 1% |
 | audio | `ring/push_pop_10ms_chunk`、`gain/process_10ms_chunk` | 100 µs/块 + 0 分配 | 环形缓冲与增益/淡入 |
 | audio | `matching/scan_64_devices` | 100 µs/次 | 热插拔时扫描 64 个音频设备 |
-| mcp | `protocol/ping_line`、`tools_list_line`、`tools_call_system_status` | 100 µs / 1 ms / 1 ms | JSON-RPC 行解析、schema 生成、工具分发 |
-| mcp | `base64/encode_1mb`、`decode_1mb` | 10 ms/MB | 手写 base64，下限 100 MB/s |
 
 ## 3. 结果解读与注意点
 
@@ -71,7 +63,7 @@ cargo run --profile perf -p openterface-kvm-essential-perf --features mcp -- --f
 
 ## 4. 本次实测与发现（2026-12-23）
 
-环境：macOS arm64（Apple Silicon），rustc/cargo 1.100.1，`--release`（MCP 套件为 `--profile perf`）。
+环境：macOS arm64（Apple Silicon），rustc/cargo 1.100.1，`--release`。
 全量 38 个用例：**31 pass / 0 warn / 6 fail / 1 info**。
 
 ### 4.1 确认的缺陷 / 退化点
@@ -113,7 +105,6 @@ cargo run --profile perf -p openterface-kvm-essential-perf --features mcp -- --f
 - **`LayoutCatalog::builtin()` 每次调用重新解析全部内置 JSON**：~1.0 ms、28,882 次分配、1.32 MB；目前只在启动和设置面板等低频位置调用，建议后续改为 `OnceLock` 缓存。
 - **音频变采样/声道转换路径每 10 ms 块分配**：`loopback/48k_to_44_1k_stereo` 1 次分配 / 1.8 KB，`48k_mono_to_44_1k_stereo` 2 次 / 3.7 KB（来自 `resample_linear` / `convert_channels` 返回新 `Vec`）；处理耗时仅 3.0–3.5 µs/块（10 ms 实时预算的 0.03%），但实时音频线程最好复用缓冲。
 - **`matching/scan_64_devices`**：7.0 µs/次但 309 次分配 / 3.0 KB（设备名/型号小写化与格式化），只在启动/热插拔调用。
-- **MCP**：`ping` 414 ns/次但 12 次分配 / 1.3 KB；`tools/list` 30.8 µs、1,256 次分配 / 152.7 KB（每次调用重建 16 个工具的 schema JSON），可缓存 `list_result()`；`tools/call system_status` 1.2 µs。base64 手写实现表现良好：编码 412 µs/MB（~2.4 GB/s）、解码 902 µs/MB（~1.1 GB/s）。
 
 ### 4.3 表现良好的部分
 
@@ -125,7 +116,7 @@ cargo run --profile perf -p openterface-kvm-essential-perf --features mcp -- --f
 
 ### 4.4 第一批修复验证（2026-12-23 下午）
 
-第一批处理低风险、不改行为的实现问题：像素转换为行式写入、流解析游标化、`parse_unicode_ref` 零分配、路由器按键快照改栈数组。复测环境同 §4（macOS arm64，release），全量 38 用例：**33 pass / 0 warn / 4 fail / 1 info**（修复前 31 / 0 / 6 / 1）；MCP 套件 5 pass。`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 均通过。
+第一批处理低风险、不改行为的实现问题：像素转换为行式写入、流解析游标化、`parse_unicode_ref` 零分配、路由器按键快照改栈数组。复测环境同 §4（macOS arm64，release），全量 38 用例：**33 pass / 0 warn / 4 fail / 1 info**（修复前 31 / 0 / 6 / 1）。`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 均通过。
 
 | 用例 | 修复前 | 修复后 | 说明 |
 |---|---|---|---|
@@ -145,9 +136,9 @@ cargo run --profile perf -p openterface-kvm-essential-perf --features mcp -- --f
 
 ### 4.5 第二批修复验证（2026-12-23 下午）
 
-第二批消除输入热路径的返回值分配与逻辑键名规范化分配：`steps_for_char` 改为返回内联存储的 `ResolvedSteps`（最多 4 步内联，超出才回退 `Vec`；实现 `Deref<Target=[ResolvedStep]>` 与 `PartialEq<Vec<ResolvedStep>>` 以兼容现有断言），新增无分配的 `single_step_for_char`；`usage_for_logical_key` / `key_usage` 通过 64 字节栈缓冲做键名截断+小写+前缀规范化，仅超长或非 ASCII 名称回退 `String`；`PasteJob` 的 `PasteItem` 直接存放 `ResolvedSteps`；路由器文本路径改用 `single_step_for_char`。`crates/input/tests/layout_matrix.rs` 与 `crates/mcp/tests/keyboard_layout_completeness.rs` 做了对应适配，并补充内联溢出（5 步）与 `single_step_for_char` 单元测试。
+第二批消除输入热路径的返回值分配与逻辑键名规范化分配：`steps_for_char` 改为返回内联存储的 `ResolvedSteps`（最多 4 步内联，超出才回退 `Vec`；实现 `Deref<Target=[ResolvedStep]>` 与 `PartialEq<Vec<ResolvedStep>>` 以兼容现有断言），新增无分配的 `single_step_for_char`；`usage_for_logical_key` / `key_usage` 通过 64 字节栈缓冲做键名截断+小写+前缀规范化，仅超长或非 ASCII 名称回退 `String`；`PasteJob` 的 `PasteItem` 直接存放 `ResolvedSteps`；路由器文本路径改用 `single_step_for_char`。`crates/input/tests/layout_matrix.rs` 与布局完整性测试做了对应适配，并补充内联溢出（5 步）与 `single_step_for_char` 单元测试。
 
-复测（release，全量 38 用例）：**36 pass / 0 warn / 1 fail / 1 info**；MCP 套件 5 pass。输入组全部 0 分配 PASS。
+复测（release，全量 38 用例）：**36 pass / 0 warn / 1 fail / 1 info**。输入组全部 0 分配 PASS。
 
 | 用例 | 第一批后 | 第二批后 | 说明 |
 |---|---|---|---|
@@ -163,7 +154,7 @@ cargo run --profile perf -p openterface-kvm-essential-perf --features mcp -- --f
 
 ### 4.6 第三批修复验证（2026-12-23 下午）
 
-第三批确定帧槽共享取帧的接口约定：`LatestFrameSlot` 内部由两份 `Arc` 合并为**单个 `Option<Arc<Frame>>` + `pending: bool`**，`take()` 不再通过 `Arc::try_unwrap` 获取所有权，而是清除 pending 并返回与 `retained` 共享的 `Arc<Frame>`（零拷贝，保留「take 后其他读者仍可共享」语义）。为了不破坏现有调用，`publish` 接受 `impl Into<Arc<Frame>>`（可传入新建 `Frame` 或已有 `Arc<Frame>`），`FramePipeline::take` / `take_timeout` 返回 `Option<Arc<Frame>>`；平台抓帧循环中 `frame.width`、`write_ppm(path, &frame)` 等用法通过自动解引用无需改动。全部 38 个用例最终结果：**37 pass / 0 warn / 0 fail / 1 info**（MCP 套件 5 pass），即所有设定了预算的用例均满足要求。
+第三批确定帧槽共享取帧的接口约定：`LatestFrameSlot` 内部由两份 `Arc` 合并为**单个 `Option<Arc<Frame>>` + `pending: bool`**，`take()` 不再通过 `Arc::try_unwrap` 获取所有权，而是清除 pending 并返回与 `retained` 共享的 `Arc<Frame>`（零拷贝，保留「take 后其他读者仍可共享」语义）。为了不破坏现有调用，`publish` 接受 `impl Into<Arc<Frame>>`（可传入新建 `Frame` 或已有 `Arc<Frame>`），`FramePipeline::take` / `take_timeout` 返回 `Option<Arc<Frame>>`；平台抓帧循环中 `frame.width`、`write_ppm(path, &frame)` 等用法通过自动解引用无需改动。全部 38 个用例最终结果：**37 pass / 0 warn / 0 fail / 1 info**，即所有设定了预算的用例均满足要求。
 
 | 用例 | 第二批后 | 第三批后 | 说明 |
 |---|---|---|---|
@@ -172,4 +163,4 @@ cargo run --profile perf -p openterface-kvm-essential-perf --features mcp -- --f
 
 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 均通过；`slot::tests::retained_frame_survives_take_and_is_shared` 改为断言 `Arc::ptr_eq`（take 与 retained 共享同一分配）。
 
-至此 §4.1 的 4 个缺陷全部修复并在基准中通过。§4.2 的次要观察（`plan_text` 重复扫描、`LayoutCatalog::builtin()` 缓存、音频重采样/声道转换复用缓冲、MCP `tools/list` schema 缓存）不影响实时预算，保留为后续可选优化。
+至此 §4.1 的 4 个缺陷全部修复并在基准中通过。§4.2 的次要观察（`plan_text` 重复扫描、`LayoutCatalog::builtin()` 缓存、音频重采样/声道转换复用缓冲）不影响实时预算，保留为后续可选优化。

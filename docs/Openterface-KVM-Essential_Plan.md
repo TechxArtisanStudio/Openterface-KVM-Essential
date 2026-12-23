@@ -39,7 +39,7 @@
 - 主机→target 麦克风直通、录音/音频文件输出、音效处理
 - 固件刷写、自定义 EDID 编辑、工厂复位
 - 脚本/宏引擎（Core 宏解析 API 保留可用，不做 UI/执行器）
-- MCP/本地服务、AI 聊天、录制/截图
+- 本地服务、AI 聊天、录制/截图
 - KeyMod 设备支持（Core profile 已有，后续可扩）
 - 多语言 UI（已由 [UI_MultiLanguage_Plan.md](UI_MultiLanguage_Plan.md) 单独立项，Phase 1–3 已落地：13 种语言目录齐备，双平台手动走查待补）、复杂设置页、安卓/移动端
 - 硬件解码（CUDA/QSV/VideoToolbox）——先做软件解码并测量性能，不满足再评估
