@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use openterface_kvm_essential_core::input::{build_keyboard, modifiers, PKT_KEYBOARD_SIZE};
 
-use crate::layout::{builtin_default_layout, KeyboardLayout, ResolvedStep};
+use crate::layout::{builtin_default_layout, KeyboardLayout, ResolvedStep, ResolvedSteps};
 
 /// How long a key stays pressed before its release report is sent.
 pub const PASTE_KEY_HOLD: Duration = Duration::from_millis(30);
@@ -26,7 +26,7 @@ const HID_TAB: u8 = 0x2B;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PasteItem {
-    steps: Vec<ResolvedStep>,
+    steps: ResolvedSteps,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,19 +104,19 @@ impl PasteJob {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                     }
-                    Some(vec![ResolvedStep {
+                    Some(ResolvedSteps::single(ResolvedStep {
                         usage: HID_ENTER,
                         modifiers: modifiers::NONE,
-                    }])
+                    }))
                 }
-                '\n' => Some(vec![ResolvedStep {
+                '\n' => Some(ResolvedSteps::single(ResolvedStep {
                     usage: HID_ENTER,
                     modifiers: modifiers::NONE,
-                }]),
-                '\t' => Some(vec![ResolvedStep {
+                })),
+                '\t' => Some(ResolvedSteps::single(ResolvedStep {
                     usage: HID_TAB,
                     modifiers: modifiers::NONE,
-                }]),
+                })),
                 _ => layout.steps_for_char(ch),
             };
             match steps {

@@ -10,6 +10,7 @@ members = [
     "crates/kvm",
     "crates/mcp",
     "crates/app",
+    "crates/perf",
 ]
 
 [workspace.package]
@@ -27,6 +28,7 @@ openterface-kvm-essential-platform = { path = "crates/platform" }
 openterface-kvm-essential-video = { path = "crates/video" }
 openterface-kvm-essential-audio = { path = "crates/audio" }
 openterface-kvm-essential-kvm = { path = "crates/kvm" }
+openterface-kvm-essential-mcp = { path = "crates/mcp" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -62,6 +64,12 @@ windows = { version = "0.101", features = [
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Performance suite profile: release optimisations with debug assertions enabled
+# so the debug-only MCP crate is compiled and can be benchmarked.
+[profile.perf]
+inherits = "release"
+debug-assertions = true
 
 [profile.dev.package."*"]
 opt-level = 1

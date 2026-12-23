@@ -25,7 +25,7 @@ impl SharedFrameSlot {
     }
 
     /// Publish a frame, overwriting any frame the consumer has not taken yet.
-    pub fn publish(&self, frame: Frame) {
+    pub fn publish(&self, frame: impl Into<Arc<Frame>>) {
         let mut guard = lock_slot(&self.inner);
         guard.publish(frame);
         drop(guard);
@@ -87,13 +87,14 @@ impl SharedFrameSlot {
         }
     }
 
-    /// Take the newest frame, leaving the pending slot empty.
-    pub fn take(&self) -> Option<Frame> {
+    /// Take the newest pending frame as a shared `Arc`, leaving the pending
+    /// slot empty. The retained frame stays available to other readers.
+    pub fn take(&self) -> Option<Arc<Frame>> {
         lock_slot(&self.inner).take()
     }
 
     /// Wait up to `timeout` for a frame to be published, then take it.
-    pub fn take_timeout(&self, timeout: Duration) -> Option<Frame> {
+    pub fn take_timeout(&self, timeout: Duration) -> Option<Arc<Frame>> {
         let deadline = Instant::now() + timeout;
         let mut guard = lock_slot(&self.inner);
         loop {

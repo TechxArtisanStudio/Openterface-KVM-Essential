@@ -184,9 +184,15 @@
     "[": "Key_8",
     "\\": "Key_Backslash",
     "]": "Key_9",
-    "^": "Key_diaeresis",
+    "^": [
+      "Shift+Key_diaeresis",
+      "Key_Space"
+    ],
     "_": "Key_Minus",
-    "`": "Key_acute",
+    "`": [
+      "Shift+Key_acute",
+      "Key_Space"
+    ],
     "a": "Key_A",
     "b": "Key_B",
     "c": "Key_C",
@@ -216,19 +222,34 @@
     "{": "Key_7",
     "|": "Key_Bar",
     "}": "Key_0",
-    "~": "Key_diaeresis",
+    "~": [
+      "AltGr+Key_diaeresis",
+      "Key_Space"
+    ],
     "¡": "Key_1",
     "£": "Key_3",
     "¤": "Key_4",
     "§": "Key_Section",
-    "¨": "Key_diaeresis",
+    "¨": [
+      "Key_diaeresis",
+      "Key_diaeresis"
+    ],
     "«": "Key_4",
-    "¯": "Key_AsciiCircum",
+    "¯": [
+      "Shift+AltGr+Key_AsciiCircum",
+      "Key_Space"
+    ],
     "°": "Key_0",
-    "´": "Key_acute",
+    "´": [
+      "Key_acute",
+      "Key_acute"
+    ],
     "µ": "Key_M",
     "·": "Key_X",
-    "¸": "Key_acute",
+    "¸": [
+      "AltGr+Key_acute",
+      "Key_Space"
+    ],
     "»": "Key_3",
     "½": "Key_Section",
     "¿": "Key_Backslash",
@@ -258,14 +279,26 @@
     "Ʒ": "Key_Z",
     "ə": "Key_A",
     "ʒ": "Key_Z",
-    "ˀ": "Key_P",
-    "ˁ": "Key_P",
-    "ˇ": "Key_Apostrophe",
-    "˘": "Key_Apostrophe",
-    "˙": "Key_Colon",
-    "˚": "Key_Aring",
-    "˛": "Key_acute",
-    "˝": "Key_Aring",
+    "ˇ": [
+      "AltGr+Key_Apostrophe",
+      "Key_Space"
+    ],
+    "˘": [
+      "Shift+AltGr+Key_Apostrophe",
+      "Key_Space"
+    ],
+    "˙": [
+      "Shift+AltGr+Key_Colon",
+      "Key_Space"
+    ],
+    "˛": [
+      "Shift+AltGr+Key_acute",
+      "Key_Space"
+    ],
+    "˝": [
+      "AltGr+Key_Aring",
+      "Key_Space"
+    ],
     "ẞ": "Key_S",
     "–": "Key_Minus",
     "—": "Key_M",
@@ -320,13 +353,10 @@
     "X",
     "Y",
     "Z",
-    "^",
     "_",
-    "`",
     "¡",
     "¤",
     "«",
-    "¯",
     "°",
     "·",
     "»",
@@ -343,11 +373,6 @@
     "Œ",
     "Ə",
     "Ʒ",
-    "ˀ",
-    "˘",
-    "˙",
-    "˚",
-    "˛",
     "ẞ",
     "—",
     "‘",
@@ -365,15 +390,12 @@
     "{",
     "|",
     "}",
-    "~",
     "¡",
     "£",
     "«",
-    "¯",
     "°",
     "µ",
     "·",
-    "¸",
     "»",
     "¿",
     "Æ",
@@ -396,14 +418,6 @@
     "Ʒ",
     "ə",
     "ʒ",
-    "ˀ",
-    "ˁ",
-    "ˇ",
-    "˘",
-    "˙",
-    "˚",
-    "˛",
-    "˝",
     "ẞ",
     "–",
     "—",

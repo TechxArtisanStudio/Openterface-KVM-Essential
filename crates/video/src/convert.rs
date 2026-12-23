@@ -64,15 +64,22 @@ pub fn frame_to_rgba_into(
     match format {
         FrameFormat::Rgba8 => out.extend_from_slice(data),
         FrameFormat::Bgra8 => {
-            out.reserve(data.len());
-            for pixel in data.chunks_exact(4) {
-                out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+            out.resize(data.len(), 0);
+            for (dst, src) in out.chunks_exact_mut(4).zip(data.chunks_exact(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
             }
         }
         FrameFormat::Rgb24 => {
-            out.reserve(data.len() / 3 * 4);
-            for pixel in data.chunks_exact(3) {
-                out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            let out_len = data.len() / 3 * 4;
+            out.resize(out_len, 0);
+            for (dst, src) in out.chunks_exact_mut(4).zip(data.chunks_exact(3)) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
             }
         }
     }

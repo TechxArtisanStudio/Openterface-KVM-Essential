@@ -19,6 +19,12 @@
 //! [`KvmController`]: controller::KvmController
 //! [`McpServer`]: protocol::McpServer
 
+// MCP is a local debug-only capability. Release builds compile this crate as
+// an empty library even if a feature graph still references it; release
+// packaging/CI additionally builds the app with `--no-default-features` so
+// `crates/mcp` is not compiled at all.
+#![cfg(debug_assertions)]
+
 pub mod base64;
 pub mod controller;
 pub mod jsonrpc;

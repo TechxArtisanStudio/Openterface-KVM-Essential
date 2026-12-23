@@ -46,7 +46,7 @@ pub use keymap::KeyboardState;
 pub use layout::{
     builtin_default_layout, load_layouts_from_dir, parse_layout_json, HostModifiers, KeyStep,
     KeyboardLayout, LayoutCatalog, LayoutError, LayoutFileError, LayoutLoadReport, ResolvedStep,
-    DEFAULT_LAYOUT_ID,
+    ResolvedSteps, DEFAULT_LAYOUT_ID,
 };
 pub use media::{
     apple_fn_bits, apple_fn_packet, consumer_media_packet, media_packet, media_report,

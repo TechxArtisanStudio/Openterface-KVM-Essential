@@ -1,3 +1,12 @@
+[features]
+# MCP is a local debug-only feature: all MCP modules, CLI options, help text
+# and strings are additionally gated on `debug_assertions`, so release builds
+# never contain any MCP functionality even if the feature is left enabled.
+# Release/packaging/CI builds pass `--no-default-features` so `crates/mcp` is
+# not even compiled.
+default = ["mcp"]
+mcp = ["dep:openterface-kvm-essential-mcp"]
+
 [package]
 name = "openterface-kvm-essential-app"
 description = "Openterface KVM Essential host application and diagnostic CLI"
@@ -18,6 +27,7 @@ openterface-kvm-essential-video.workspace = true
 openterface-kvm-essential-audio.workspace = true
 openterface-kvm-essential-kvm.workspace = true
 openterface-kvm-essential-input.workspace = true
+openterface-kvm-essential-mcp = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sys-locale = "0.3.2"

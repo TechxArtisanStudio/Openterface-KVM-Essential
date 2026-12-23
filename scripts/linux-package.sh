@@ -69,7 +69,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 BIN="$TARGET_DIR/release/openterface-kvm-essential"
 if [ "${OPENTERFACE_KVM_ESSENTIAL_SKIP_BUILD:-0}" != "1" ] || [ ! -x "$BIN" ]; then
     echo "==> Building release binary"
-    cargo build --release --locked -p openterface-kvm-essential-app
+    cargo build --release --locked --no-default-features -p openterface-kvm-essential-app
 fi
 if [ ! -x "$BIN" ]; then
     echo "missing release binary: $BIN" >&2

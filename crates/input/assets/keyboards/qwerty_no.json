@@ -181,9 +181,15 @@
     "[": "Key_8",
     "\\": "Key_Backslash",
     "]": "Key_9",
-    "^": "Key_diaeresis",
+    "^": [
+      "Shift+Key_diaeresis",
+      "Key_Space"
+    ],
     "_": "Key_Minus",
-    "`": "Key_acute",
+    "`": [
+      "Shift+Key_acute",
+      "Key_Space"
+    ],
     "a": "Key_A",
     "b": "Key_B",
     "c": "Key_C",
@@ -213,7 +219,10 @@
     "{": "Key_7",
     "|": "Key_Bar",
     "}": "Key_0",
-    "~": "Key_diaeresis",
+    "~": [
+      "AltGr+Key_diaeresis",
+      "Key_Space"
+    ],
     "¡": "Key_1",
     "¢": "Key_E",
     "£": "Key_3",
@@ -221,7 +230,10 @@
     "¥": "Key_6",
     "¦": "Key_Bar",
     "§": "Key_Bar",
-    "¨": "Key_diaeresis",
+    "¨": [
+      "Key_diaeresis",
+      "Key_diaeresis"
+    ],
     "©": "Key_C",
     "ª": "Key_A",
     "«": "Key_Z",
@@ -231,11 +243,17 @@
     "±": "Key_Plus",
     "²": "Key_2",
     "³": "Key_3",
-    "´": "Key_acute",
+    "´": [
+      "AltGr+Key_acute",
+      "AltGr+Key_acute"
+    ],
     "µ": "Key_M",
     "¶": "Key_Bar",
     "·": "Key_Colon",
-    "¸": "Key_Comma",
+    "¸": [
+      "AltGr+Key_Comma",
+      "Key_Space"
+    ],
     "¹": "Key_1",
     "º": "Key_A",
     "»": "Key_X",
@@ -268,12 +286,18 @@
     "Œ": "Key_O",
     "œ": "Key_O",
     "ſ": "Key_W",
-    "ˀ": "Key_J",
-    "ˁ": "Key_J",
-    "ˇ": "Key_AsciiCircum",
-    "˚": "Key_Aring",
-    "˛": "Key_Comma",
-    "˝": "Key_Apostrophe",
+    "ˇ": [
+      "Shift+AltGr+Key_AsciiCircum",
+      "Key_Space"
+    ],
+    "˛": [
+      "Shift+AltGr+Key_Comma",
+      "Key_Space"
+    ],
+    "˝": [
+      "AltGr+Key_Apostrophe",
+      "Key_Space"
+    ],
     "Π": "Key_P",
     "Ω": "Key_Q",
     "π": "Key_P",
@@ -337,9 +361,7 @@
     "X",
     "Y",
     "Z",
-    "^",
     "_",
-    "`",
     "¢",
     "¤",
     "§",
@@ -366,10 +388,6 @@
     "Ł",
     "Ŋ",
     "Œ",
-    "ˁ",
-    "ˇ",
-    "˚",
-    "˛",
     "Π",
     "Ω",
     "ẞ",
@@ -389,7 +407,6 @@
     "]",
     "{",
     "}",
-    "~",
     "¡",
     "¢",
     "£",
@@ -404,11 +421,9 @@
     "±",
     "²",
     "³",
-    "´",
     "µ",
     "¶",
     "·",
-    "¸",
     "¹",
     "º",
     "»",
@@ -435,12 +450,6 @@
     "Œ",
     "œ",
     "ſ",
-    "ˀ",
-    "ˁ",
-    "ˇ",
-    "˚",
-    "˛",
-    "˝",
     "Π",
     "Ω",
     "π",

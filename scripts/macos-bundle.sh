@@ -38,7 +38,7 @@ cd "$ROOT"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 if [ "$PROFILE" = "release" ]; then
-    cargo build --release -p openterface-kvm-essential-app
+    cargo build --release --no-default-features -p openterface-kvm-essential-app
     BIN="$ROOT/target/release/openterface-kvm-essential"
 else
     cargo build -p openterface-kvm-essential-app

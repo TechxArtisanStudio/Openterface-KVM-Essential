@@ -1666,6 +1666,7 @@ dependencies = [
  "openterface-kvm-essential-core",
  "openterface-kvm-essential-input",
  "openterface-kvm-essential-kvm",
+ "openterface-kvm-essential-mcp",
  "openterface-kvm-essential-platform",
  "openterface-kvm-essential-video",
  "serde",
@@ -1727,6 +1728,19 @@ dependencies = [
 name = "openterface-kvm-essential-mcp"
 version = "0.1.0"
 dependencies = [
+ "openterface-kvm-essential-input",
+ "serde_json",
+]
+
+[[package]]
+name = "openterface-kvm-essential-perf"
+version = "0.1.0"
+dependencies = [
+ "openterface-kvm-essential-audio",
+ "openterface-kvm-essential-core",
+ "openterface-kvm-essential-input",
+ "openterface-kvm-essential-mcp",
+ "openterface-kvm-essential-video",
  "serde_json",
 ]
 

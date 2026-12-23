@@ -20,6 +20,7 @@
 //! it can be unit-tested offline and reused by the router and paste planner.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -161,6 +162,105 @@ pub struct ResolvedStep {
     pub modifiers: u8,
 }
 
+/// Inline capacity for [`ResolvedSteps`] (built-in layouts use at most two
+/// steps per character; dead-key fallbacks beyond this spill to a `Vec`).
+const INLINE_RESOLVED_STEPS: usize = 4;
+
+/// Ordered key steps for one character, stored inline for up to
+/// [`INLINE_RESOLVED_STEPS`] steps so layout resolution does not allocate on
+/// the input hot path.
+#[derive(Debug, Clone)]
+pub struct ResolvedSteps {
+    inline: [ResolvedStep; INLINE_RESOLVED_STEPS],
+    len: u8,
+    extra: Option<Vec<ResolvedStep>>,
+}
+
+impl ResolvedSteps {
+    const EMPTY_STEP: ResolvedStep = ResolvedStep {
+        usage: 0,
+        modifiers: 0,
+    };
+
+    fn inline(steps: [ResolvedStep; INLINE_RESOLVED_STEPS], len: usize) -> Self {
+        Self {
+            inline: steps,
+            len: len as u8,
+            extra: None,
+        }
+    }
+
+    pub(crate) fn single(step: ResolvedStep) -> Self {
+        let mut inline = [Self::EMPTY_STEP; INLINE_RESOLVED_STEPS];
+        inline[0] = step;
+        Self::inline(inline, 1)
+    }
+
+    fn from_vec(steps: Vec<ResolvedStep>) -> Self {
+        Self {
+            inline: [Self::EMPTY_STEP; INLINE_RESOLVED_STEPS],
+            len: 0,
+            extra: Some(steps),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[ResolvedStep] {
+        match &self.extra {
+            Some(steps) => steps,
+            None => &self.inline[..usize::from(self.len)],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, ResolvedStep> {
+        self.as_slice().iter()
+    }
+}
+
+impl Deref for ResolvedSteps {
+    type Target = [ResolvedStep];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for ResolvedSteps {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for ResolvedSteps {}
+
+impl PartialEq<Vec<ResolvedStep>> for ResolvedSteps {
+    fn eq(&self, other: &Vec<ResolvedStep>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<[ResolvedStep]> for ResolvedSteps {
+    fn eq(&self, other: &[ResolvedStep]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<'a> IntoIterator for &'a ResolvedSteps {
+    type Item = &'a ResolvedStep;
+    type IntoIter = std::slice::Iter<'a, ResolvedStep>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 /// One target keyboard layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyboardLayout {
@@ -218,8 +318,9 @@ impl KeyboardLayout {
         if let Some(ch) = parse_unicode_ref(trimmed) {
             return self.unicode_map.get(&ch).copied();
         }
-        let normalized = normalize_key_name(trimmed);
-        lookup_key_usage_in(&self.key_map, &normalized)
+        with_normalized_key_name(trimmed, |normalized| {
+            lookup_key_usage_in(&self.key_map, normalized)
+        })
     }
 
     /// Modifier bits required for a character because it lives in
@@ -257,23 +358,50 @@ impl KeyboardLayout {
     /// is used as a direct fallback. The result includes the character-level
     /// Shift/AltGr modifiers derived from `need_shift_keys` /
     /// `need_altgr_keys` merged with any `Shift+`/`AltGr+` step prefixes.
-    pub fn steps_for_char(&self, c: char) -> Option<Vec<ResolvedStep>> {
+    ///
+    /// The common one/two-step case is stored inline in [`ResolvedSteps`] and
+    /// performs no heap allocation.
+    pub fn steps_for_char(&self, c: char) -> Option<ResolvedSteps> {
         let char_mods = self.modifier_bits_for_char(c);
         if let Some(steps) = self.char_mapping.get(&c) {
             if steps.is_empty() {
                 return None;
             }
+            if steps.len() <= INLINE_RESOLVED_STEPS {
+                let mut inline = [ResolvedSteps::EMPTY_STEP; INLINE_RESOLVED_STEPS];
+                for (slot, step) in inline.iter_mut().zip(steps) {
+                    *slot = self.resolve_step(step, char_mods)?;
+                }
+                return Some(ResolvedSteps::inline(inline, steps.len()));
+            }
             let mut resolved = Vec::with_capacity(steps.len());
             for step in steps {
                 resolved.push(self.resolve_step(step, char_mods)?);
             }
-            return Some(resolved);
+            return Some(ResolvedSteps::from_vec(resolved));
         }
         let usage = *self.unicode_map.get(&c)?;
-        Some(vec![ResolvedStep {
+        Some(ResolvedSteps::single(ResolvedStep {
             usage,
             modifiers: char_mods,
-        }])
+        }))
+    }
+
+    /// Resolve `c` only when it maps to exactly one key step, without
+    /// allocating or materializing the full step list.
+    pub fn single_step_for_char(&self, c: char) -> Option<ResolvedStep> {
+        let char_mods = self.modifier_bits_for_char(c);
+        if let Some(steps) = self.char_mapping.get(&c) {
+            if steps.len() != 1 {
+                return None;
+            }
+            return self.resolve_step(&steps[0], char_mods);
+        }
+        let usage = *self.unicode_map.get(&c)?;
+        Some(ResolvedStep {
+            usage,
+            modifiers: char_mods,
+        })
     }
 
     /// True when [`Self::steps_for_char`] can produce `c`.
@@ -301,27 +429,21 @@ impl KeyboardLayout {
             return None;
         }
         if let Some(ch) = parse_unicode_ref(trimmed) {
-            let steps = self.steps_for_char(ch)?;
-            return if steps.len() == 1 {
-                Some(steps[0])
-            } else {
-                None
-            };
+            return self.single_step_for_char(ch);
         }
-        let normalized = normalize_key_name(trimmed);
-        if !host_modifiers.is_shortcut() {
-            if let Some(ch) = char_for_normalized_key(&normalized) {
-                if let Some(steps) = self.steps_for_char(ch) {
-                    if steps.len() == 1 {
-                        return Some(steps[0]);
+        with_normalized_key_name(trimmed, |normalized| {
+            if !host_modifiers.is_shortcut() {
+                if let Some(ch) = char_for_normalized_key(normalized) {
+                    if let Some(step) = self.single_step_for_char(ch) {
+                        return Some(step);
                     }
                 }
             }
-        }
-        let usage = lookup_key_usage_in(&self.key_map, &normalized)?;
-        Some(ResolvedStep {
-            usage,
-            modifiers: modifiers::NONE,
+            let usage = lookup_key_usage_in(&self.key_map, normalized)?;
+            Some(ResolvedStep {
+                usage,
+                modifiers: modifiers::NONE,
+            })
         })
     }
 
@@ -717,11 +839,42 @@ pub fn normalize_key_name(raw: &str) -> String {
     }
 }
 
+/// Run `f` with the normalized key name, avoiding a heap allocation for the
+/// common short ASCII names by formatting into a stack buffer.
+fn with_normalized_key_name<R>(raw: &str, f: impl FnOnce(&str) -> R) -> R {
+    const BUFFER: usize = 64;
+    let trimmed = raw.trim();
+    let already_prefixed = starts_with_ignore_ascii_case(trimmed, b"u+")
+        || starts_with_ignore_ascii_case(trimmed, b"key_");
+    let prefix_len = usize::from(!already_prefixed) * 4;
+    let total = prefix_len + trimmed.len();
+    if trimmed.is_ascii() && total <= BUFFER {
+        let mut buffer = [0u8; BUFFER];
+        if !already_prefixed {
+            buffer[..4].copy_from_slice(b"key_");
+        }
+        for (slot, byte) in buffer[prefix_len..total].iter_mut().zip(trimmed.bytes()) {
+            *slot = byte.to_ascii_lowercase();
+        }
+        f(std::str::from_utf8(&buffer[..total]).expect("ASCII key name"))
+    } else {
+        let normalized = normalize_key_name(raw);
+        f(&normalized)
+    }
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &[u8]) -> bool {
+    text.len() >= prefix.len() && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 fn parse_unicode_ref(raw: &str) -> Option<char> {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let hex = lower.strip_prefix("u+")?;
-    if hex.is_empty() || hex.len() > 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || !bytes[0].eq_ignore_ascii_case(&b'u') || bytes[1] != b'+' {
+        return None;
+    }
+    let hex = &trimmed[2..];
+    if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let code = u32::from_str_radix(hex, 16).ok()?;
@@ -965,6 +1118,12 @@ fn char_for_normalized_key(normalized: &str) -> Option<char> {
 mod tests {
     use super::*;
 
+    fn resolved_vec(layout: &KeyboardLayout, ch: char) -> Option<Vec<ResolvedStep>> {
+        layout
+            .steps_for_char(ch)
+            .map(|steps| steps.as_slice().to_vec())
+    }
+
     fn builtin(id: &str) -> KeyboardLayout {
         LayoutCatalog::builtin()
             .get(id)
@@ -1017,7 +1176,7 @@ mod tests {
             // Every parsed character mapping resolves through the public API.
             for ch in layout.char_mapping.keys() {
                 assert!(
-                    layout.steps_for_char(*ch).is_some(),
+                    resolved_vec(layout, *ch).is_some(),
                     "{}: cannot resolve char {ch:?}",
                     layout.id
                 );
@@ -1025,7 +1184,7 @@ mod tests {
             // Every unicode_map entry resolves even without char_mapping.
             for ch in layout.unicode_map.keys() {
                 assert!(
-                    layout.steps_for_char(*ch).is_some(),
+                    resolved_vec(layout, *ch).is_some(),
                     "{}: cannot resolve U+{:04X}",
                     layout.id,
                     *ch as u32
@@ -1056,7 +1215,7 @@ mod tests {
 
         // '@' is AltGr+Q on a German target.
         assert_eq!(
-            de.steps_for_char('@'),
+            resolved_vec(&de, '@'),
             Some(vec![ResolvedStep {
                 usage: 0x14,
                 modifiers: modifiers::RALT,
@@ -1074,21 +1233,21 @@ mod tests {
 
         // Umlauts use dedicated key names and only need Shift when uppercase.
         assert_eq!(
-            de.steps_for_char('ä'),
+            resolved_vec(&de, 'ä'),
             Some(vec![ResolvedStep {
                 usage: de.key_usage("Key_Adiaeresis").unwrap(),
                 modifiers: 0,
             }])
         );
         assert_eq!(
-            de.steps_for_char('Ä'),
+            resolved_vec(&de, 'Ä'),
             Some(vec![ResolvedStep {
                 usage: de.key_usage("Key_Adiaeresis").unwrap(),
                 modifiers: modifiers::LSHIFT,
             }])
         );
         assert_eq!(
-            de.steps_for_char('ß'),
+            resolved_vec(&de, 'ß'),
             Some(vec![ResolvedStep {
                 usage: de.key_usage("Key_ssharp").unwrap(),
                 modifiers: 0,
@@ -1099,14 +1258,14 @@ mod tests {
         assert_eq!(de.unicode_map[&'€'], 0x08);
         assert_eq!(de.unicode_map[&'µ'], 0x10);
         assert_eq!(
-            de.steps_for_char('€'),
+            resolved_vec(&de, '€'),
             Some(vec![ResolvedStep {
                 usage: 0x08,
                 modifiers: modifiers::RALT,
             }])
         );
         assert_eq!(
-            de.steps_for_char('µ'),
+            resolved_vec(&de, 'µ'),
             Some(vec![ResolvedStep {
                 usage: 0x10,
                 modifiers: modifiers::RALT,
@@ -1114,7 +1273,7 @@ mod tests {
         );
         // ° is Shift+^ (0x35), not AltGr.
         assert_eq!(
-            de.steps_for_char('°'),
+            resolved_vec(&de, '°'),
             Some(vec![ResolvedStep {
                 usage: 0x35,
                 modifiers: modifiers::LSHIFT,
@@ -1151,7 +1310,7 @@ mod tests {
         );
         assert_eq!(fr.key_usage("Key_Ampersand"), Some(0x1E));
         assert_eq!(
-            fr.steps_for_char('1'),
+            resolved_vec(&fr, '1'),
             Some(vec![ResolvedStep {
                 usage: 0x1E,
                 modifiers: modifiers::LSHIFT,
@@ -1161,7 +1320,7 @@ mod tests {
         // € via unicode_map + AltGr.
         assert_eq!(fr.unicode_map[&'€'], 0x08);
         assert_eq!(
-            fr.steps_for_char('€'),
+            resolved_vec(&fr, '€'),
             Some(vec![ResolvedStep {
                 usage: 0x08,
                 modifiers: modifiers::RALT,
@@ -1170,7 +1329,7 @@ mod tests {
 
         // Dead-key sequences: â = ^ then a; ë = Shift+¨ then e.
         assert_eq!(
-            fr.steps_for_char('â'),
+            resolved_vec(&fr, 'â'),
             Some(vec![
                 ResolvedStep {
                     usage: fr.key_usage("Key_Dead_Circumflex").unwrap(),
@@ -1183,7 +1342,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            fr.steps_for_char('ë'),
+            resolved_vec(&fr, 'ë'),
             Some(vec![
                 ResolvedStep {
                     usage: fr.key_usage("Key_Dead_Diaeresis").unwrap(),
@@ -1209,7 +1368,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            uk.steps_for_char('@'),
+            resolved_vec(&uk, '@'),
             Some(vec![ResolvedStep {
                 usage: uk.key_usage("Key_Apostrophe").unwrap(),
                 modifiers: modifiers::LSHIFT,
@@ -1243,7 +1402,7 @@ mod tests {
         );
         // ¥ is reachable from the plain character table too.
         assert_eq!(
-            jp.steps_for_char('¥'),
+            resolved_vec(&jp, '¥'),
             Some(vec![ResolvedStep {
                 usage: 0x89,
                 modifiers: 0,
@@ -1327,6 +1486,37 @@ mod tests {
     }
 
     #[test]
+    fn resolved_steps_spill_past_inline_capacity_without_losing_order() {
+        let json = r#"{
+            "name": "Spill",
+            "key_map": {
+                "Key_A": "0x04",
+                "Key_B": "0x05",
+                "Key_C": "0x06",
+                "Key_D": "0x07",
+                "Key_E": "0x08"
+            },
+            "char_mapping": {
+                "a": "Key_A",
+                "x": ["Key_A", "Key_B", "Key_C", "Key_D", "Key_E"]
+            }
+        }"#;
+        let layout = parse_layout_json("spill", json).expect("parse spill layout");
+        let single = layout.single_step_for_char('a').expect("single step");
+        assert_eq!(single.usage, 0x04);
+        assert_eq!(layout.single_step_for_char('x'), None);
+
+        let steps = layout.steps_for_char('x').expect("five steps");
+        assert_eq!(steps.len(), 5);
+        assert_eq!(
+            steps.iter().map(|step| step.usage).collect::<Vec<_>>(),
+            vec![0x04, 0x05, 0x06, 0x07, 0x08]
+        );
+        assert!(layout.has_char('x'));
+        assert_eq!(layout.steps_for_char('q'), None);
+    }
+
+    #[test]
     fn tolerant_parsing_handles_qt_quirks_and_records_warnings() {
         let json = r#"{
             "name": "Test Layout",
@@ -1363,28 +1553,28 @@ mod tests {
         assert_eq!(layout.unicode_map[&'Ç'], 0x22);
 
         assert_eq!(
-            layout.steps_for_char('a'),
+            resolved_vec(&layout, 'a'),
             Some(vec![ResolvedStep {
                 usage: 0x1C,
                 modifiers: modifiers::LSHIFT,
             }])
         );
         assert_eq!(
-            layout.steps_for_char('ç'),
+            resolved_vec(&layout, 'ç'),
             Some(vec![ResolvedStep {
                 usage: 0x22,
                 modifiers: 0,
             }])
         );
         assert_eq!(
-            layout.steps_for_char('é'),
+            resolved_vec(&layout, 'é'),
             Some(vec![ResolvedStep {
                 usage: 0x2E,
                 modifiers: 0,
             }])
         );
         assert_eq!(
-            layout.steps_for_char('ê'),
+            resolved_vec(&layout, 'ê'),
             Some(vec![
                 ResolvedStep {
                     usage: 0x2E,

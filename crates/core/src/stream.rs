@@ -36,6 +36,8 @@ impl Frame {
 #[derive(Debug, Default)]
 pub struct StreamParser {
     buffer: Vec<u8>,
+    /// Index of the first unconsumed byte in `buffer`.
+    start: usize,
     dropped_bytes: usize,
 }
 
@@ -46,6 +48,7 @@ impl StreamParser {
 
     /// Append received bytes.
     pub fn push(&mut self, data: &[u8]) {
+        self.reclaim();
         self.buffer.extend_from_slice(data);
     }
 
@@ -56,39 +59,62 @@ impl StreamParser {
 
     /// Number of bytes currently buffered (incomplete packet).
     pub fn buffered(&self) -> usize {
-        self.buffer.len()
+        self.buffer.len() - self.start
+    }
+
+    /// Move the unconsumed tail to the front once enough leading bytes have
+    /// been consumed, keeping consumption amortized O(1) per byte.
+    fn reclaim(&mut self) {
+        if self.start == 0 {
+            return;
+        }
+        if self.start == self.buffer.len() {
+            self.buffer.clear();
+            self.start = 0;
+        } else if self.start >= 4096 && self.start * 2 >= self.buffer.len() {
+            self.buffer.copy_within(self.start.., 0);
+            self.buffer.truncate(self.buffer.len() - self.start);
+            self.start = 0;
+        }
     }
 
     /// Pop the next complete frame, or `None` if more bytes are needed.
     pub fn next_frame(&mut self) -> Option<Frame> {
-        match find_header(&self.buffer) {
+        let pending = &self.buffer[self.start..];
+        match find_header(pending) {
             Some(0) => {}
             Some(index) => {
                 self.dropped_bytes += index;
-                self.buffer.drain(..index);
+                self.start += index;
             }
             None => {
                 // Keep a trailing 0x57: it may be the first header byte.
-                let keep = usize::from(self.buffer.last() == Some(&HEADER_0));
-                let drop = self.buffer.len() - keep;
+                let keep = usize::from(pending.last() == Some(&HEADER_0));
+                let drop = pending.len() - keep;
                 self.dropped_bytes += drop;
-                self.buffer.drain(..drop);
+                self.start += drop;
+                self.reclaim();
                 return None;
             }
         }
 
-        if self.buffer.len() < HEADER_LEN {
+        let pending = &self.buffer[self.start..];
+        if pending.len() < HEADER_LEN {
+            self.reclaim();
             return None;
         }
 
-        let payload_len = usize::from(self.buffer[4]);
+        let payload_len = usize::from(pending[4]);
         let total = HEADER_LEN + payload_len + 1;
         debug_assert!(total <= MAX_PACKET_SIZE);
-        if self.buffer.len() < total {
+        if pending.len() < total {
+            self.reclaim();
             return None;
         }
 
-        let raw: Vec<u8> = self.buffer.drain(..total).collect();
+        let raw = pending[..total].to_vec();
+        self.start += total;
+        self.reclaim();
         let (packet, status) = parse_ch9329_packet_lenient(&raw);
         Some(Frame {
             raw,

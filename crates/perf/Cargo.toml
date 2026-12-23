@@ -1,0 +1,27 @@
+[package]
+name = "openterface-kvm-essential-perf"
+description = "Zero-dependency performance test suite with latency budgets for Openterface KVM Essential"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "openterface-kvm-essential-perf"
+path = "src/main.rs"
+
+[dependencies]
+openterface-kvm-essential-core.workspace = true
+openterface-kvm-essential-input.workspace = true
+openterface-kvm-essential-video.workspace = true
+openterface-kvm-essential-audio.workspace = true
+openterface-kvm-essential-mcp = { workspace = true, optional = true }
+serde_json.workspace = true
+
+[features]
+default = []
+# MCP is a debug-only crate (`#![cfg(debug_assertions)]`); its benchmarks are
+# compiled with `--profile perf --features mcp`.
+mcp = ["dep:openterface-kvm-essential-mcp"]

@@ -45,7 +45,7 @@ options=('!lto')
 
 build() {
     cd "${pkgname}-${pkgver}"
-    cargo build --release --locked -p openterface-kvm-essential-app
+    cargo build --release --locked --no-default-features -p openterface-kvm-essential-app
 }
 
 package() {

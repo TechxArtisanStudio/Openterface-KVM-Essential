@@ -17,6 +17,12 @@ use std::path::PathBuf;
 use openterface_kvm_essential_core::input::modifiers;
 use openterface_kvm_essential_input::{HostModifiers, KeyboardLayout, LayoutCatalog, ResolvedStep};
 
+fn resolved_vec(layout: &KeyboardLayout, ch: char) -> Option<Vec<ResolvedStep>> {
+    layout
+        .steps_for_char(ch)
+        .map(|steps| steps.as_slice().to_vec())
+}
+
 const LAYOUT_IDS: [&str; 14] = [
     "azerty_be",
     "azerty_ch_fr",
@@ -87,10 +93,9 @@ fn xkb_character_matrix_matches_all_builtin_layouts() {
         let steps = layout
             .steps_for_char(ch)
             .unwrap_or_else(|| panic!("{id}: missing char {ch:?}"));
-        assert_eq!(
-            steps.len(),
-            1,
-            "{id}: {ch:?} should resolve to one key step"
+        assert!(
+            !steps.is_empty() && steps.len() <= 2,
+            "{id}: {ch:?} should resolve to one physical step plus at most one dead-key commit step"
         );
         assert_eq!(steps[0].usage, usage, "{id}: {ch:?} usage via {key_name}");
         assert_eq!(
@@ -98,19 +103,39 @@ fn xkb_character_matrix_matches_all_builtin_layouts() {
             "{id}: {ch:?} modifiers via {key_name}"
         );
 
-        let expected_bits = (if layout.need_shift_keys.contains(&ch) {
-            modifiers::LSHIFT
+        if steps.len() == 1 {
+            let expected_bits = (if layout.need_shift_keys.contains(&ch) {
+                modifiers::LSHIFT
+            } else {
+                0
+            }) | (if layout.need_altgr_keys.contains(&ch) {
+                modifiers::RALT
+            } else {
+                0
+            });
+            assert_eq!(
+                mods, expected_bits,
+                "{id}: {ch:?} modifier sets disagree with steps_for_char"
+            );
         } else {
-            0
-        }) | (if layout.need_altgr_keys.contains(&ch) {
-            modifiers::RALT
-        } else {
-            0
-        });
-        assert_eq!(
-            mods, expected_bits,
-            "{id}: {ch:?} modifier sets disagree with steps_for_char"
-        );
+            // A standalone dead-key character commits literally with Space or
+            // by repeating the same dead key (Compose dead+dead -> spacing
+            // accent). The commit step never carries character-level modifiers.
+            assert!(
+                !layout.need_shift_keys.contains(&ch) && !layout.need_altgr_keys.contains(&ch),
+                "{id}: {ch:?} multi-step mapping must not carry char-level modifiers"
+            );
+            let space_usage = layout
+                .key_usage("Key_Space")
+                .unwrap_or_else(|| panic!("{id}: missing Key_Space"));
+            let space_commit = steps[1].usage == space_usage && steps[1].modifiers == 0;
+            let repeat_commit = steps[1] == steps[0];
+            assert!(
+                space_commit || repeat_commit,
+                "{id}: {ch:?} second step must commit the dead key (got {:?})",
+                steps[1]
+            );
+        }
     }
 
     assert!(
@@ -127,23 +152,39 @@ fn builtin_layouts_cover_printable_ascii_and_self_consistent_tables() {
         let usages: HashSet<u8> = layout.key_map.values().copied().collect();
 
         // Every built-in layout must be able to paste all printable ASCII.
+        // Dead-key accent punctuation stays ASCII: a second step commits the
+        // standalone spacing character (Space or the same dead key twice).
+        let space_usage = layout
+            .key_usage("Key_Space")
+            .unwrap_or_else(|| panic!("{}: missing Key_Space", layout.id));
         for code in 0x20u8..=0x7E {
             let ch = code as char;
             let steps = layout
                 .steps_for_char(ch)
                 .unwrap_or_else(|| panic!("{}: missing printable ASCII {ch:?}", layout.id));
-            assert_eq!(
-                steps.len(),
-                1,
-                "{}: ASCII {ch:?} should be single-step",
-                layout.id
-            );
             assert!(
-                usages.contains(&steps[0].usage),
-                "{}: ASCII {ch:?} usage {:#04x} missing from key_map",
+                !steps.is_empty() && steps.len() <= 2,
+                "{}: ASCII {ch:?} has unexpected step count {}",
                 layout.id,
-                steps[0].usage
+                steps.len()
             );
+            for step in &steps {
+                assert!(
+                    usages.contains(&step.usage),
+                    "{}: ASCII {ch:?} usage {:#04x} missing from key_map",
+                    layout.id,
+                    step.usage
+                );
+            }
+            if steps.len() == 2 {
+                let space_commit = steps[1].usage == space_usage && steps[1].modifiers == 0;
+                let repeat_commit = steps[1] == steps[0];
+                assert!(
+                    space_commit || repeat_commit,
+                    "{}: ASCII {ch:?} second step must commit its dead key",
+                    layout.id
+                );
+            }
         }
 
         // Character-level modifier sets must only name mapped characters.
@@ -350,7 +391,7 @@ fn dead_key_sequences_resolve_to_expected_usage_and_modifiers() {
             })
             .collect();
         assert_eq!(
-            layout.steps_for_char(*ch),
+            resolved_vec(layout, *ch),
             Some(expected),
             "{id}: dead-key sequence for {ch:?}"
         );
@@ -366,4 +407,82 @@ fn dead_key_sequences_resolve_to_expected_usage_and_modifiers() {
             modifiers: 0,
         })
     );
+}
+
+#[test]
+fn standalone_dead_key_chars_commit_literally_or_are_unsupported() {
+    let catalog = catalog();
+    let space = |layout: &KeyboardLayout| ResolvedStep {
+        usage: layout.key_usage("Key_Space").expect("Key_Space"),
+        modifiers: modifiers::NONE,
+    };
+    let step = |layout: &KeyboardLayout, key: &str, modifiers: u8| ResolvedStep {
+        usage: layout
+            .key_usage(key)
+            .unwrap_or_else(|| panic!("{}: missing key {key}", layout.id)),
+        modifiers,
+    };
+
+    // Belgian AZERTY: dead key steps followed by Space commit the spacing
+    // accent; diaeresis/acute repeat the dead key (Compose dead+dead -> spacing
+    // accent) because dead+Space yields quote characters instead.
+    let be = catalog.get("azerty_be").expect("azerty_be");
+    assert_eq!(
+        resolved_vec(be, '`'),
+        Some(vec![step(be, "Key_mu", modifiers::RALT), space(be),])
+    );
+    let diaeresis = resolved_vec(be, '¨').expect("¨");
+    assert_eq!(
+        diaeresis,
+        vec![
+            step(be, "Key_AsciiCircum", modifiers::LSHIFT),
+            step(be, "Key_AsciiCircum", modifiers::LSHIFT),
+        ]
+    );
+
+    // Spanish layout: caron/double-acute/ring-above were previously swapped
+    // between physical keys. Caron and double acute now land on the right dead
+    // keys with a Space commit; ring above/hook/horn have no Compose literal
+    // and are reported unsupported instead of typing the wrong character.
+    let es = catalog.get("qwerty_es").expect("qwerty_es");
+    assert_eq!(
+        resolved_vec(es, 'ˇ'),
+        Some(vec![
+            step(es, "Key_acute", modifiers::LSHIFT | modifiers::RALT),
+            space(es),
+        ])
+    );
+    assert_eq!(
+        resolved_vec(es, '˝'),
+        Some(vec![
+            step(es, "Key_Ntilde", modifiers::LSHIFT | modifiers::RALT),
+            space(es),
+        ])
+    );
+    assert_eq!(resolved_vec(es, '˚'), None);
+    assert_eq!(resolved_vec(es, 'ˀ'), None);
+    assert_eq!(resolved_vec(es, 'ˁ'), None);
+
+    // German QWERTZ: dead circumflex commits with Space.
+    let de = catalog.get("qwertz_de").expect("qwertz_de");
+    assert_eq!(
+        resolved_vec(de, '^'),
+        Some(vec![
+            step(de, "Key_AsciiCircum", modifiers::NONE),
+            space(de)
+        ])
+    );
+
+    // U+02C0/U+02C1/U+02DA have no keyboard-only XKB/Compose literal on any
+    // built-in layout, so they must not be advertised as typeable.
+    for layout in catalog.layouts() {
+        for ch in ['ˀ', 'ˁ', '˚'] {
+            assert_eq!(
+                resolved_vec(layout, ch),
+                None,
+                "{}: {ch:?} should be unsupported",
+                layout.id
+            );
+        }
+    }
 }

@@ -35,7 +35,7 @@ use openterface_kvm_essential_core::input::{
 use openterface_kvm_essential_core::CoreResult;
 
 use crate::capture::MouseMode;
-use crate::keymap::KeyboardState;
+use crate::keymap::{KeyboardState, MAX_PRESSED_KEYS};
 use crate::layout::{builtin_default_layout, HostModifiers, KeyboardLayout, ResolvedStep};
 use crate::mouse::{
     MouseButton, MouseState, RelativeMotion, Viewport, ABS_MAX, DEFAULT_MAX_REL_PACKETS, REL_STEP,
@@ -400,7 +400,10 @@ impl InputRouter {
                 return Ok(None);
             }
             let auto_modifiers = resolved.modifiers & AUTO_MODIFIER_MASK;
-            let keys_before = self.keyboard.pressed_keys().to_vec();
+            let mut keys_before = [0u8; MAX_PRESSED_KEYS];
+            let before = self.keyboard.pressed_keys();
+            let before_len = before.len();
+            keys_before[..before_len].copy_from_slice(before);
             self.pressed_keys.push(PressedKey {
                 key,
                 usage,
@@ -409,7 +412,7 @@ impl InputRouter {
             self.recompute_auto_modifiers();
             self.apply_modifiers();
             self.keyboard.press_usage(usage);
-            if keys_before.as_slice() == self.keyboard.pressed_keys() {
+            if self.keyboard.pressed_keys() == &keys_before[..before_len] {
                 // 6-key rollover limit reached (or usage already present):
                 // keep the key tracked so its release is a no-op, but drop the
                 // modifiers injected for a key that never reached the report.
@@ -427,12 +430,15 @@ impl InputRouter {
             };
             let entry = self.pressed_keys.remove(index);
             let modifiers_before = self.keyboard.modifiers();
-            let keys_before = self.keyboard.pressed_keys().to_vec();
+            let mut keys_before = [0u8; MAX_PRESSED_KEYS];
+            let before = self.keyboard.pressed_keys();
+            let before_len = before.len();
+            keys_before[..before_len].copy_from_slice(before);
             self.keyboard.release_usage(entry.usage);
             self.recompute_auto_modifiers();
             self.apply_modifiers();
             if modifiers_before == self.keyboard.modifiers()
-                && keys_before.as_slice() == self.keyboard.pressed_keys()
+                && self.keyboard.pressed_keys() == &keys_before[..before_len]
             {
                 return Ok(None);
             }
@@ -472,10 +478,8 @@ impl InputRouter {
         let host = self.effective_host_modifiers(host_modifiers);
         if !host.is_shortcut() {
             if let Some(ch) = text {
-                if let Some(steps) = self.layout.steps_for_char(ch) {
-                    if steps.len() == 1 {
-                        return Some(steps[0]);
-                    }
+                if let Some(step) = self.layout.single_step_for_char(ch) {
+                    return Some(step);
                 }
             }
         }

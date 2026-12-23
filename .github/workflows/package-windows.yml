@@ -72,7 +72,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release
-        run: cargo build --release --locked -p openterface-kvm-essential-app
+        run: cargo build --release --locked --no-default-features -p openterface-kvm-essential-app
 
       - name: Smoke test CLI
         run: .\target\release\openterface-kvm-essential.exe --version
