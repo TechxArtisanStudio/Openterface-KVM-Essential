@@ -193,7 +193,6 @@ cargo run -p openterface-kvm-essential-app -- --preview
 - [界面多语言方案](docs/UI_MultiLanguage_Plan.md)
 - [Windows 支持方案](docs/Windows_Support_Plan.md)
 - [性能测试与预算](docs/Performance_Tests.md)
-- [截图 MCP 方案](docs/Screenshot_MCP_Plan.md)
 
 ## 许可证
 
