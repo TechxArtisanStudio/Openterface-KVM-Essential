@@ -96,8 +96,10 @@ pub fn negotiate_format(
         .find(|preferred| available.contains(preferred))
 }
 
-/// Pick a format using the driver's preferred format when supported, otherwise
-/// fall back to [`default_preferences`].
+/// Pick a format using the driver's preferred format when supported,
+/// otherwise fall back to [`default_preferences`], and finally to
+/// [`fallback_format`] when the device advertises none of the preferred
+/// formats.
 pub fn select_format(
     preferred: Option<VideoFormat>,
     available: &[VideoFormat],
@@ -108,7 +110,48 @@ pub fn select_format(
         }
     }
     let preferences = default_preferences();
-    negotiate_format(available, &preferences)
+    negotiate_format(available, &preferences).or_else(|| fallback_format(available))
+}
+
+/// Pixel-format tier used by [`fallback_format`]: MJPEG is cheapest over USB,
+/// followed by YUY2, NV12 and BGRA.
+fn fallback_pixel_rank(format: PixelFormat) -> u8 {
+    match format {
+        PixelFormat::Mjpeg => 4,
+        PixelFormat::Yuy2 => 3,
+        PixelFormat::Nv12 => 2,
+        PixelFormat::Bgra => 1,
+    }
+}
+
+/// Target pixel count used to rank fallback formats (1920x1080).
+const FALLBACK_TARGET_PIXELS: u64 = 1920 * 1080;
+/// Preferred fallback frame rate in thousandths.
+const FALLBACK_TARGET_FPS_MILLI: u32 = 60_000;
+
+/// Last-resort format choice when a device advertises none of
+/// [`default_preferences`] (for example the V3 MS2109S camera only exposes
+/// `1088x1920` and `1200x1600` NV12 portrait modes).
+///
+/// Candidates are ranked by closeness to 1080p pixel count, then by pixel
+/// format tier, then by closeness to 60 fps (so 30/50 fps are preferred over
+/// 120+ fps), with a stable resolution/fps tie-break.
+pub fn fallback_format(available: &[VideoFormat]) -> Option<VideoFormat> {
+    available
+        .iter()
+        .copied()
+        .filter(|format| format.width > 0 && format.height > 0 && format.fps_milli > 0)
+        .min_by_key(|format| {
+            let pixels = u64::from(format.width) * u64::from(format.height);
+            (
+                pixels.abs_diff(FALLBACK_TARGET_PIXELS),
+                u8::MAX - fallback_pixel_rank(format.pixel_format),
+                FALLBACK_TARGET_FPS_MILLI.abs_diff(format.fps_milli),
+                format.width,
+                format.height,
+                format.fps_milli,
+            )
+        })
 }
 
 /// Pixel layout of a decoded frame ready for rendering.
@@ -264,6 +307,62 @@ mod tests {
         );
 
         assert_eq!(select_format(None, &available), Some(mjpeg(1920, 1080)));
+    }
+
+    #[test]
+    fn select_format_falls_back_to_advertised_portrait_formats() {
+        // V3 (MS2109S, 345f:2109) only advertises these portrait NV12 modes.
+        let available = vec![
+            VideoFormat::new(1200, 1600, 60_000, PixelFormat::Nv12),
+            VideoFormat::new(1200, 1600, 50_000, PixelFormat::Nv12),
+            VideoFormat::new(1200, 1600, 30_000, PixelFormat::Nv12),
+            VideoFormat::new(1088, 1920, 60_000, PixelFormat::Nv12),
+            VideoFormat::new(1088, 1920, 50_000, PixelFormat::Nv12),
+            VideoFormat::new(1088, 1920, 30_000, PixelFormat::Nv12),
+        ];
+        // The fixed preference table still rejects them, but select_format
+        // must not give up on a device that advertises usable formats.
+        assert_eq!(negotiate_format(&available, &default_preferences()), None);
+        assert_eq!(
+            select_format(None, &available),
+            Some(VideoFormat::new(1088, 1920, 60_000, PixelFormat::Nv12))
+        );
+    }
+
+    #[test]
+    fn fallback_format_ranks_tier_resolution_and_rate() {
+        // MJPEG beats NV12 for the same resolution; resolution closer to
+        // 1080p wins first.
+        let tiers = vec![
+            VideoFormat::new(1000, 700, 30_000, PixelFormat::Nv12),
+            VideoFormat::new(1000, 900, 30_000, PixelFormat::Nv12),
+            VideoFormat::new(1000, 900, 30_000, PixelFormat::Mjpeg),
+        ];
+        assert_eq!(
+            fallback_format(&tiers),
+            Some(VideoFormat::new(1000, 900, 30_000, PixelFormat::Mjpeg))
+        );
+
+        // 60 fps is preferred over 30 fps and over 120 fps.
+        let rates = vec![
+            mjpeg(640, 480),
+            VideoFormat::new(640, 480, 60_000, PixelFormat::Mjpeg),
+            VideoFormat::new(640, 480, 120_000, PixelFormat::Mjpeg),
+        ];
+        assert_eq!(
+            fallback_format(&rates),
+            Some(VideoFormat::new(640, 480, 60_000, PixelFormat::Mjpeg))
+        );
+
+        // Degenerate entries are ignored entirely.
+        assert_eq!(fallback_format(&[]), None);
+        assert_eq!(
+            fallback_format(&[
+                VideoFormat::new(0, 480, 30_000, PixelFormat::Nv12),
+                VideoFormat::new(640, 480, 0, PixelFormat::Nv12),
+            ]),
+            None
+        );
     }
 
     #[test]

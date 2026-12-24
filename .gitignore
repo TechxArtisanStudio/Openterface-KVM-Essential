@@ -24,3 +24,6 @@ Thumbs.db
 
 # WorkBuddy workspace data
 .workbuddy-ai/
+
+# Local firmware/device backups
+/backups

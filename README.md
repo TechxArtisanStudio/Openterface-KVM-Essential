@@ -193,6 +193,7 @@ Developer tooling:
 - [UI multi-language plan](docs/UI_MultiLanguage_Plan.md)
 - [Windows support plan](docs/Windows_Support_Plan.md)
 - [Performance tests and budgets](docs/Performance_Tests.md)
+- [Firmware verification MCP service](docs/MCP_Firmware_Verify.md)
 
 ## License
 

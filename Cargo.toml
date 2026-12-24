@@ -9,6 +9,7 @@ members = [
     "crates/audio",
     "crates/kvm",
     "crates/mcp",
+    "crates/mcp-verify",
     "crates/app",
     "crates/perf",
 ]

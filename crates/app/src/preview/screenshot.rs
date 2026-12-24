@@ -447,6 +447,23 @@ fn matched_mini(camera: &str, device_id: &str) -> MatchedDevice {
     device
 }
 
+fn matched_v3(camera: &str, device_id: &str) -> MatchedDevice {
+    let mut device = matched_gen3(camera, device_id);
+    device.generation = Generation::V3;
+    device.profile = "v3".to_string();
+    device.video_profile = Some("ms2109s-video".to_string());
+    device.serial_profile = None;
+    device.video_node = Some(usb_node(0x345F, 0x2109, "openterface", "03110000"));
+    device.serial_node = None;
+    device.hid_path = Some("345f:2109@03110000".to_string());
+    device.serial_path = None;
+    device.serial_chip = None;
+    device.video_chip = VideoChipKind::Ms2109s;
+    device.protocol_flags = 0x4;
+    device.capabilities = 0x1B80;
+    device
+}
+
 fn test_prepared(camera: &str) -> PreviewSource {
     let format = VideoFormat::new(TEST_VIDEO_W, TEST_VIDEO_H, 30_000, PixelFormat::Bgra);
     PreviewSource {
@@ -763,6 +780,38 @@ fn render_preview_ui_screenshots() {
     }
 }
 
+#[test]
+fn render_firmware_tool_screenshots() {
+    for language in [Language::En, Language::Zh] {
+        let code = language.code();
+        let mut fixture = Fixture::new(
+            language,
+            default_settings(),
+            vec![matched_gen3("0x200000345f2132", "345f:2132@00200000")],
+            true,
+            Some(hdmi_1080p()),
+        );
+        configure_ready_fixture(&mut fixture);
+        fixture.render();
+
+        fixture.app.firmware_ui.open_wch_for_test();
+        let path = fixture.shot(&format!("{code}_firmware_wch"));
+        assert!(path.exists());
+
+        let backend = fixture.app.host.session.backend();
+        let info = crate::firmware::ui::FirmwareDeviceInfo {
+            chip: backend.video_chip_kind(),
+            chip_label: backend.chip_label().map(str::to_string),
+            current_version: backend.firmware_numeric_label(),
+            device: backend.control_device_info(),
+        };
+        fixture.app.firmware_ui.open_ms_for_test(&info);
+        let path = fixture.shot(&format!("{code}_firmware_ms"));
+        assert!(path.exists());
+        assert!(!fixture.app.firmware_host_suspended);
+    }
+}
+
 /// Drive the ready fixture into `Reconnecting` with one failed retry attempt.
 fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
     let matched = fixture
@@ -847,6 +896,87 @@ fn drive_reconnecting(fixture: &mut Fixture) -> Instant {
     );
     assert_eq!(fixture.app.host.session.machine().reconnect_attempts(), 1);
     first_retry_at + reconnect_interval
+}
+
+#[test]
+fn hardware_switch_from_kvm_go_to_v3_keeps_session_alive() {
+    let mut fixture = Fixture::new(
+        Language::En,
+        default_settings(),
+        vec![matched_gen3("0x200000345f2132", "345f:2132@00200000")],
+        true,
+        Some(hdmi_1080p()),
+    );
+    configure_ready_fixture(&mut fixture);
+    fixture.render();
+    assert_eq!(fixture.app.host.session.state(), SessionState::Ready);
+    assert_eq!(
+        fixture.app.host.session.backend().video_chip_kind(),
+        VideoChipKind::Ms2130s
+    );
+
+    // Open the MS firmware page for the KVM-GO chip before the swap.
+    let info = {
+        let backend = fixture.app.host.session.backend();
+        crate::firmware::ui::FirmwareDeviceInfo {
+            chip: backend.video_chip_kind(),
+            chip_label: backend.chip_label().map(str::to_string),
+            current_version: backend.firmware_numeric_label(),
+            device: backend.control_device_info(),
+        }
+    };
+    fixture.app.firmware_ui.open_ms_for_test(&info);
+    fixture.render();
+
+    // Hardware swapped from KVM-GO Gen3 (MS2130S, 345f:2132) to the V3 board
+    // (MS2109S, 345f:2109) which has no serial node and only portrait NV12
+    // camera modes.
+    let raw = RawSnapshot {
+        matched: vec![matched_v3("0x3110000345f2109", "345f:2109@03110000")],
+        audio_keys: Vec::new(),
+        collected_at: Instant::now(),
+    };
+    fixture.app.host.poller.inject(raw);
+    fixture.render();
+    assert_eq!(
+        fixture.app.host.session.backend().generation(),
+        Generation::V3
+    );
+    assert_eq!(
+        fixture.app.host.session.backend().video_chip_kind(),
+        VideoChipKind::Ms2109s
+    );
+    assert_eq!(
+        fixture.app.host.session.backend().chip_label(),
+        Some("MS2109S")
+    );
+    assert_eq!(
+        fixture.app.host.session.backend().device_unique_id(),
+        "0x3110000345f2109"
+    );
+
+    // Commit the hot-plug debounce and let the session come back up on V3.
+    let debounce =
+        Duration::from_millis(fixture.app.host.session.config().debounce_for_current_os());
+    fixture
+        .app
+        .host
+        .tick(Instant::now() + debounce + Duration::from_millis(100));
+    fixture.render();
+    assert_eq!(
+        fixture.app.host.session.state(),
+        SessionState::Ready,
+        "V3 session should become Ready after the swap"
+    );
+    assert_eq!(
+        fixture.app.host.session.backend().chip_label(),
+        Some("MS2109S")
+    );
+    assert_eq!(
+        fixture.app.host.session.backend().target_device_id(),
+        Some("345f:2109@03110000")
+    );
+    assert!(!fixture.app.firmware_host_suspended);
 }
 
 #[test]

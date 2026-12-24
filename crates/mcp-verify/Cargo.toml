@@ -1,0 +1,24 @@
+[package]
+name = "openterface-kvm-essential-mcp-verify"
+description = "Debug-only MCP stdio verification service for the firmware flashing tool (WCH/MS)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+name = "openterface_kvm_essential_mcp_verify"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openterface-mcp-verify"
+path = "src/main.rs"
+
+[dependencies]
+openterface-kvm-essential-core.workspace = true
+openterface-kvm-essential-kvm.workspace = true
+openterface-kvm-essential-mcp.workspace = true
+openterface-kvm-essential-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true

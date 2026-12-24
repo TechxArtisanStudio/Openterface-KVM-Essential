@@ -67,6 +67,17 @@ pub trait SessionBackend {
     fn stop_audio(&mut self);
     /// Open the single serial transport and bind the control session.
     fn open_serial(&mut self) -> Result<(), String>;
+    /// Whether an asynchronous serial open is still in progress. While true
+    /// the orchestrator waits without counting a reconnect failure.
+    fn serial_open_in_progress(&mut self) -> bool {
+        false
+    }
+    /// Abandon any pending asynchronous serial open (restart/shutdown).
+    fn cancel_serial_open(&mut self) {}
+    /// True when the serial link is optional (video-only/degraded fallback).
+    fn serial_link_optional(&self) -> bool {
+        false
+    }
     /// Open/bind the chip control session.
     fn open_control(&mut self) -> Result<(), String>;
     /// Start video capture.
@@ -90,6 +101,7 @@ pub struct SessionOrchestrator<B: SessionBackend> {
     audio_attempted: bool,
     video_expected: bool,
     hid_expected: bool,
+    serial_expected: bool,
     video_error: Option<String>,
     audio_error: Option<String>,
     last_error_class: Option<ErrorClass>,
@@ -111,6 +123,7 @@ impl<B: SessionBackend> SessionOrchestrator<B> {
             audio_attempted: false,
             video_expected: false,
             hid_expected: false,
+            serial_expected: false,
             video_error: None,
             audio_error: None,
             last_error_class: None,
@@ -203,13 +216,24 @@ impl<B: SessionBackend> SessionOrchestrator<B> {
         let presence = LinkPresence::from(self.tracker.stable());
         match self.machine.state() {
             SessionState::Discovering => {
-                if presence.serial {
+                // Video-composite boards (for example the V3 MS2109S revision
+                // exposing only the camera/HID interface) have no serial
+                // transport; open a video-only session for them as well.
+                if presence.serial || presence.camera {
+                    if self.backend.serial_open_in_progress() {
+                        return;
+                    }
                     self.machine.handle(SessionEvent::DeviceFound);
                     self.begin_open(now, presence);
                 }
             }
             SessionState::Reconnecting => {
-                if presence.serial && self.next_retry_at.is_none_or(|due| now >= due) {
+                if (presence.serial || presence.camera)
+                    && self.next_retry_at.is_none_or(|due| now >= due)
+                {
+                    if self.backend.serial_open_in_progress() {
+                        return;
+                    }
                     self.next_retry_at = None;
                     self.machine.handle(SessionEvent::ReconnectSucceeded);
                     self.begin_open(now, presence);
@@ -222,8 +246,10 @@ impl<B: SessionBackend> SessionOrchestrator<B> {
 
     fn step_ready(&mut self, now: Instant, presence: LinkPresence) {
         // Losing the serial transport (or the control HID interface that was
-        // present at connect) means the composite device went away.
-        let control_lost = !presence.serial || (self.hid_expected && !presence.hid);
+        // present at connect) means the composite device went away. Video-only
+        // boards never had a serial transport, so its absence is expected.
+        let control_lost =
+            (self.serial_expected && !presence.serial) || (self.hid_expected && !presence.hid);
         if control_lost {
             self.machine.handle(SessionEvent::DeviceLost);
             self.teardown();
@@ -275,6 +301,7 @@ impl<B: SessionBackend> SessionOrchestrator<B> {
 
     fn begin_open(&mut self, now: Instant, presence: LinkPresence) {
         self.next_retry_at = None;
+        self.serial_expected = presence.serial;
 
         if let Err(error) = self.backend.open_serial() {
             self.last_error_class = Some(classify_session_error(&error));
@@ -282,6 +309,9 @@ impl<B: SessionBackend> SessionOrchestrator<B> {
             self.after_failure(now);
             return;
         }
+        // A backend may fall back to a video-only session when the serial
+        // port cannot be opened; do not treat later serial absence as loss.
+        self.serial_expected = presence.serial && !self.backend.serial_link_optional();
         self.serial_open = true;
         self.resources_active = true;
 
@@ -354,6 +384,7 @@ impl<B: SessionBackend> SessionOrchestrator<B> {
     /// Ordered teardown: release input while serial is still open, then close
     /// transport/controller and stop media threads.
     fn teardown(&mut self) {
+        self.backend.cancel_serial_open();
         if !self.resources_active
             && !self.serial_open
             && !self.control_open
@@ -373,6 +404,7 @@ impl<B: SessionBackend> SessionOrchestrator<B> {
         self.video_started = false;
         self.audio_started = false;
         self.audio_attempted = false;
+        self.serial_expected = false;
     }
 
     /// Restart the video subsystem while `Ready` (for example after the
@@ -419,6 +451,7 @@ impl<B: SessionBackend> SessionOrchestrator<B> {
         self.audio_attempted = false;
         self.video_expected = false;
         self.hid_expected = false;
+        self.serial_expected = false;
         self.video_error = None;
         self.audio_error = None;
         self.last_error_class = None;
@@ -441,6 +474,8 @@ mod tests {
         control_open: bool,
         video_started: bool,
         audio_started: bool,
+        serial_pending: bool,
+        serial_optional: bool,
     }
 
     impl FakeBackend {
@@ -522,6 +557,12 @@ mod tests {
                 self.audio_started = true;
             }
             result
+        }
+        fn serial_open_in_progress(&mut self) -> bool {
+            self.serial_pending
+        }
+        fn serial_link_optional(&self) -> bool {
+            self.serial_optional
         }
     }
 
@@ -647,6 +688,90 @@ mod tests {
         let ops = orchestrator.backend().ops.clone();
         assert_eq!(&ops[5..], CONNECT_OPS);
         assert_no_duplicate_ops(orchestrator.backend());
+    }
+
+    #[test]
+    fn async_serial_open_waits_without_counting_failures() {
+        let t0 = Instant::now();
+        let backend = FakeBackend {
+            serial_pending: true,
+            ..FakeBackend::default()
+        };
+        let mut orchestrator = SessionOrchestrator::new(test_config(), backend);
+        orchestrator.poll(t0, full_presence());
+        orchestrator.poll(t0 + Duration::from_millis(400), full_presence());
+        // Pending async open keeps the session waiting without any failure
+        // bookkeeping or resource operations.
+        assert_eq!(orchestrator.state(), SessionState::Discovering);
+        assert!(orchestrator.backend().ops.is_empty());
+
+        orchestrator.backend_mut().serial_pending = false;
+        orchestrator.poll(t0 + Duration::from_millis(1_400), full_presence());
+        orchestrator.poll(t0 + Duration::from_millis(1_800), full_presence());
+        assert_eq!(orchestrator.state(), SessionState::Ready);
+        assert_eq!(orchestrator.backend().ops, CONNECT_OPS);
+        assert_no_duplicate_ops(orchestrator.backend());
+    }
+
+    #[test]
+    fn optional_serial_link_keeps_video_ready_when_serial_disappears() {
+        let t0 = Instant::now();
+        let backend = FakeBackend {
+            serial_optional: true,
+            ..FakeBackend::default()
+        };
+        let mut orchestrator = SessionOrchestrator::new(test_config(), backend);
+        attach(&mut orchestrator, t0, &full_presence());
+        assert_eq!(orchestrator.state(), SessionState::Ready);
+        orchestrator.backend.ops.clear();
+
+        // The serial node flaps away while camera/HID remain: the degraded
+        // video session must stay Ready instead of tearing down.
+        let mut without_serial = full_presence();
+        without_serial.serial.clear();
+        orchestrator.poll(t0 + Duration::from_millis(1_000), without_serial.clone());
+        orchestrator.poll(t0 + Duration::from_millis(1_400), without_serial);
+        assert_eq!(orchestrator.state(), SessionState::Ready);
+        assert!(orchestrator.video_started());
+        assert!(orchestrator.backend().ops.is_empty());
+    }
+
+    #[test]
+    fn video_only_board_without_serial_reaches_ready_and_streams() {
+        let t0 = Instant::now();
+        let mut orchestrator = SessionOrchestrator::new(test_config(), FakeBackend::default());
+        let mut video_only = full_presence();
+        video_only.serial.clear();
+        video_only.audio.clear();
+
+        attach(&mut orchestrator, t0, &video_only);
+        assert_eq!(orchestrator.state(), SessionState::Ready);
+        assert!(orchestrator.video_started());
+        assert!(orchestrator.control_open());
+        let ops = orchestrator.backend().ops.clone();
+        assert_eq!(ops, ["open_serial", "open_control", "start_video"]);
+        assert_no_duplicate_ops(orchestrator.backend());
+
+        // The board never gains a serial transport; staying Ready must not
+        // interpret that as a device loss.
+        orchestrator.poll(t0 + Duration::from_millis(1_400), video_only.clone());
+        assert_eq!(orchestrator.state(), SessionState::Ready);
+        assert!(orchestrator.video_started());
+
+        // Losing the camera (with HID still present) only stops video.
+        let mut absent = video_only.clone();
+        absent.camera.clear();
+        orchestrator.poll(t0 + Duration::from_millis(2_000), absent.clone());
+        orchestrator.poll(t0 + Duration::from_millis(2_400), absent.clone());
+        assert_eq!(orchestrator.state(), SessionState::Ready);
+        assert!(!orchestrator.video_started());
+
+        // Losing the remaining HID interface tears the session down.
+        let mut gone = absent.clone();
+        gone.hid.clear();
+        orchestrator.poll(t0 + Duration::from_millis(3_000), gone.clone());
+        orchestrator.poll(t0 + Duration::from_millis(3_400), gone);
+        assert_ne!(orchestrator.state(), SessionState::Ready);
     }
 
     #[test]

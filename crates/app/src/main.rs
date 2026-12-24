@@ -15,6 +15,8 @@ mod audio;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod clipboard;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod firmware;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod hardware;
 mod i18n;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -113,14 +115,18 @@ OPTIONS:
                        (AVFoundation on macOS, Media Foundation on Windows) with a toolbar (session state,
                        Retry, device selector, CH9329 baudrate selector, USB host/target switch, mouse
                        capture, relative/absolute pointer, Host Paste, volume/mute,
-                       fullscreen), status bar (HDMI/resolution, chip, firmware,
-                       serial/video/audio state), error banners, and live
-                       hotplug/reconnect handling. Keyboard: F9 captures/releases
-                       the mouse, Esc cancels Host Paste / releases capture, F10/F11 toggles
-                       fullscreen. Device selection lists matched Openterface
-                       devices and AVFoundation cameras on macOS; the full
-                       Windows port-chain / multi-user unique pairing is not
-                       implemented yet (see README)
+                       fullscreen, firmware flash tool), status bar
+                       (HDMI/resolution, chip, firmware, serial/video/audio state),
+                       error banners, and live hotplug/reconnect handling. The
+                       firmware flash tool opens one window with two pages: WCH
+                       control chip (CH32 USB ISP scan/connect/flash/verify/reset)
+                       and MS video chip (MS2109/MS2109S EEPROM and MS2130S SPI
+                       Flash firmware update, backup and write). Keyboard: F9
+                       captures/releases the mouse, Esc cancels Host Paste /
+                       releases capture, F10/F11 toggles fullscreen. Device
+                       selection lists matched Openterface devices and AVFoundation
+                       cameras on macOS; the full Windows port-chain / multi-user
+                       unique pairing is not implemented yet (see README)
     --language         Interface language for --preview: 'auto' follows the
                        system language, or one of the supported language codes
                        (en, zh, ja, ko, de, fr, es, it, pt, ru, da, sv, ro).

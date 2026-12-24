@@ -18,7 +18,9 @@
 //! matched-device list for the multi-device selector.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+#[cfg(test)]
+use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -51,6 +53,13 @@ const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 const RECONNECT_DELAY: Duration = Duration::from_millis(150);
 const NO_SIGNAL_AFTER_TIMEOUTS: u32 = 10;
 const AUDIO_FADE_IN_DELAY: Duration = Duration::from_millis(400);
+/// Give up waiting on a stuck OS serial `open()` after this long. The OS open
+/// runs on a detached worker thread so a stalled USB CDC device can never
+/// freeze the UI; when the kernel call eventually returns, the worker closes
+/// its fd because the receiver has been dropped.
+const SERIAL_OPEN_TIMEOUT: Duration = Duration::from_secs(4);
+/// Cool-down before retrying after a timed-out serial open.
+const SERIAL_OPEN_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Raw result of one unified hot-plug enumeration poll.
 #[derive(Debug, Clone)]
@@ -89,6 +98,8 @@ impl PreviewDeviceInfo {
 pub struct DiscoveryPoller {
     pub receiver: Receiver<RawSnapshot>,
     stop: Arc<AtomicBool>,
+    #[cfg(test)]
+    sender: Option<Sender<RawSnapshot>>,
 }
 
 impl Drop for DiscoveryPoller {
@@ -103,10 +114,18 @@ impl DiscoveryPoller {
     #[cfg(test)]
     pub(crate) fn detached() -> Self {
         let (sender, receiver) = channel();
-        drop(sender);
         Self {
             receiver,
             stop: Arc::new(AtomicBool::new(false)),
+            sender: Some(sender),
+        }
+    }
+
+    /// Queue a snapshot as if the discovery thread had produced it.
+    #[cfg(test)]
+    pub(crate) fn inject(&self, raw: RawSnapshot) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(raw);
         }
     }
 }
@@ -164,7 +183,12 @@ pub fn spawn_discovery_poll(interval_ms: u64) -> DiscoveryPoller {
                 }
             }
         });
-    DiscoveryPoller { receiver, stop }
+    DiscoveryPoller {
+        receiver,
+        stop,
+        #[cfg(test)]
+        sender: None,
+    }
 }
 
 fn native_camera_ids() -> Vec<String> {
@@ -307,6 +331,31 @@ struct TestHardware {
     audio_available: bool,
 }
 
+/// Whether a device can keep a video-only session alive when its serial link
+/// cannot be opened (camera or vendor HID present).
+fn can_video_fallback(matched: &MatchedDevice) -> bool {
+    matched.camera_path.is_some() || matched.hid_path.is_some()
+}
+
+/// Background serial-open attempt state. Opening a USB CDC port on macOS can
+/// block inside the kernel when the device is resetting/re-enumerating, so the
+/// blocking `SerialSession::open` runs on a worker thread and the UI polls for
+/// the result instead of freezing.
+enum SerialOpenState {
+    Pending {
+        path: String,
+        receiver: Receiver<Result<SerialSession, String>>,
+        started: Instant,
+    },
+    Ready {
+        path: String,
+        result: Result<SerialSession, String>,
+    },
+    Backoff {
+        until: Instant,
+    },
+}
+
 /// Real host backend driven by [`openterface_kvm_essential_kvm::SessionOrchestrator`].
 pub struct PreviewBackend {
     pending_source: Option<PreviewSource>,
@@ -322,6 +371,8 @@ pub struct PreviewBackend {
     control: Option<ChipSession>,
     control_device: Option<DeviceInfo>,
     serial_port: Option<String>,
+    serial_open: Option<SerialOpenState>,
+    serial_fallback: bool,
     input: HostInput,
     target_device_id: Option<String>,
     matched_all: Vec<MatchedDevice>,
@@ -364,6 +415,8 @@ impl PreviewBackend {
             control: None,
             control_device: None,
             serial_port: None,
+            serial_open: None,
+            serial_fallback: false,
             input: HostInput::detached(HostPlatform::current()),
             target_device_id: None,
             matched_all: Vec::new(),
@@ -522,7 +575,14 @@ impl PreviewBackend {
 
     /// Device presence for the current target, fed into the orchestrator.
     pub fn presence(&self) -> DevicePresence {
-        presence_for_device(self.matched_current.as_ref(), &self.audio_keys)
+        let mut presence = presence_for_device(self.matched_current.as_ref(), &self.audio_keys);
+        if self.serial_fallback {
+            // The serial port failed to open (or is being retried in the
+            // background); keep the video session alive without treating the
+            // flapping serial node as a device loss.
+            presence.set_mut(Subsystem::Serial).clear();
+        }
+        presence
     }
 
     /// Select another video-capable matched device (multi-device UI).
@@ -702,6 +762,30 @@ impl PreviewBackend {
             .map(|firmware| firmware.label())
     }
 
+    /// Compact numeric firmware version (`25052210`) used for remote version
+    /// comparison by the firmware update page.
+    pub fn firmware_numeric_label(&self) -> Option<String> {
+        self.control
+            .as_ref()
+            .and_then(|session| session.firmware())
+            .map(|firmware| firmware.numeric_label())
+    }
+
+    /// HID device descriptor for the control/video chip interface. Used by the
+    /// firmware update page to open an independent HID session for flashing.
+    pub fn control_device_info(&self) -> Option<DeviceInfo> {
+        self.control_device.clone().or_else(|| {
+            self.matched_current
+                .as_ref()
+                .and_then(|device| device.control_device_info())
+        })
+    }
+
+    /// Video chip kind of the currently selected target (Unknown if none).
+    pub fn video_chip_kind(&self) -> VideoChipKind {
+        self.target_video_chip.unwrap_or(VideoChipKind::Unknown)
+    }
+
     pub fn control_degraded(&self) -> bool {
         self.control
             .as_ref()
@@ -835,12 +919,174 @@ impl PreviewBackend {
     }
 }
 
+impl PreviewBackend {
+    /// Advance the background serial-open attempt: collect a finished result
+    /// or time out a stuck kernel `open()` into a cool-down.
+    fn poll_serial_open(&mut self) {
+        let now = Instant::now();
+        match self.serial_open.take() {
+            Some(SerialOpenState::Pending {
+                path,
+                receiver,
+                started,
+            }) => match receiver.try_recv() {
+                Ok(result) => {
+                    self.serial_open = Some(SerialOpenState::Ready { path, result });
+                }
+                Err(TryRecvError::Empty) => {
+                    if now.duration_since(started) >= SERIAL_OPEN_TIMEOUT {
+                        // Abandon the stuck worker. Dropping the receiver makes
+                        // it close the fd if the kernel open ever returns.
+                        if self
+                            .matched_current
+                            .as_ref()
+                            .is_some_and(can_video_fallback)
+                        {
+                            // Let the session proceed as a degraded video-only
+                            // session and retry the serial link later.
+                            self.serial_fallback = true;
+                        }
+                        self.serial_open = Some(SerialOpenState::Backoff {
+                            until: now + SERIAL_OPEN_BACKOFF,
+                        });
+                    } else {
+                        self.serial_open = Some(SerialOpenState::Pending {
+                            path,
+                            receiver,
+                            started,
+                        });
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.serial_open = Some(SerialOpenState::Ready {
+                        path,
+                        result: Err("serial open worker stopped unexpectedly".to_string()),
+                    });
+                }
+            },
+            Some(SerialOpenState::Backoff { until }) => {
+                if now < until {
+                    self.serial_open = Some(SerialOpenState::Backoff { until });
+                }
+            }
+            other => self.serial_open = other,
+        }
+    }
+
+    /// Retry the serial link in the background while a video-only/degraded
+    /// session is `Ready`; attach input as soon as the port opens.
+    pub fn maintain_serial_link(&mut self) {
+        #[cfg(test)]
+        if self.test_hardware.enabled {
+            return;
+        }
+        if self.serial_port.is_some() {
+            return;
+        }
+        let Some(matched) = self.matched_current.clone() else {
+            return;
+        };
+        let has_serial_node = matched.serial_node.is_some() || matched.serial_path.is_some();
+        if !has_serial_node {
+            return;
+        }
+        self.poll_serial_open();
+        match self.serial_open.take() {
+            Some(SerialOpenState::Pending {
+                path,
+                receiver,
+                started,
+            }) => {
+                self.serial_open = Some(SerialOpenState::Pending {
+                    path,
+                    receiver,
+                    started,
+                });
+            }
+            Some(SerialOpenState::Backoff { until }) if Instant::now() < until => {
+                self.serial_open = Some(SerialOpenState::Backoff { until });
+            }
+            Some(SerialOpenState::Ready { path, result }) => match result {
+                Ok(session) => {
+                    let expected = matched
+                        .serial_path
+                        .clone()
+                        .or_else(openterface_kvm_essential_platform::default_serial_port);
+                    if expected.as_deref() == Some(path.as_str()) {
+                        self.input.attach_serial(session);
+                        self.serial_port = Some(path);
+                        self.serial_fallback = false;
+                        self.clear_usb_state();
+                    } else {
+                        self.serial_open = Some(SerialOpenState::Backoff {
+                            until: Instant::now() + SERIAL_OPEN_BACKOFF,
+                        });
+                    }
+                }
+                Err(_) => {
+                    self.serial_open = Some(SerialOpenState::Backoff {
+                        until: Instant::now() + SERIAL_OPEN_BACKOFF,
+                    });
+                }
+            },
+            _ => {
+                if self.start_serial_open(&matched).is_err() {
+                    self.serial_open = Some(SerialOpenState::Backoff {
+                        until: Instant::now() + SERIAL_OPEN_BACKOFF,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Spawn the blocking OS serial open on a worker thread and remember its
+    /// pending state. Returns the selected port path.
+    fn start_serial_open(&mut self, matched: &MatchedDevice) -> Result<String, String> {
+        let port = matched
+            .serial_path
+            .clone()
+            .or_else(openterface_kvm_essential_platform::default_serial_port)
+            .ok_or_else(|| "no serial port device found".to_string())?;
+        let mut info = matched
+            .serial_device_info()
+            .ok_or_else(|| "matched device has no serial node".to_string())?;
+        info.set_serial_path(&port);
+        self.input.close_serial();
+        let chip = SerialChipKind::from_vid_pid(info.vendor_id(), info.product_id());
+        let preferred = self
+            .ch9329_baudrate_preference
+            .unwrap_or(CH9329_PREFERRED_BAUDRATE);
+        let path = port.clone();
+        let (sender, receiver) = channel();
+        thread::Builder::new()
+            .name("openterface-serial-open".to_string())
+            .spawn(move || {
+                let result = if chip == SerialChipKind::Ch9329 {
+                    SerialSession::open_with_ch9329_preference(&info, preferred)
+                } else {
+                    SerialSession::open(&info)
+                }
+                .map_err(|error| format!("open {path}: {error}"));
+                let _ = sender.send(result);
+            })
+            .map_err(|error| format!("spawn serial open worker: {error}"))?;
+        self.serial_open = Some(SerialOpenState::Pending {
+            path: port.clone(),
+            receiver,
+            started: Instant::now(),
+        });
+        Ok(port)
+    }
+}
+
 impl SessionBackend for PreviewBackend {
     fn release_input(&mut self) {
         self.input.release_input();
     }
 
     fn close_serial(&mut self) {
+        self.serial_open = None;
+        self.serial_fallback = false;
         self.input.close_serial();
         #[cfg(test)]
         self.input.set_test_connected(false);
@@ -873,7 +1119,14 @@ impl SessionBackend for PreviewBackend {
         let matched = self
             .matched_current
             .as_ref()
-            .ok_or_else(|| "no matched Openterface serial device".to_string())?;
+            .ok_or_else(|| "no matched Openterface serial device".to_string())?
+            .clone();
+        // Video-composite boards without a CDC serial node (such as the V3
+        // MS2109S revision) still expose camera and vendor HID; open a
+        // video-only session with input detached instead of failing.
+        let has_serial_node = matched.serial_node.is_some() || matched.serial_path.is_some();
+        let video_only =
+            !has_serial_node && (matched.camera_path.is_some() || matched.hid_path.is_some());
         #[cfg(test)]
         if self.test_hardware.enabled {
             if let Some(error) = self.test_hardware.fail_open_serial.clone() {
@@ -882,35 +1135,93 @@ impl SessionBackend for PreviewBackend {
             self.serial_port = matched
                 .serial_path
                 .clone()
-                .or_else(|| Some("/dev/cu.test".to_string()));
-            self.input.set_test_connected(true);
+                .or_else(|| has_serial_node.then(|| "/dev/cu.test".to_string()));
+            self.input.set_test_connected(!video_only);
             self.clear_usb_state();
             return Ok(());
         }
-        let port = matched
-            .serial_path
-            .clone()
-            .or_else(openterface_kvm_essential_platform::default_serial_port)
-            .ok_or_else(|| "no serial port device found".to_string())?;
-        let mut info = matched
-            .serial_device_info()
-            .ok_or_else(|| "matched device has no serial node".to_string())?;
-        info.set_serial_path(&port);
-        self.input.close_serial();
-        let chip = SerialChipKind::from_vid_pid(info.vendor_id(), info.product_id());
-        let session = if chip == SerialChipKind::Ch9329 {
-            let preferred = self
-                .ch9329_baudrate_preference
-                .unwrap_or(CH9329_PREFERRED_BAUDRATE);
-            SerialSession::open_with_ch9329_preference(&info, preferred)
-        } else {
-            SerialSession::open(&info)
+        if video_only {
+            self.serial_open = None;
+            self.clear_usb_state();
+            return Ok(());
         }
-        .map_err(|error| format!("open {port}: {error}"))?;
-        self.input.attach_serial(session);
-        self.serial_port = Some(port);
-        self.clear_usb_state();
-        Ok(())
+        self.poll_serial_open();
+        match self.serial_open.take() {
+            Some(SerialOpenState::Ready { path, result }) => {
+                let expected = matched
+                    .serial_path
+                    .clone()
+                    .or_else(openterface_kvm_essential_platform::default_serial_port);
+                if expected.as_deref() != Some(path.as_str()) {
+                    return Err(format!("serial device changed while opening {path}"));
+                }
+                match result {
+                    Ok(session) => {
+                        self.input.attach_serial(session);
+                        self.serial_port = Some(path);
+                        self.serial_fallback = false;
+                        self.clear_usb_state();
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        if can_video_fallback(&matched) {
+                            // Keep video/control alive and retry the serial
+                            // link in the background.
+                            self.serial_fallback = true;
+                            self.serial_open = Some(SerialOpenState::Backoff {
+                                until: Instant::now() + SERIAL_OPEN_BACKOFF,
+                            });
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            Some(SerialOpenState::Backoff { until }) => {
+                if can_video_fallback(&matched) {
+                    self.serial_fallback = true;
+                    self.serial_open = Some(SerialOpenState::Backoff { until });
+                    return Ok(());
+                }
+                self.serial_open = Some(SerialOpenState::Backoff { until });
+                return Err("serial open backing off".to_string());
+            }
+            Some(SerialOpenState::Pending {
+                path,
+                receiver,
+                started,
+            }) => {
+                self.serial_open = Some(SerialOpenState::Pending {
+                    path,
+                    receiver,
+                    started,
+                });
+                return Err("serial open in progress".to_string());
+            }
+            None => {}
+        }
+        let port = self.start_serial_open(&matched)?;
+        Err(format!("opening {port}"))
+    }
+
+    fn serial_open_in_progress(&mut self) -> bool {
+        self.poll_serial_open();
+        match self.serial_open {
+            Some(SerialOpenState::Pending { .. }) => true,
+            // A degraded video session may proceed while the serial cool-down
+            // runs; otherwise keep waiting for the next attempt.
+            Some(SerialOpenState::Backoff { .. }) => !self.serial_fallback,
+            _ => false,
+        }
+    }
+
+    fn cancel_serial_open(&mut self) {
+        self.serial_open = None;
+        self.serial_fallback = false;
+    }
+
+    fn serial_link_optional(&self) -> bool {
+        self.serial_fallback
     }
 
     fn open_control(&mut self) -> Result<(), String> {
@@ -968,6 +1279,14 @@ impl SessionBackend for PreviewBackend {
                 prepared
             }
             None => {
+                #[cfg(test)]
+                if self.test_hardware.enabled {
+                    // After a hardware swap there is no pending prepared source;
+                    // tests cannot open a real camera, so treat video as started.
+                    self.video_format = None;
+                    self.selection_reason = "test:switched".to_string();
+                    return Ok(());
+                }
                 let prepared = crate::video::open_preview_source(&self.device_unique_id)?;
                 self.video_format = Some(prepared.format);
                 prepared
@@ -1212,6 +1531,116 @@ mod tests {
         assert!(backend.presence().has(Subsystem::Camera));
         assert!(backend.pending_source.is_none());
         // Flag is consumed once.
+        assert_eq!(backend.take_auto_selected_target(), None);
+    }
+
+    #[test]
+    fn stuck_serial_open_falls_back_to_video_and_backs_off() {
+        let mut backend = PreviewBackend::new(test_source("0x200000345f2132"));
+        let go = matched_device(
+            "345f:2132@00200000",
+            Some("0x200000345f2132"),
+            Some("/dev/cu.usbmodem01"),
+            Some("345f:2132@00200000"),
+        );
+        backend.update_discovery(&RawSnapshot {
+            matched: vec![go],
+            audio_keys: Vec::new(),
+            collected_at: Instant::now(),
+        });
+        // Simulate a kernel serial open that never returns: the worker channel
+        // stays empty past the timeout.
+        let (_sender, receiver) = channel();
+        backend.serial_open = Some(SerialOpenState::Pending {
+            path: "/dev/cu.usbmodem01".to_string(),
+            receiver,
+            started: Instant::now() - SERIAL_OPEN_TIMEOUT - Duration::from_millis(1),
+        });
+        backend.poll_serial_open();
+        assert!(backend.serial_fallback);
+        assert!(!backend.presence().has(Subsystem::Serial));
+        assert!(matches!(
+            backend.serial_open,
+            Some(SerialOpenState::Backoff { .. })
+        ));
+        assert!(!backend.serial_open_in_progress());
+        // The degraded session opens successfully without a serial transport.
+        assert!(backend.open_serial().is_ok());
+        assert!(backend.serial_port.is_none());
+    }
+
+    #[test]
+    fn serial_fallback_hides_flapping_serial_from_presence() {
+        let mut backend = PreviewBackend::new(test_source("0x200000345f2132"));
+        let go = matched_device(
+            "345f:2132@00200000",
+            Some("0x200000345f2132"),
+            Some("/dev/cu.usbmodem01"),
+            Some("345f:2132@00200000"),
+        );
+        backend.update_discovery(&RawSnapshot {
+            matched: vec![go.clone()],
+            audio_keys: Vec::new(),
+            collected_at: Instant::now(),
+        });
+        assert!(backend.presence().has(Subsystem::Serial));
+        // While the serial open is failing/retrying, presence must omit the
+        // flapping serial node so the video session stays Ready.
+        backend.serial_fallback = true;
+        assert!(!backend.presence().has(Subsystem::Serial));
+        assert!(backend.presence().has(Subsystem::Camera));
+        assert!(backend.presence().has(Subsystem::Hid));
+        assert!(can_video_fallback(&go));
+    }
+
+    #[test]
+    fn backend_auto_switches_from_kvm_go_to_v3_and_updates_chip() {
+        let go = matched_device(
+            "345f:2132@03140000",
+            Some("0x3140000345f2132"),
+            Some("/dev/cu.usbmodem02615C0D11011"),
+            Some("345f:2132@03140000"),
+        );
+        let mut backend = PreviewBackend::new(test_source("0x3140000345f2132"));
+        backend.update_discovery(&RawSnapshot {
+            matched: vec![go],
+            audio_keys: Vec::new(),
+            collected_at: Instant::now(),
+        });
+        assert_eq!(backend.generation(), Generation::KvmGoGen3);
+        assert_eq!(backend.video_chip_kind(), VideoChipKind::Ms2130s);
+
+        // Hardware swapped from KVM-GO Gen3 (MS2130S, 345f:2132) to the V3
+        // board (MS2109S, 345f:2109) which advertises only portrait formats.
+        let mut v3 = matched_device(
+            "345f:2109@03110000",
+            Some("0x3110000345f2109"),
+            None,
+            Some("345f:2109@03110000"),
+        );
+        v3.generation = Generation::V3;
+        v3.profile = "v3".to_string();
+        v3.video_profile = Some("ms2109s-video".to_string());
+        v3.serial_profile = None;
+        v3.serial_node = None;
+        v3.serial_chip = None;
+        v3.video_node = Some(usb_node(0x345F, 0x2109, "openterface", "03110000"));
+        v3.video_chip = VideoChipKind::Ms2109s;
+        backend.update_discovery(&RawSnapshot {
+            matched: vec![v3],
+            audio_keys: Vec::new(),
+            collected_at: Instant::now(),
+        });
+        assert_eq!(
+            backend.take_auto_selected_target().as_deref(),
+            Some("345f:2109@03110000")
+        );
+        assert_eq!(backend.target_device_id(), Some("345f:2109@03110000"));
+        assert_eq!(backend.device_unique_id(), "0x3110000345f2109");
+        assert_eq!(backend.generation(), Generation::V3);
+        assert_eq!(backend.video_chip_kind(), VideoChipKind::Ms2109s);
+        assert_eq!(backend.chip_label(), Some("MS2109S"));
+        assert!(backend.has_current_device());
         assert_eq!(backend.take_auto_selected_target(), None);
     }
 

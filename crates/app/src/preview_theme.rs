@@ -159,6 +159,8 @@ pub enum IconKind {
     Language,
     /// Camera (save a screenshot of the current preview frame).
     Snapshot,
+    /// IC package (firmware flashing tool).
+    Firmware,
 }
 
 /// Paint `kind` centered inside `rect`, scaling strokes with `rect.width()`.
@@ -290,6 +292,19 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
             painter.circle_stroke(p(0.50, 0.56), s * 0.17, stroke);
             painter.circle_filled(p(0.50, 0.56), s * 0.055, color);
             painter.circle_filled(p(0.79, 0.39), s * 0.035, color);
+        }
+        IconKind::Firmware => {
+            // IC package with pins and a pin-1 marker.
+            painter.add(rounded(p(0.28, 0.28), p(0.72, 0.72), 0.08, w));
+            for x in [0.40_f32, 0.60] {
+                painter.add(line(vec![p(x, 0.10), p(x, 0.28)]));
+                painter.add(line(vec![p(x, 0.72), p(x, 0.90)]));
+            }
+            for y in [0.40_f32, 0.60] {
+                painter.add(line(vec![p(0.10, y), p(0.28, y)]));
+                painter.add(line(vec![p(0.72, y), p(0.90, y)]));
+            }
+            painter.circle_filled(p(0.40, 0.40), s * 0.045, color);
         }
     }
 }
@@ -440,6 +455,12 @@ pub fn meta(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) {
     job.append(" ", 0.0, label_format);
     job.append(value, 0.0, value_format);
     ui.add(egui::Label::new(job).extend());
+}
+
+/// Thin horizontal divider with breathing room, used inside the firmware window.
+pub fn divider_horizontal(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.5, palette::BORDER);
 }
 
 /// Thin vertical divider with breathing room, used between toolbar groups.

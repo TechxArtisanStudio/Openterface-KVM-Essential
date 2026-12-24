@@ -30,8 +30,9 @@ use openterface_kvm_essential_video::{
 };
 
 use crate::clipboard::read_clipboard_text;
+use crate::firmware::ui::{FirmwareDeviceInfo, FirmwareUi};
 use crate::i18n::{resolve_language, Catalog, Language, LanguagePreference};
-use crate::kvm_host::KvmHost;
+use crate::kvm_host::{DiscoveryUpdate, KvmHost};
 use crate::preview_fonts;
 use crate::preview_input::VideoGeometry;
 use crate::preview_session::{spawn_discovery_poll, DiscoveryPoller, PreviewBackend};
@@ -532,6 +533,11 @@ struct PreviewApp {
     last_presence: Option<[bool; 4]>,
     closing_cleanup_done: bool,
     diagnostics_open: bool,
+    /// Firmware flashing tool window (WCH control chip and MS video chip
+    /// pages) plus the host-session pause state used while an MS device
+    /// operation owns the control HID interface.
+    firmware_ui: FirmwareUi,
+    firmware_host_suspended: bool,
     audio_popup_open: bool,
     audio_popup_anchor: Option<egui::Pos2>,
     serial_popup_open: bool,
@@ -728,6 +734,8 @@ impl PreviewApp {
             last_presence: None,
             closing_cleanup_done: false,
             diagnostics_open: false,
+            firmware_ui: FirmwareUi::default(),
+            firmware_host_suspended: false,
             audio_popup_open: false,
             audio_popup_anchor: None,
             serial_popup_open: false,
@@ -1303,6 +1311,41 @@ impl PreviewApp {
         lines
     }
 
+    /// Restart the host session after an MS firmware operation released the
+    /// control HID interface. Applies the freshest discovery snapshot first so
+    /// the device list and presence reflect any re-enumeration while paused.
+    fn resume_session_after_firmware(&mut self) {
+        if !self.firmware_host_suspended {
+            return;
+        }
+        self.firmware_host_suspended = false;
+        if let Some(raw) = self.host.latest_snapshot.clone() {
+            self.host.session.backend_mut().update_discovery(&raw);
+        }
+        let auto_selected = self.host.session.backend_mut().take_auto_selected_target();
+        self.host.session.restart();
+        if auto_selected.is_some() {
+            self.reset_device_view_state();
+        }
+        if self.host.latest_snapshot.is_some() {
+            let presence = self.host.session.backend().presence();
+            self.host.session.poll(Instant::now(), presence);
+        }
+        if let Some(device_id) = auto_selected {
+            self.log.line(&format!(
+                "device auto-selected after firmware id={device_id} device={} format=pending",
+                self.host.session.backend().device_unique_id()
+            ));
+        }
+        self.usb_mode_polled = false;
+        self.device_select_error = None;
+        self.serial_baud_error = None;
+        self.serial_reset_error = None;
+        self.paste_error = None;
+        self.screenshot_error = None;
+        self.log.line("session restarted after firmware operation");
+    }
+
     fn retry_session(&mut self) {
         self.host.session.restart();
         if self.host.latest_snapshot.is_some() {
@@ -1490,6 +1533,8 @@ impl PreviewApp {
         let layout_popup_open = self.keyboard_layout_popup_open;
         let current_language = self.i18n.language();
         let diagnostics_open = self.diagnostics_open;
+        let firmware_open = self.firmware_ui.is_open();
+        let firmware_suspended = self.firmware_host_suspended;
         let frames_shown = self.frames_shown;
         let frames_delivered = self.stats.frames_delivered;
         let frames_dropped = self.stats.frames_dropped;
@@ -1516,6 +1561,7 @@ impl PreviewApp {
         let mut request_reset_serial = false;
         let mut requested_usb_mode: Option<UsbMode> = None;
         let mut request_toggle_diagnostics = false;
+        let mut request_firmware_toggle = false;
         let mut request_screenshot = false;
         let mut request_paste = false;
         let mut request_cancel_paste = false;
@@ -1591,7 +1637,7 @@ impl PreviewApp {
                             ui,
                             self.t("toolbar.retry"),
                             palette::ACCENT_BRIGHT,
-                            true,
+                            !firmware_suspended,
                         )
                         .clicked()
                     {
@@ -1612,7 +1658,7 @@ impl PreviewApp {
                                     generation_text(&self.i18n, generation)
                                 )
                             });
-                        ui.add_enabled_ui(!capturing, |ui| {
+                        ui.add_enabled_ui(!capturing && !firmware_suspended, |ui| {
                             egui::ComboBox::from_id_salt("openterface-device-select")
                                 .selected_text(
                                     egui::RichText::new(current).size(11.5).color(palette::TEXT),
@@ -1641,7 +1687,7 @@ impl PreviewApp {
                     } else if preview_theme::primary_button(
                         ui,
                         self.t("toolbar.capture"),
-                        input_ready && !pasting,
+                        input_ready && !pasting && !firmware_open && !firmware_suspended,
                     )
                     .on_hover_text(self.t("toolbar.capture_tip"))
                     .clicked()
@@ -1676,7 +1722,11 @@ impl PreviewApp {
                     }
 
                     // Host Paste: type the host clipboard to the target.
-                    let paste_enabled = input_ready && !pasting && !capturing;
+                    let paste_enabled = input_ready
+                        && !pasting
+                        && !capturing
+                        && !firmware_open
+                        && !firmware_suspended;
                     if preview_theme::soft_button(
                         ui,
                         self.t("toolbar.paste"),
@@ -1841,6 +1891,25 @@ impl PreviewApp {
                         .clicked()
                         {
                             request_toggle_diagnostics = true;
+                        }
+
+                        // Firmware flashing tool (WCH control chip + MS video chip).
+                        let firmware_color = if firmware_open {
+                            palette::ACCENT_BRIGHT
+                        } else {
+                            palette::TEXT
+                        };
+                        if preview_theme::icon_button(
+                            ui,
+                            IconKind::Firmware,
+                            firmware_color,
+                            firmware_open,
+                            !capturing,
+                        )
+                        .on_hover_text(self.t("burn.toolbar_tip"))
+                        .clicked()
+                        {
+                            request_firmware_toggle = true;
                         }
 
                         // Language picker: native names and instant switching.
@@ -2186,6 +2255,15 @@ impl PreviewApp {
         }
         if request_toggle_diagnostics {
             self.diagnostics_open = !self.diagnostics_open;
+        }
+        if request_firmware_toggle {
+            self.firmware_ui.toggle();
+            if self.firmware_ui.is_open() {
+                self.audio_popup_open = false;
+                self.serial_popup_open = false;
+                self.language_popup_open = false;
+                self.keyboard_layout_popup_open = false;
+            }
         }
         if request_screenshot {
             self.capture_screenshot();
@@ -2872,11 +2950,13 @@ impl PreviewApp {
                 .suppress_next_pointer_frame();
             self.toggle_fullscreen(ctx);
         }
-        if request_retry {
+        if request_retry && !self.firmware_host_suspended {
             self.retry_session();
         }
         if let Some(device_id) = requested_device {
-            self.switch_device(&device_id);
+            if !self.firmware_host_suspended {
+                self.switch_device(&device_id);
+            }
         }
         if let Some(baudrate) = requested_baudrate {
             self.host
@@ -3457,7 +3537,19 @@ impl PreviewApp {
         }
 
         // 1. Drain the latest discovery snapshot and drive the session.
-        let discovery = self.host.poll_discovery(Instant::now());
+        // While the host is paused for an MS firmware operation only refresh
+        // the cached snapshot: the control HID interface belongs to the
+        // firmware worker until the operation finishes.
+        if self.firmware_host_suspended {
+            while let Ok(raw) = self.host.poller.receiver.try_recv() {
+                self.host.latest_snapshot = Some(raw);
+            }
+        }
+        let discovery = if self.firmware_host_suspended {
+            DiscoveryUpdate::default()
+        } else {
+            self.host.poll_discovery(Instant::now())
+        };
         if let Some(device_id) = discovery.auto_selected {
             self.reset_device_view_state();
             let log_line = format!(
@@ -3494,7 +3586,14 @@ impl PreviewApp {
             }
         }
         let now = Instant::now();
-        self.host.tick(now);
+        if !self.firmware_host_suspended {
+            self.host.tick(now);
+            // A degraded video-only session retries its serial link in the
+            // background and attaches input once the port opens.
+            if self.host.session.state() == SessionState::Ready {
+                self.host.session.backend_mut().maintain_serial_link();
+            }
+        }
 
         // 2. Log state transitions and adapt UI-side session state.
         let state = self.host.session.state();
@@ -3586,6 +3685,7 @@ impl PreviewApp {
             || self.serial_popup_open
             || self.language_popup_open
             || self.keyboard_layout_popup_open
+            || self.firmware_ui.is_open()
             || egui::Popup::is_any_open(ctx);
         let became_hidden = self.fullscreen_toolbar.update(
             self.fullscreen,
@@ -3601,6 +3701,24 @@ impl PreviewApp {
             self.keyboard_layout_popup_open = false;
         }
         self.draw_status_bar(ctx);
+        let firmware_info = FirmwareDeviceInfo {
+            chip: self.host.session.backend().video_chip_kind(),
+            chip_label: self.host.session.backend().chip_label().map(str::to_string),
+            current_version: self.host.session.backend().firmware_numeric_label(),
+            device: self.host.session.backend().control_device_info(),
+        };
+        let firmware_effects = self.firmware_ui.show(ctx, &self.i18n, &firmware_info);
+        if firmware_effects.suspend_host {
+            if !self.firmware_host_suspended {
+                self.host.session.shutdown();
+                self.firmware_host_suspended = true;
+                self.log.line("session suspended for firmware operation");
+            }
+            self.firmware_ui.launch_pending_ms();
+        }
+        if firmware_effects.resume_host {
+            self.resume_session_after_firmware();
+        }
 
         // 6. Forward input events before uploading/drawing the next video frame
         //    so the serial packet leaves as early as possible in the UI frame.
@@ -3614,8 +3732,15 @@ impl PreviewApp {
                 input.pointer.latest_pos(),
             )
         });
+        // While the firmware tool window (or its closing click) is under the
+        // pointer, all target input is paused: the window has text fields and
+        // dialogs and must not type/click into the target.
+        let pointer_over_firmware =
+            pointer.is_some_and(|pos| self.firmware_ui.pointer_over_window(pos));
+        let firmware_blocking = self.firmware_ui.is_open() || pointer_over_firmware;
         let input_ready = self.host.session.state() == SessionState::Ready
-            && self.host.session.backend().input().connected();
+            && self.host.session.backend().input().connected()
+            && !firmware_blocking;
         if input_ready {
             // The fullscreen toolbar floats above the video, so the full-screen
             // video geometry still covers the bar area. Drop absolute pointer
@@ -3672,6 +3797,7 @@ impl eframe::App for PreviewApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.firmware_ui.shutdown();
         self.host.session.shutdown();
         let state = self.host.session.state();
         let input_summary = self.host.session.backend().input().summary();

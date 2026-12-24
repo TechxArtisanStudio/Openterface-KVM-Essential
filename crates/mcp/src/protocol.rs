@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use crate::controller::KvmController;
+use crate::controller::{KvmController, ToolResult};
 use crate::jsonrpc::{error_response, parse_line, parse_value, result_response, Message, RpcError};
 use crate::tools::{self, ToolCallError, ToolConfig};
 
@@ -18,10 +18,26 @@ pub const PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-1
 /// unknown revision.
 pub const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 
+/// Handler for a tool registered with [`McpServer::register_tool`].
+///
+/// The handler receives the `arguments` value (`Value::Null` when the client
+/// omitted them) and returns a normal [`ToolResult`] or a [`ToolCallError`]
+/// that is mapped to JSON-RPC `-32602` like the built-in tools.
+pub type CustomToolHandler =
+    Box<dyn FnMut(&Value) -> Result<ToolResult, ToolCallError> + Send + 'static>;
+
+struct CustomTool {
+    name: String,
+    definition: Value,
+    handler: CustomToolHandler,
+}
+
 /// MCP server state machine and request dispatcher.
 pub struct McpServer {
     controller: Box<dyn KvmController>,
     config: ToolConfig,
+    server_name: String,
+    custom_tools: Vec<CustomTool>,
     initialized: bool,
     negotiated_version: Option<String>,
     client_info: Option<Value>,
@@ -36,10 +52,53 @@ impl McpServer {
         Self {
             controller,
             config,
+            server_name: SERVER_NAME.to_string(),
+            custom_tools: Vec::new(),
             initialized: false,
             negotiated_version: None,
             client_info: None,
         }
+    }
+
+    /// Override the `serverInfo.name` advertised in `initialize`.
+    pub fn with_server_name(mut self, name: impl Into<String>) -> Self {
+        self.server_name = name.into();
+        self
+    }
+
+    /// Register an additional tool on top of the built-in KVM tool table.
+    ///
+    /// `definition` must be a JSON object with a non-empty string `name`
+    /// (unique among built-in and custom tools) and an `inputSchema`.
+    /// `tools/list` appends custom definitions after the built-in ones, and
+    /// the configured [`ToolConfig`] whitelist applies to them as well.
+    pub fn register_tool<F>(&mut self, definition: Value, handler: F) -> Result<(), String>
+    where
+        F: FnMut(&Value) -> Result<ToolResult, ToolCallError> + Send + 'static,
+    {
+        let name = definition
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                "custom tool definition requires a non-empty string 'name'".to_string()
+            })?;
+        if definition.get("inputSchema").is_none() {
+            return Err(format!("custom tool '{name}' requires an inputSchema"));
+        }
+        if self.custom_tools.iter().any(|tool| tool.name == name)
+            || tools::tool_definitions()
+                .iter()
+                .any(|tool| tool["name"].as_str() == Some(name))
+        {
+            return Err(format!("tool '{name}' is already registered"));
+        }
+        self.custom_tools.push(CustomTool {
+            name: name.to_string(),
+            definition,
+            handler: Box::new(handler),
+        });
+        Ok(())
     }
 
     pub fn config(&self) -> &ToolConfig {
@@ -123,7 +182,7 @@ impl McpServer {
             "tools/list" => {
                 self.require_initialized()?;
                 self.require_no_params(method, params)?;
-                Ok(self.config.list_result())
+                Ok(self.tools_list_result())
             }
             "tools/call" => {
                 self.require_initialized()?;
@@ -193,8 +252,22 @@ impl McpServer {
         Ok(json!({
             "protocolVersion": negotiated,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
+            "serverInfo": {"name": self.server_name, "version": SERVER_VERSION}
         }))
+    }
+
+    /// `tools/list` payload: built-in tools in their stable order followed by
+    /// registered custom tools.
+    fn tools_list_result(&self) -> Value {
+        let mut result = self.config.list_result();
+        if let Some(tools) = result["tools"].as_array_mut() {
+            for tool in &self.custom_tools {
+                if self.config.allows(&tool.name) {
+                    tools.push(tool.definition.clone());
+                }
+            }
+        }
+        result
     }
 
     fn call_tool(&mut self, params: Option<Value>) -> Result<Value, RpcError> {
@@ -230,6 +303,20 @@ impl McpServer {
             return Err(RpcError::invalid_params(
                 "parameter 'arguments' must be an object",
             ));
+        }
+        if let Some(index) = self.custom_tools.iter().position(|tool| tool.name == name) {
+            if !self.config.allows(&name) {
+                return Err(RpcError::invalid_params(format!("Unknown tool: {name}")));
+            }
+            return match (self.custom_tools[index].handler)(&arguments) {
+                Ok(result) => Ok(result.to_json()),
+                Err(ToolCallError::UnknownTool(name)) => {
+                    Err(RpcError::invalid_params(format!("Unknown tool: {name}")))
+                }
+                Err(ToolCallError::InvalidParams(message)) => {
+                    Err(RpcError::invalid_params(message))
+                }
+            };
         }
         match tools::call_tool(self.controller.as_mut(), &self.config, &name, &arguments) {
             Ok(result) => Ok(result.to_json()),
@@ -581,5 +668,166 @@ mod tests {
             .handle_line(r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#)
             .unwrap();
         assert_eq!(ping["result"], json!({}));
+    }
+
+    #[test]
+    fn custom_tools_are_listed_after_builtin_tools_and_dispatched() {
+        let mut server = McpServer::new(Box::new(FakeController::new())).with_server_name("verify");
+        let definition = json!({
+            "name": "check_thing",
+            "description": "Check a thing",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"value": {"type": "string"}}
+            }
+        });
+        server
+            .register_tool(definition.clone(), |arguments| {
+                let value = arguments
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none");
+                if value == "explode" {
+                    return Err(ToolCallError::InvalidParams(
+                        "value must not be explode".to_string(),
+                    ));
+                }
+                let mut payload = json!({"ok": true, "echo": value});
+                if value == "warn" {
+                    payload["ok"] = json!(false);
+                    return Ok(ToolResult::text_error(&payload));
+                }
+                Ok(ToolResult::text(&payload))
+            })
+            .unwrap();
+
+        // Definition validation: missing name, missing schema, duplicate name.
+        assert!(server
+            .register_tool(json!({"inputSchema": {}}), |_| Ok(ToolResult::text(
+                &json!({})
+            )))
+            .is_err());
+        assert!(server
+            .register_tool(json!({"name": "no_schema"}), |_| Ok(ToolResult::text(
+                &json!({})
+            )))
+            .is_err());
+        assert!(server
+            .register_tool(json!({"name": "check_thing", "inputSchema": {}}), |_| {
+                Ok(ToolResult::text(&json!({})))
+            })
+            .is_err());
+        assert!(server
+            .register_tool(json!({"name": "system_status", "inputSchema": {}}), |_| Ok(
+                ToolResult::text(&json!({}))
+            ))
+            .is_err());
+
+        let initialized = request(
+            &mut server,
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        );
+        assert_eq!(initialized["result"]["serverInfo"]["name"], json!("verify"));
+
+        let list = request(&mut server, 2, "tools/list", json!({}));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 18, "17 built-in tools plus one custom tool");
+        assert_eq!(tools[17], definition);
+
+        let ok = request(
+            &mut server,
+            3,
+            "tools/call",
+            json!({"name": "check_thing", "arguments": {"value": "hello"}}),
+        );
+        assert_eq!(ok["result"]["isError"], json!(false));
+        let payload: Value =
+            serde_json::from_str(ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload, json!({"ok": true, "echo": "hello"}));
+
+        // Omitted arguments arrive as Null.
+        let no_args = request(&mut server, 4, "tools/call", json!({"name": "check_thing"}));
+        let payload: Value =
+            serde_json::from_str(no_args["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["echo"], json!("none"));
+
+        // Handler failures follow the same split as built-in tools.
+        let invalid = request(
+            &mut server,
+            5,
+            "tools/call",
+            json!({"name": "check_thing", "arguments": {"value": "explode"}}),
+        );
+        assert_eq!(invalid["error"]["code"], json!(-32602));
+        assert!(invalid["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("explode"));
+        let tool_error = request(
+            &mut server,
+            6,
+            "tools/call",
+            json!({"name": "check_thing", "arguments": {"value": "warn"}}),
+        );
+        assert_eq!(tool_error["result"]["isError"], json!(true));
+
+        // A bad arguments type is still rejected before dispatch.
+        let bad_args = request(
+            &mut server,
+            7,
+            "tools/call",
+            json!({"name": "check_thing", "arguments": []}),
+        );
+        assert_eq!(bad_args["error"]["code"], json!(-32602));
+    }
+
+    #[test]
+    fn custom_tools_respect_the_allowlist() {
+        let config = ToolConfig::new().with_allowed(["system_status", "check_thing"]);
+        let mut server =
+            McpServer::with_config(Box::new(FakeController::new()), config).with_server_name("v");
+        server
+            .register_tool(
+                json!({"name": "check_thing", "inputSchema": {"type": "object"}}),
+                |_| Ok(ToolResult::text(&json!({"ok": true}))),
+            )
+            .unwrap();
+        server
+            .register_tool(
+                json!({"name": "hidden_tool", "inputSchema": {"type": "object"}}),
+                |_| Ok(ToolResult::text(&json!({"ok": true}))),
+            )
+            .unwrap();
+        request(
+            &mut server,
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        );
+        let list = request(&mut server, 2, "tools/list", json!({}));
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["system_status", "check_thing"]);
+        let listed = request(
+            &mut server,
+            3,
+            "tools/call",
+            json!({"name": "check_thing", "arguments": {}}),
+        );
+        assert_eq!(listed["result"]["isError"], json!(false));
+        let hidden = request(
+            &mut server,
+            4,
+            "tools/call",
+            json!({"name": "hidden_tool", "arguments": {}}),
+        );
+        assert_eq!(hidden["error"]["code"], json!(-32602));
     }
 }
