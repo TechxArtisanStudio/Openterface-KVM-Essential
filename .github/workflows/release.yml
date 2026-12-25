@@ -1,0 +1,366 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g., 0.1.0-preview)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: Linux – build packages
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev \
+            dpkg-dev rpm file squashfs-tools curl fonts-noto-cjk
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64
+
+      - name: Build packages (.deb, .rpm, .AppImage)
+        run: |
+          set -euo pipefail
+          chmod +x scripts/linux-package.sh
+          scripts/linux-package.sh deb rpm appimage
+          ls -lh dist/linux
+
+      - name: Upload .deb
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-linux-amd64-deb
+          path: dist/linux/*.deb
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload .rpm
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-linux-x86_64-rpm
+          path: dist/linux/*.rpm
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload .AppImage
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-linux-x86_64-AppImage
+          path: dist/linux/*.AppImage
+          if-no-files-found: error
+          retention-days: 30
+
+  linux-arch:
+    name: Linux – Arch package
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    env:
+      LANG: C.UTF-8
+    steps:
+      - name: Update system and install base tools
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed base-devel git sudo \
+            mesa libxkbcommon libx11 libxcursor libxi libxrandr libxcb wayland alsa-lib
+
+      - name: Create non-root builder
+        run: |
+          useradd -m -G wheel builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Prepare source tarball and packaging files
+        id: prepare
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          BUILD_DIR=/home/builder/archpkg
+          sudo -H -u builder mkdir -p "${BUILD_DIR}"
+
+          tar czf "${BUILD_DIR}/openterface-kvm-essential-${VERSION}.tar.gz" \
+            --transform "s,^\.,openterface-kvm-essential-${VERSION}," \
+            --exclude='./.git' \
+            --exclude='./target' \
+            --exclude='./dist' \
+            --exclude='./.github' \
+            --exclude='./.workbuddy-ai' \
+            .
+
+          cp packaging/linux/archlinux/PKGBUILD "${BUILD_DIR}/PKGBUILD"
+          cp packaging/linux/archlinux/openterface-kvm-essential.install "${BUILD_DIR}/openterface-kvm-essential.install"
+          cp packaging/linux/openterface-kvm-essential-udev.rules "${BUILD_DIR}/openterface-kvm-essential-udev.rules"
+          sed -i "s/@VERSION@/${VERSION}/g" "${BUILD_DIR}/PKGBUILD"
+          chown -R builder:builder "${BUILD_DIR}"
+
+      - name: Build package with makepkg
+        run: |
+          set -euo pipefail
+          cd /home/builder/archpkg
+          sudo -H -u builder makepkg -s --noconfirm --skipchecksums
+
+      - name: Upload Arch Linux package
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-linux-x86_64-arch-pkg
+          path: /home/builder/archpkg/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 30
+
+  windows:
+    name: Windows – build packages
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $version = "${{ inputs.version }}"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $version"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+
+      - name: Configure libclang (bindgen)
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "$env:ProgramFiles\LLVM\bin",
+            "C:\Program Files (x86)\LLVM\bin",
+            "C:\msys64\mingw64\opt\llvm-21\bin"
+          )
+          foreach ($path in $candidates) {
+            if (Test-Path (Join-Path $path "libclang.dll")) {
+              "LIBCLANG_PATH=$path" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              Write-Host "Using libclang from $path"
+              break
+            }
+          }
+
+      - name: Build release
+        run: cargo build --release --locked --no-default-features -p openterface-kvm-essential-app
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+          Copy-Item README.md dist/portable/README.md
+          Copy-Item target/release/openterface-kvm-essential.exe dist/portable/openterface-kvm-essential.exe
+          $zip = "dist/Openterface-KVM-Essential-$version-windows-x64-portable.zip"
+          Compress-Archive -Path dist/portable/openterface-kvm-essential.exe, dist/portable/README.md -DestinationPath $zip -Force
+          Get-Item $zip | Format-List Name, Length
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not found, installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after install" }
+          Write-Host "Using $iscc"
+          $root = (Get-Location).Path
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$root" "/DOutputDir=$root\dist" "packaging\windows\installer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $setup = "dist/Openterface-KVM-Essential-$version-windows-x64-setup.exe"
+          if (-not (Test-Path $setup)) { throw "installer not produced: $setup" }
+          Get-Item $setup | Format-List Name, Length
+
+      - name: Upload portable zip
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-windows-x64-portable-zip
+          path: dist/Openterface-KVM-Essential-*-windows-x64-portable.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-windows-x64-installer
+          path: dist/Openterface-KVM-Essential-*-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  macos:
+    name: macOS – build DMG (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Build unsigned DMG
+        run: |
+          set -euo pipefail
+          chmod +x scripts/macos-bundle.sh scripts/macos-dmg.sh
+          scripts/macos-dmg.sh release
+          ./target/release/openterface-kvm-essential --version
+          ls -lh dist/
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-macos-${{ matrix.arch }}-unsigned-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+  create-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [linux, linux-arch, windows, macos]
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+
+      - name: List artifacts
+        run: find artifacts -type f | sort
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: "Openterface KVM Essential v${{ inputs.version }}"
+          body: |
+            ## Openterface KVM Essential ${{ inputs.version }}
+
+            This is a **preview release** of Openterface KVM Essential, a cross-platform KVM switch application built with Rust.
+
+            ### What's New
+
+            - Initial preview release
+            - Cross-platform support for Linux, Windows, and macOS
+            - Hardware video capture and display
+            - Keyboard and mouse input injection
+            - Serial device control
+            - Firmware update tools for WCH CH32 and MS2109/MS2130 chips
+            - MCP verification tools for hardware diagnostics
+
+            ### Platform Support
+
+            - **Linux**: `.deb`, `.rpm`, `.AppImage`, and Arch Linux packages
+            - **Windows**: Portable ZIP and Inno Setup installer
+            - **macOS**: Unsigned DMG for both Apple Silicon (arm64) and Intel (x86_64)
+
+            ### Installation
+
+            #### Linux
+            - Debian/Ubuntu: Install the `.deb` package
+            - RHEL/Fedora: Install the `.rpm` package
+            - Other distributions: Use the `.AppImage` or Arch Linux package
+
+            #### Windows
+            - Run the installer (`.exe`) for a standard installation
+            - Or use the portable ZIP for a no-install option
+
+            #### macOS
+            - Open the DMG file and drag the application to Applications folder
+            - Note: This is an unsigned build; you may need to allow it in Security & Privacy settings
+
+            ### Known Limitations
+
+            - This is a preview release; some features may be incomplete
+            - macOS builds are unsigned and require manual approval
+            - Hardware compatibility may vary by device model
+
+            ### Feedback
+
+            Please report issues on our [GitHub Issues](https://github.com/TechxArtisanStudio/Openterface-KVM-Essential/issues) page.
+
+            ---
+
+            **Build Date**: ${{ github.event.head_commit.timestamp }}
+            **Commit**: ${{ github.sha }}
+          files: |
+            artifacts/**/*.deb
+            artifacts/**/*.rpm
+            artifacts/**/*.AppImage
+            artifacts/**/*.pkg.tar.zst
+            artifacts/**/*-portable.zip
+            artifacts/**/*-setup.exe
+            artifacts/**/*.dmg
+          prerelease: ${{ inputs.prerelease }}
+          draft: false
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
