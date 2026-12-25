@@ -389,3 +389,36 @@ jobs:
           path: dist/*.dmg
           if-no-files-found: error
           retention-days: 14
+
+  summary:
+    name: CI summary
+    runs-on: ubuntu-latest
+    needs: [linux, linux-arch, windows, macos]
+    if: always()
+    env:
+      RESULT_LINUX: ${{ needs.linux.result }}
+      RESULT_ARCH: ${{ needs.linux-arch.result }}
+      RESULT_WINDOWS: ${{ needs.windows.result }}
+      RESULT_MACOS: ${{ needs.macos.result }}
+    steps:
+      - name: Write summary
+        run: |
+          {
+            echo "## CI Build Summary"
+            echo ""
+            echo "| Target | Result |"
+            echo "| --- | --- |"
+            for entry in \
+              "Linux .deb / .rpm / .AppImage (x86_64):${RESULT_LINUX}" \
+              "Linux Arch .pkg.tar.zst:${RESULT_ARCH}" \
+              "Windows zip / installer (x64):${RESULT_WINDOWS}" \
+              "macOS DMG (arm64 / x86_64):${RESULT_MACOS}"; do
+              label="${entry%:*}"
+              result="${entry##*:}"
+              if [ "$result" = "success" ]; then
+                echo "| ${label} | ✅ success |"
+              else
+                echo "| ${label} | ❌ ${result} |"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
