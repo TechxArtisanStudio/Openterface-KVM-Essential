@@ -111,7 +111,13 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${{ inputs.version }}"
+          
+          # Extract base version (without pre-release suffix) for Arch PKGBUILD
+          # e.g., "0.1.0-preview" -> "0.1.0", "0.1.0-alpha.1" -> "0.1.0"
+          BASE_VERSION=$(echo "$VERSION" | sed 's/-.*//')
+          
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
 
           BUILD_DIR=/home/builder/archpkg
           sudo -H -u builder mkdir -p "${BUILD_DIR}"
@@ -128,7 +134,7 @@ jobs:
           cp packaging/linux/archlinux/PKGBUILD "${BUILD_DIR}/PKGBUILD"
           cp packaging/linux/archlinux/openterface-kvm-essential.install "${BUILD_DIR}/openterface-kvm-essential.install"
           cp packaging/linux/openterface-kvm-essential-udev.rules "${BUILD_DIR}/openterface-kvm-essential-udev.rules"
-          sed -i "s/@VERSION@/${VERSION}/g" "${BUILD_DIR}/PKGBUILD"
+          sed -i "s/@VERSION@/${BASE_VERSION}/g" "${BUILD_DIR}/PKGBUILD"
           chown -R builder:builder "${BUILD_DIR}"
 
       - name: Build package with makepkg
