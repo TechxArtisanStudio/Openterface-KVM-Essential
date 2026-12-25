@@ -171,8 +171,13 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ inputs.version }}"
+          
+          # Extract numeric version for Windows installer (e.g., "0.1.0-preview" -> "0.1.0")
+          $numericVersion = $version -replace '-.*', ''
+          
           "version=$version" >> $env:GITHUB_OUTPUT
-          Write-Host "Version: $version"
+          "numeric_version=$numericVersion" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $version (numeric: $numericVersion)"
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -244,19 +249,30 @@ jobs:
           
           Write-Host "Using ISCC at: $iscc"
           $root = (Get-Location).Path
+          $numericVersion = "${{ steps.version.outputs.numeric_version }}"
           
-          Write-Host "Running: $iscc /DAppVersion=$version /DSourceDir=$root /DOutputDir=$root\dist packaging\windows\installer.iss"
-          & $iscc "/DAppVersion=$version" "/DSourceDir=$root" "/DOutputDir=$root\dist" "packaging\windows\installer.iss"
+          Write-Host "Running: $iscc /DAppVersion=$numericVersion /DSourceDir=$root /DOutputDir=$root\dist packaging\windows\installer.iss"
+          & $iscc "/DAppVersion=$numericVersion" "/DSourceDir=$root" "/DOutputDir=$root\dist" "packaging\windows\installer.iss"
           
           if ($LASTEXITCODE -ne 0) { 
             throw "ISCC failed with exit code $LASTEXITCODE" 
           }
           
           $setup = "dist/Openterface-KVM-Essential-$version-windows-x64-setup.exe"
+          
+          # Inno Setup uses numeric version in the output filename, so we need to check for that too
+          $numericSetup = "dist/Openterface-KVM-Essential-$numericVersion-windows-x64-setup.exe"
+          
           if (-not (Test-Path $setup)) { 
-            Write-Host "Files in dist directory:"
-            Get-ChildItem dist -ErrorAction SilentlyContinue | Select-Object Name
-            throw "installer not produced: $setup" 
+            # Try numeric version filename
+            if (Test-Path $numericSetup) {
+              Write-Host "Installer created with numeric version: $numericSetup"
+              Copy-Item $numericSetup $setup
+            } else {
+              Write-Host "Files in dist directory:"
+              Get-ChildItem dist -ErrorAction SilentlyContinue | Select-Object Name
+              throw "installer not produced: $setup or $numericSetup" 
+            }
           }
           
           Get-Item $setup | Format-List Name, Length
