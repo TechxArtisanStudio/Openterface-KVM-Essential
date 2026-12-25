@@ -931,7 +931,10 @@ impl PreviewBackend {
                 started,
             }) => match receiver.try_recv() {
                 Ok(result) => {
-                    self.serial_open = Some(SerialOpenState::Ready { path, result: Box::new(result) });
+                    self.serial_open = Some(SerialOpenState::Ready {
+                        path,
+                        result: Box::new(result),
+                    });
                 }
                 Err(TryRecvError::Empty) => {
                     if now.duration_since(started) >= SERIAL_OPEN_TIMEOUT {
@@ -960,7 +963,9 @@ impl PreviewBackend {
                 Err(TryRecvError::Disconnected) => {
                     self.serial_open = Some(SerialOpenState::Ready {
                         path,
-                        result: Box::new(Err("serial open worker stopped unexpectedly".to_string())),
+                        result: Box::new(
+                            Err("serial open worker stopped unexpectedly".to_string()),
+                        ),
                     });
                 }
             },
