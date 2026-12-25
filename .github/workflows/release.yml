@@ -122,8 +122,9 @@ jobs:
           BUILD_DIR=/home/builder/archpkg
           sudo -H -u builder mkdir -p "${BUILD_DIR}"
 
-          tar czf "${BUILD_DIR}/openterface-kvm-essential-${VERSION}.tar.gz" \
-            --transform "s,^\.,openterface-kvm-essential-${VERSION}," \
+          # Create tarball with base version for Arch compatibility
+          tar czf "${BUILD_DIR}/openterface-kvm-essential-${BASE_VERSION}.tar.gz" \
+            --transform "s,^\.,openterface-kvm-essential-${BASE_VERSION}," \
             --exclude='./.git' \
             --exclude='./target' \
             --exclude='./dist' \
