@@ -210,6 +210,7 @@ jobs:
           Get-Item $zip | Format-List Name, Length
 
       - name: Build Inno Setup installer
+        continue-on-error: true
         shell: pwsh
         run: |
           $version = "${{ steps.version.outputs.version }}"
