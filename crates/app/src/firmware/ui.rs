@@ -616,18 +616,13 @@ impl FirmwareUi {
                 }
             };
             let _ = tx.send(WchEvent::Connected(flasher.report()));
-            loop {
-                match rx_cmd.recv() {
-                    Ok(WchCommand::Flash(data)) => {
-                        let mut progress = |percent: u8, stage: WchStage| {
-                            let _ = tx.send(WchEvent::Progress { percent, stage });
-                        };
-                        let cancelled = || cancel.load(Ordering::Relaxed);
-                        let result = flasher.flash(&data, &cancelled, &mut progress);
-                        let _ = tx.send(WchEvent::FlashFinished(result));
-                    }
-                    Ok(WchCommand::Disconnect) | Err(_) => break,
-                }
+            while let Ok(WchCommand::Flash(data)) = rx_cmd.recv() {
+                let mut progress = |percent: u8, stage: WchStage| {
+                    let _ = tx.send(WchEvent::Progress { percent, stage });
+                };
+                let cancelled = || cancel.load(Ordering::Relaxed);
+                let result = flasher.flash(&data, &cancelled, &mut progress);
+                let _ = tx.send(WchEvent::FlashFinished(result));
             }
             drop(flasher);
             let _ = tx.send(WchEvent::Disconnected);
@@ -1964,11 +1959,10 @@ fn version_row(
                 .size(11.5)
                 .color(palette::TEXT_MUTED),
         );
-        let response = ui.add(
+        ui.add(
             egui::Label::new(egui::RichText::new(value).size(11.5).strong().color(color))
                 .truncate(),
-        );
-        response
+        )
     })
     .inner
 }

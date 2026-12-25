@@ -1074,7 +1074,7 @@ pub fn write_spi_flash_firmware(
     let _ = flash.flash_get_size();
 
     let total_size = data.len();
-    let num_sectors = ((total_size + MS2130S_SECTOR_SIZE - 1) / MS2130S_SECTOR_SIZE) as u32;
+    let num_sectors = total_size.div_ceil(MS2130S_SECTOR_SIZE) as u32;
     let mut ok = true;
     for index in 0..num_sectors {
         if cancel() {

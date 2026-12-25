@@ -301,6 +301,7 @@ fn http_get(url: &str, with_user_agent: bool) -> Result<Vec<u8>, NetError> {
 
 /// Core of [`fetch_remote_firmware`] with an injectable HTTP getter so tests
 /// can exercise index parsing and error classification without the network.
+#[allow(clippy::type_complexity)]
 fn fetch_remote_firmware_with(
     index_url: &str,
     chip: VideoChipKind,
@@ -476,14 +477,14 @@ v12.3,gamma_2109.bin,2109\n";
         assert_eq!(result.filename, "Openterface_Firmware_2130s_250522.bin");
         assert_eq!(result.version, "25052210");
         assert_eq!(result.firmware, bin);
-        let requested = requested.borrow();
-        assert_eq!(requested[0].0, "https://example.test/fw/index.txt");
-        assert!(requested[0].1);
+        let recorded = requested.borrow();
+        assert_eq!(recorded[0].0, "https://example.test/fw/index.txt");
+        assert!(recorded[0].1);
         assert_eq!(
-            requested[1].0,
+            recorded[1].0,
             "https://example.test/fw/Openterface_Firmware_2130s_250522.bin"
         );
-        assert!(!requested[1].1);
+        assert!(!recorded[1].1);
     }
 
     #[test]
@@ -492,7 +493,7 @@ v12.3,gamma_2109.bin,2109\n";
             kind: NetErrorKind::Timeout,
             message: "timed out".to_string(),
         };
-        let get = |_: &str, _: bool| -> Result<Vec<u8>, NetError> { Err(timeout.clone()) };
+        let get = move |_: &str, _: bool| -> Result<Vec<u8>, NetError> { Err(timeout.clone()) };
         let error = fetch_remote_firmware_with(
             "https://example.test/index.txt",
             VideoChipKind::Ms2130s,

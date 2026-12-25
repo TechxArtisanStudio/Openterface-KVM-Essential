@@ -349,7 +349,7 @@ enum SerialOpenState {
     },
     Ready {
         path: String,
-        result: Result<SerialSession, String>,
+        result: Box<Result<SerialSession, String>>,
     },
     Backoff {
         until: Instant,
@@ -931,7 +931,7 @@ impl PreviewBackend {
                 started,
             }) => match receiver.try_recv() {
                 Ok(result) => {
-                    self.serial_open = Some(SerialOpenState::Ready { path, result });
+                    self.serial_open = Some(SerialOpenState::Ready { path, result: Box::new(result) });
                 }
                 Err(TryRecvError::Empty) => {
                     if now.duration_since(started) >= SERIAL_OPEN_TIMEOUT {
@@ -960,7 +960,7 @@ impl PreviewBackend {
                 Err(TryRecvError::Disconnected) => {
                     self.serial_open = Some(SerialOpenState::Ready {
                         path,
-                        result: Err("serial open worker stopped unexpectedly".to_string()),
+                        result: Box::new(Err("serial open worker stopped unexpectedly".to_string())),
                     });
                 }
             },
@@ -1006,7 +1006,7 @@ impl PreviewBackend {
             Some(SerialOpenState::Backoff { until }) if Instant::now() < until => {
                 self.serial_open = Some(SerialOpenState::Backoff { until });
             }
-            Some(SerialOpenState::Ready { path, result }) => match result {
+            Some(SerialOpenState::Ready { path, result }) => match *result {
                 Ok(session) => {
                     let expected = matched
                         .serial_path
@@ -1155,7 +1155,7 @@ impl SessionBackend for PreviewBackend {
                 if expected.as_deref() != Some(path.as_str()) {
                     return Err(format!("serial device changed while opening {path}"));
                 }
-                match result {
+                match *result {
                     Ok(session) => {
                         self.input.attach_serial(session);
                         self.serial_port = Some(path);
