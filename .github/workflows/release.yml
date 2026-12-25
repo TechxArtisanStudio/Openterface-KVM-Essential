@@ -213,22 +213,51 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ steps.version.outputs.version }}"
+          
+          # Find ISCC.exe
           $iscc = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
           ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          
           if (-not $iscc) {
             Write-Host "ISCC.exe not found, installing Inno Setup via Chocolatey..."
             choco install innosetup -y --no-progress
-            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            
+            # Refresh environment variables after installation
+            $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+            
+            # Try to find ISCC.exe again
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
           }
-          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after install" }
-          Write-Host "Using $iscc"
+          
+          if (-not $iscc) { 
+            Write-Host "Available paths:"
+            Get-ChildItem "${env:ProgramFiles(x86)}" -Filter "ISCC.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object FullName
+            Get-ChildItem "$env:ProgramFiles" -Filter "ISCC.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object FullName
+            throw "ISCC.exe not found after install" 
+          }
+          
+          Write-Host "Using ISCC at: $iscc"
           $root = (Get-Location).Path
+          
+          Write-Host "Running: $iscc /DAppVersion=$version /DSourceDir=$root /DOutputDir=$root\dist packaging\windows\installer.iss"
           & $iscc "/DAppVersion=$version" "/DSourceDir=$root" "/DOutputDir=$root\dist" "packaging\windows\installer.iss"
-          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          
+          if ($LASTEXITCODE -ne 0) { 
+            throw "ISCC failed with exit code $LASTEXITCODE" 
+          }
+          
           $setup = "dist/Openterface-KVM-Essential-$version-windows-x64-setup.exe"
-          if (-not (Test-Path $setup)) { throw "installer not produced: $setup" }
+          if (-not (Test-Path $setup)) { 
+            Write-Host "Files in dist directory:"
+            Get-ChildItem dist -ErrorAction SilentlyContinue | Select-Object Name
+            throw "installer not produced: $setup" 
+          }
+          
           Get-Item $setup | Format-List Name, Length
 
       - name: Upload portable zip
