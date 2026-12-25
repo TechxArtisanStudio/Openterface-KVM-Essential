@@ -206,7 +206,7 @@ jobs:
       - name: Package portable zip
         shell: pwsh
         run: |
-          $version = "${{ steps.version.outputs.version }}"
+          $version = "${{ steps.version.outputs.numeric_version }}"
           New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
           Copy-Item README.md dist/portable/README.md
           Copy-Item target/release/openterface-kvm-essential.exe dist/portable/openterface-kvm-essential.exe
@@ -349,13 +349,21 @@ jobs:
       - name: List artifacts
         run: find artifacts -type f | sort
 
+      - name: Extract base version
+        id: base_version
+        run: |
+          VERSION="${{ inputs.version }}"
+          BASE_VERSION=$(echo "$VERSION" | sed 's/-.*//')
+          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Using base version: ${BASE_VERSION} (from ${VERSION})"
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ inputs.version }}
-          name: "Openterface KVM Essential v${{ inputs.version }}"
+          tag_name: v${{ steps.base_version.outputs.base_version }}
+          name: "Openterface KVM Essential v${{ steps.base_version.outputs.base_version }}"
           body: |
-            ## Openterface KVM Essential ${{ inputs.version }}
+            ## Openterface KVM Essential v${{ steps.base_version.outputs.base_version }}
 
             This is a **preview release** of Openterface KVM Essential, a cross-platform KVM switch application built with Rust.
 
