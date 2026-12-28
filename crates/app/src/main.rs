@@ -171,26 +171,147 @@ OPTIONS:
 
 const EXIT_USAGE: u8 = 2;
 
+/// True when the process owns the only console attached to it: this is how a
+/// console-subsystem binary looks when launched by double-clicking it in
+/// Explorer or from the Run dialog. When started from cmd/PowerShell the shell
+/// process shares the console, so CLI output stays visible.
+#[cfg(target_os = "windows")]
+fn console_is_isolated() -> bool {
+    use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut processes = [0u32; 2];
+        GetConsoleProcessList(&mut processes) == 1
+    }
+}
+
+/// Set once the console has been hidden and detached for a GUI launch, so
+/// later startup errors or panics can be surfaced with a message box instead
+/// of disappearing together with the hidden console.
+#[cfg(target_os = "windows")]
+static CONSOLE_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Hide the console window created for a double-clicked console-subsystem
 /// binary when opening the GUI preview. If the console is shared with a
 /// parent shell (started from cmd/PowerShell) it is left untouched so CLI
 /// output stays visible.
 #[cfg(target_os = "windows")]
 fn hide_own_console_for_gui() {
-    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList, GetConsoleWindow};
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleWindow};
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    if !console_is_isolated() {
+        return;
+    }
     unsafe {
         let hwnd = GetConsoleWindow();
-        if hwnd.0.is_null() {
-            return;
-        }
-        let mut processes = [0u32; 2];
-        let count = GetConsoleProcessList(&mut processes);
-        if count == 1 {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            let _ = FreeConsole();
-        }
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = FreeConsole();
     }
+    CONSOLE_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Path of the crash/startup-error log written by the Windows GUI build.
+#[cfg(target_os = "windows")]
+fn crash_log_path() -> Option<std::path::PathBuf> {
+    crate::preview_settings::config_dir().map(|dir| dir.join("crash.log"))
+}
+
+#[cfg(target_os = "windows")]
+fn write_crash_log(message: &str) {
+    use std::io::Write;
+    let Some(path) = crash_log_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "[{timestamp}] {message}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_error_dialog(message: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+    };
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let caption: Vec<u16> = "Openterface KVM Essential"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+/// Report a fatal GUI startup error: always append it to the crash log, and
+/// show a blocking message box when the console is hidden (nothing would be
+/// visible otherwise).
+#[cfg(target_os = "windows")]
+fn report_gui_failure(message: &str) {
+    write_crash_log(message);
+    if CONSOLE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut text = message.to_string();
+        if let Some(path) = crash_log_path() {
+            text.push_str(&format!("\n\nCrash log: {}", path.display()));
+        }
+        show_error_dialog(&text);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn report_gui_failure(_message: &str) {}
+
+/// Turn panics in the Windows GUI build into a visible message box plus a
+/// crash log entry; without this a double-clicked preview exits silently
+/// because its console is already hidden.
+#[cfg(target_os = "windows")]
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        let location = info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_else(|| "unknown location".to_string());
+        let message = format!("Panic at {location}: {payload}");
+        if std::thread::current().name() == Some("main") {
+            report_gui_failure(&message);
+        } else {
+            write_crash_log(&message);
+        }
+    }));
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 const EXIT_VIDEO_UNSUPPORTED: u8 = 6;
@@ -245,7 +366,17 @@ fn layout_ids(catalog: &LayoutCatalog) -> String {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "windows")]
+    install_panic_hook();
+    #[allow(unused_mut)]
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "windows")]
+    if args.is_empty() && console_is_isolated() {
+        // Double-clicking the portable exe gives the console-subsystem binary
+        // a private console and no arguments; launch the preview GUI instead
+        // of printing help and closing the window immediately.
+        args.push("--preview".to_string());
+    }
     if args.is_empty() {
         println!("{HELP}");
         return ExitCode::SUCCESS;
@@ -749,6 +880,10 @@ fn main() -> ExitCode {
                     ),
                 );
             }
+            report_gui_failure(&format!(
+                "Openterface KVM Essential could not start the preview.\n\n{}",
+                error.message
+            ));
             ExitCode::from(error.exit_code)
         }
     }
@@ -789,6 +924,9 @@ fn run_preview(
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("preview failed: {error}");
+                report_gui_failure(&format!(
+                    "Openterface KVM Essential preview failed.\n\n{error}"
+                ));
                 ExitCode::from(1)
             }
         }

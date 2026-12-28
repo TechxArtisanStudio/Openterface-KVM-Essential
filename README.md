@@ -64,7 +64,7 @@ scripts/macos-dmg.sh release       # produces dist/Openterface-KVM-Essential-<ve
 
 ### Windows
 
-Run `Openterface-KVM-Essential-<version>-windows-x64-setup.exe` (installs per-user to `%LOCALAPPDATA%\Programs\Openterface KVM Essential`) or unzip `Openterface-KVM-Essential-<version>-windows-x64-portable.zip` and run `openterface-kvm-essential.exe`.
+Run `Openterface-KVM-Essential-<version>-windows-x64-setup.exe` (installs per-user to `%LOCALAPPDATA%\Programs\Openterface KVM Essential`) or unzip `Openterface-KVM-Essential-<version>-windows-x64-portable.zip` and double-click `openterface-kvm-essential.exe` to open the preview window (no arguments required, the same as the installer shortcuts which pass `--preview`). From a terminal, run `openterface-kvm-essential.exe --preview`; CLI diagnostics such as `--probe` or `--help` must be started from a terminal with explicit arguments. The Windows package statically links the C runtime, so the Visual C++ Redistributable is not required. If the preview cannot start (for example no capture device is connected), a message box shows the error and the details are appended to `%APPDATA%\Openterface KVM Essential\crash.log`.
 
 ### Linux
 

@@ -64,7 +64,7 @@ scripts/macos-dmg.sh release       # 生成 dist/Openterface-KVM-Essential-<vers
 
 ### Windows
 
-运行 `Openterface-KVM-Essential-<version>-windows-x64-setup.exe`（按当前用户安装到 `%LOCALAPPDATA%\Programs\Openterface KVM Essential`），或解压 `Openterface-KVM-Essential-<version>-windows-x64-portable.zip` 后直接运行 `openterface-kvm-essential.exe`。
+运行 `Openterface-KVM-Essential-<version>-windows-x64-setup.exe`（按当前用户安装到 `%LOCALAPPDATA%\Programs\Openterface KVM Essential`），或解压 `Openterface-KVM-Essential-<version>-windows-x64-portable.zip` 后双击 `openterface-kvm-essential.exe` 直接打开预览窗口（无需参数，与安装器创建的 `--preview` 快捷方式行为一致）。在终端中请使用 `openterface-kvm-essential.exe --preview`；`--probe`、`--help` 等命令行诊断工具需要在终端中带参数运行。Windows 包已静态链接 C 运行时，无需安装 Visual C++ Redistributable。若预览无法启动（例如未连接采集设备），会弹出对话框显示错误，并将详情写入 `%APPDATA%\Openterface KVM Essential\crash.log`。
 
 ### Linux
 
