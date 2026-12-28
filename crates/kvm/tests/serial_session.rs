@@ -65,6 +65,8 @@ fn ch9329_session_probes_alternate_baudrate_and_switches() {
             version: 0x01,
             target_connected: true,
             indicators: 0x02,
+            firmware_version: 0,
+            capabilities: 0,
         })
     );
 
@@ -239,8 +241,48 @@ fn session_get_info_skips_garbage_and_corrupt_frames() {
             version: 0x30,
             target_connected: true,
             indicators: 0x07,
+            firmware_version: 0,
+            capabilities: 0,
         }
     );
+    session.close().expect("close");
+}
+
+#[test]
+fn get_info_reports_firmware_version_and_mouse_extension_capability() {
+    let _guard = lock_registry();
+
+    let serial = MockSerialBackend::new();
+    let state = serial.state();
+    {
+        let mut state = state.lock().unwrap();
+        state.device_baudrate = Some(115200);
+        state.info_version = 0x03;
+        state.firmware_version = 0x06;
+        state.capabilities = 0x01;
+        state.target_connected = true;
+        state.indicators = 0x03;
+    }
+    let _registration =
+        register_backends(MockHidBackend::new(), serial.clone()).expect("register backends");
+
+    let device = serial_device(0x1A86, 0xFE0C, 9600);
+    let mut session = SerialSession::open(&device).expect("open ch32v208");
+    let info = session.info().expect("info");
+    assert_eq!(info.version, 0x03);
+    assert_eq!(info.firmware_version, 0x06);
+    assert_eq!(info.capabilities, 0x01);
+    assert!(info.has_mouse_ext());
+
+    // A legacy firmware entry (capability byte 0) does not enable the extension.
+    let legacy = ChipInfo {
+        version: 0x01,
+        target_connected: true,
+        indicators: 0,
+        firmware_version: 0,
+        capabilities: 0,
+    };
+    assert!(!legacy.has_mouse_ext());
     session.close().expect("close");
 }
 

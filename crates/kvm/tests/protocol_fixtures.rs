@@ -316,6 +316,8 @@ fn serial_session_drives_protocol_fixture_requests() {
             version: 0x01,
             target_connected: true,
             indicators: 0x07,
+            firmware_version: 0,
+            capabilities: 0,
         })
     );
     // CH9329 does not use serial 0x17 (Core capability: only CH32V208).

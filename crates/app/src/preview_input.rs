@@ -230,12 +230,17 @@ pub fn modifier_snapshot(modifiers: egui::Modifiers) -> ModifierSnapshot {
 }
 
 /// Map an egui pointer button to the CH9329 button set.
+///
+/// egui-winit maps winit `Back`/`Forward` (including macOS mouse buttons 3/4)
+/// to `Extra1`/`Extra2`; the router gates those two buttons on the firmware
+/// mouse extension.
 pub fn mouse_button_from_egui(button: egui::PointerButton) -> Option<MouseButton> {
     match button {
         egui::PointerButton::Primary => Some(MouseButton::Left),
         egui::PointerButton::Secondary => Some(MouseButton::Right),
         egui::PointerButton::Middle => Some(MouseButton::Middle),
-        egui::PointerButton::Extra1 | egui::PointerButton::Extra2 => None,
+        egui::PointerButton::Extra1 => Some(MouseButton::Back),
+        egui::PointerButton::Extra2 => Some(MouseButton::Forward),
     }
 }
 
@@ -247,9 +252,14 @@ pub fn mouse_button_from_egui(button: egui::PointerButton) -> Option<MouseButton
 /// `Point` deltas are accumulated until a full [`POINTS_PER_WHEEL_LINE`] line
 /// is reached so small trackpad motions are not lost; `Page` deltas expand to
 /// [`PAGE_WHEEL_LINES`] lines.
+///
+/// The horizontal axis uses the same conversion for AC Pan lines, with the
+/// sign flipped: positive x moves content right (panning left), while the
+/// firmware defines positive `hpan` as panning right.
 #[derive(Debug, Clone, Default)]
 pub struct WheelAccumulator {
     points: f32,
+    pan_points: f32,
 }
 
 impl WheelAccumulator {
@@ -260,6 +270,7 @@ impl WheelAccumulator {
     /// Drop any accumulated fractional scroll (focus loss / mode switch).
     pub fn reset(&mut self) {
         self.points = 0.0;
+        self.pan_points = 0.0;
     }
 
     #[cfg(test)]
@@ -267,21 +278,40 @@ impl WheelAccumulator {
         self.points
     }
 
+    #[cfg(test)]
+    pub fn pending_pan_points(&self) -> f32 {
+        self.pan_points
+    }
+
     pub fn lines(&mut self, unit: egui::MouseWheelUnit, delta: egui::Vec2) -> i32 {
-        match unit {
-            egui::MouseWheelUnit::Line => delta.y.round() as i32,
-            egui::MouseWheelUnit::Page => (delta.y * PAGE_WHEEL_LINES as f32).round() as i32,
+        Self::axis_lines(&mut self.points, unit, delta.y, false)
+    }
+
+    /// Horizontal pan lines, positive = pan right (AC Pan `hpan` sign).
+    pub fn pan_lines(&mut self, unit: egui::MouseWheelUnit, delta: egui::Vec2) -> i32 {
+        Self::axis_lines(&mut self.pan_points, unit, delta.x, true)
+    }
+
+    fn axis_lines(points: &mut f32, unit: egui::MouseWheelUnit, value: f32, negate: bool) -> i32 {
+        let lines = match unit {
+            egui::MouseWheelUnit::Line => value.round() as i32,
+            egui::MouseWheelUnit::Page => (value * PAGE_WHEEL_LINES as f32).round() as i32,
             egui::MouseWheelUnit::Point => {
-                if !delta.y.is_finite() {
+                if !value.is_finite() {
                     return 0;
                 }
-                self.points += delta.y;
-                let lines = (self.points / POINTS_PER_WHEEL_LINE).trunc();
+                *points += value;
+                let lines = (*points / POINTS_PER_WHEEL_LINE).trunc();
                 if lines != 0.0 {
-                    self.points -= lines * POINTS_PER_WHEEL_LINE;
+                    *points -= lines * POINTS_PER_WHEEL_LINE;
                 }
                 lines as i32
             }
+        };
+        if negate {
+            -lines
+        } else {
+            lines
         }
     }
 }
@@ -422,6 +452,7 @@ impl HostInput {
         self.serial = Some(session);
         self.serial_error = None;
         self.send_error = None;
+        self.sync_mouse_extension();
         if let Ok(packets) = self.router.release_all() {
             let _ = self.emit(packets);
         }
@@ -437,6 +468,24 @@ impl HostInput {
         if let Some(mut session) = self.serial.take() {
             let _ = session.close();
         }
+        self.router.set_mouse_extension(false);
+    }
+
+    /// Align the router mouse frame format with the attached firmware's
+    /// `GET_INFO` capability bitmap.
+    fn sync_mouse_extension(&mut self) {
+        let supported = self
+            .serial
+            .as_ref()
+            .and_then(SerialSession::info)
+            .is_some_and(|info| info.has_mouse_ext());
+        self.router.set_mouse_extension(supported);
+    }
+
+    /// True when the attached firmware advertises the mouse extension
+    /// (Button 4/5 and AC Pan).
+    pub fn mouse_extension_supported(&self) -> bool {
+        self.router.mouse_extension()
     }
 
     /// Borrow the serial transport for USB role-switch binding.
@@ -567,6 +616,7 @@ impl HostInput {
         };
         self.serial_error = None;
         self.send_error = None;
+        self.sync_mouse_extension();
         if let Ok(packets) = self.router.release_all() {
             let _ = self.emit(packets);
         }
@@ -598,6 +648,7 @@ impl HostInput {
         }
         self.serial_error = None;
         self.send_error = None;
+        self.sync_mouse_extension();
         if let Ok(packets) = self.router.release_all() {
             let _ = self.emit(packets);
         }
@@ -1251,12 +1302,13 @@ impl HostInput {
                 }
                 egui::Event::MouseWheel { unit, delta, .. } => {
                     let lines = self.wheel.lines(*unit, *delta);
-                    if lines == 0 {
+                    let pan = self.wheel.pan_lines(*unit, *delta);
+                    if lines == 0 && pan == 0 {
                         continue;
                     }
                     match self.router.mode() {
                         MouseMode::Relative => {
-                            if let Ok(packets) = self.router.wheel(lines) {
+                            if let Ok(packets) = self.router.wheel_pan(lines, pan) {
                                 produced.extend(self.emit(packets));
                             }
                         }
@@ -1269,7 +1321,7 @@ impl HostInput {
                                 })
                                 .is_some();
                             if inside {
-                                if let Ok(packets) = self.router.wheel(lines) {
+                                if let Ok(packets) = self.router.wheel_pan(lines, pan) {
                                     produced.extend(self.emit(packets));
                                 }
                             }
@@ -1384,7 +1436,7 @@ impl HostInput {
     pub fn summary(&self) -> String {
         let state = self.capture.state();
         format!(
-            "connected={} serial_baudrate={} capture={} want_relative={} mouse_mode={} grab={} fallback={} focused={} sent_packets={} serial_error={} send_error={} keyboard_layout={}",
+            "connected={} serial_baudrate={} capture={} want_relative={} mouse_mode={} grab={} fallback={} focused={} sent_packets={} serial_error={} send_error={} keyboard_layout={} mouse_ext={}",
             self.connected(),
             self.serial_baudrate()
                 .map(|baudrate| baudrate.to_string())
@@ -1399,6 +1451,7 @@ impl HostInput {
             self.serial_error.as_deref().unwrap_or("-"),
             self.send_error.as_deref().unwrap_or("-"),
             self.keyboard_layout_id(),
+            self.mouse_extension_supported(),
         )
     }
 
@@ -1408,7 +1461,7 @@ impl HostInput {
         let state = self.capture.state();
         let paste = self.paste_progress();
         format!(
-            "input_connected={} input_serial_baudrate={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_pasting={} input_paste_total={} input_paste_typed={} input_paste_skipped={} input_paste_steps_sent={} input_paste_total_steps={} input_error={} keyboard_layout={}",
+            "input_connected={} input_serial_baudrate={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_pasting={} input_paste_total={} input_paste_typed={} input_paste_skipped={} input_paste_steps_sent={} input_paste_total_steps={} input_error={} keyboard_layout={} input_mouse_ext={}",
             self.connected(),
             self.serial_baudrate()
                 .map(|baudrate| baudrate.to_string())
@@ -1440,6 +1493,7 @@ impl HostInput {
                 "false"
             },
             self.keyboard_layout_id(),
+            self.mouse_extension_supported(),
         )
     }
 }
@@ -3327,5 +3381,593 @@ mod tests {
             )
             .unwrap_err()
             .contains("requires absolute"));
+    }
+
+    #[test]
+    fn mouse_button_mapping_includes_side_buttons() {
+        assert_eq!(
+            mouse_button_from_egui(egui::PointerButton::Primary),
+            Some(MouseButton::Left)
+        );
+        assert_eq!(
+            mouse_button_from_egui(egui::PointerButton::Secondary),
+            Some(MouseButton::Right)
+        );
+        assert_eq!(
+            mouse_button_from_egui(egui::PointerButton::Middle),
+            Some(MouseButton::Middle)
+        );
+        assert_eq!(
+            mouse_button_from_egui(egui::PointerButton::Extra1),
+            Some(MouseButton::Back)
+        );
+        assert_eq!(
+            mouse_button_from_egui(egui::PointerButton::Extra2),
+            Some(MouseButton::Forward)
+        );
+        assert!(MouseButton::Back.requires_mouse_extension());
+        assert!(MouseButton::Forward.requires_mouse_extension());
+        assert!(!MouseButton::Left.requires_mouse_extension());
+        assert!(!MouseButton::Middle.requires_mouse_extension());
+    }
+
+    #[test]
+    fn wheel_accumulator_maps_horizontal_delta_to_ac_pan_lines() {
+        let mut wheel = WheelAccumulator::new();
+        // egui positive x moves content right (= pan left), while AC Pan
+        // positive `hpan` pans right, so the sign is flipped.
+        assert_eq!(
+            wheel.pan_lines(egui::MouseWheelUnit::Line, egui::vec2(2.0, 0.0)),
+            -2
+        );
+        assert_eq!(
+            wheel.pan_lines(egui::MouseWheelUnit::Line, egui::vec2(-1.0, 0.0)),
+            1
+        );
+        assert_eq!(
+            wheel.pan_lines(egui::MouseWheelUnit::Page, egui::vec2(1.0, 0.0)),
+            -PAGE_WHEEL_LINES
+        );
+
+        // Precise trackpad points accumulate on the horizontal axis
+        // independently of the vertical wheel accumulator.
+        assert_eq!(
+            wheel.pan_lines(egui::MouseWheelUnit::Point, egui::vec2(20.0, 0.0)),
+            0
+        );
+        assert!((wheel.pending_pan_points() - 20.0).abs() < 1e-4);
+        assert_eq!(
+            wheel.lines(egui::MouseWheelUnit::Point, egui::vec2(0.0, 20.0)),
+            0
+        );
+        assert!((wheel.pending_points() - 20.0).abs() < 1e-4);
+        assert_eq!(
+            wheel.pan_lines(egui::MouseWheelUnit::Point, egui::vec2(20.0, 0.0)),
+            -1
+        );
+        assert_eq!(wheel.pending_pan_points(), 0.0);
+        assert!((wheel.pending_points() - 20.0).abs() < 1e-4);
+
+        // Negative pan points leave a fractional remainder and flip sign.
+        assert_eq!(
+            wheel.pan_lines(egui::MouseWheelUnit::Point, egui::vec2(-50.0, 0.0)),
+            1
+        );
+        assert!((wheel.pending_pan_points() + 10.0).abs() < 1e-4);
+
+        // Non-finite horizontal deltas are ignored without corrupting state.
+        assert_eq!(
+            wheel.pan_lines(egui::MouseWheelUnit::Point, egui::vec2(f32::NAN, 0.0)),
+            0
+        );
+        assert_eq!(
+            wheel.pan_lines(egui::MouseWheelUnit::Point, egui::vec2(f32::INFINITY, 0.0)),
+            0
+        );
+        assert!((wheel.pending_pan_points() + 10.0).abs() < 1e-4);
+        assert_eq!(
+            wheel.lines(egui::MouseWheelUnit::Line, egui::vec2(5.0, 1.0)),
+            1
+        );
+
+        wheel.reset();
+        assert_eq!(wheel.pending_pan_points(), 0.0);
+        assert_eq!(wheel.pending_points(), 0.0);
+        // Reset clears decimals so the next line starts from zero.
+        assert_eq!(
+            wheel.pan_lines(egui::MouseWheelUnit::Point, egui::vec2(20.0, 0.0)),
+            0
+        );
+    }
+
+    #[test]
+    fn ui_captures_side_buttons_and_pan_only_with_firmware_extension() {
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        let geometry = panel_geometry();
+        assert!(!host.mouse_extension_supported());
+
+        let pointer = egui::pos2(600.0, 400.0);
+        frame(
+            &mut host,
+            &[egui::Event::PointerMoved(pointer)],
+            Some(geometry),
+        );
+
+        // Legacy firmware / stock CH9329: Back/Forward and horizontal pan are
+        // ignored and vertical wheel keeps the legacy mode byte.
+        let packets = frame(
+            &mut host,
+            &[pointer_button_event(
+                egui::PointerButton::Extra1,
+                pointer,
+                true,
+            )],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+        assert!(!host.router().mouse().is_button_down(MouseButton::Back));
+        let packets = frame(
+            &mut host,
+            &[wheel_pan_event(egui::MouseWheelUnit::Line, -2.0, 0.0)],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+        let packets = frame(
+            &mut host,
+            &[wheel_event(egui::MouseWheelUnit::Line, 2.0)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        match &packets[0] {
+            InputPacket::MouseAbsolute(bytes) => {
+                assert_eq!(bytes[5], 0x02);
+                assert_eq!(bytes[6], 0);
+                assert_eq!(bytes[11] as i8, 2);
+            }
+            other => panic!("expected legacy absolute packet, got {}", other.kind()),
+        }
+
+        // Advertised extension: side buttons use bits 3/4 and data[0] is hpan.
+        host.router.set_mouse_extension(true);
+        assert!(host.mouse_extension_supported());
+        let packets = frame(
+            &mut host,
+            &[
+                pointer_button_event(egui::PointerButton::Extra1, pointer, true),
+                pointer_button_event(egui::PointerButton::Extra2, pointer, true),
+                pointer_button_event(egui::PointerButton::Extra1, pointer, false),
+                pointer_button_event(egui::PointerButton::Extra2, pointer, false),
+            ],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 4);
+        let back_press = abs_mouse(&packets[0]);
+        let back_forward = abs_mouse(&packets[1]);
+        let forward_only = abs_mouse(&packets[2]);
+        let released = abs_mouse(&packets[3]);
+        assert_eq!((back_press[5], back_press[6]), (0, MouseButton::Back.bit()));
+        assert_eq!(
+            (back_forward[5], back_forward[6]),
+            (0, MouseButton::Back.bit() | MouseButton::Forward.bit())
+        );
+        assert_eq!(
+            (forward_only[5], forward_only[6]),
+            (0, MouseButton::Forward.bit())
+        );
+        assert_eq!((released[5], released[6]), (0, 0));
+
+        // Combined horizontal + vertical scroll shares one report; the
+        // horizontal sign is flipped and large pan splits into ±127 chunks.
+        let packets = frame(
+            &mut host,
+            &[wheel_pan_event(egui::MouseWheelUnit::Line, -2.0, 2.0)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        let scroll = abs_mouse(&packets[0]);
+        assert_eq!(scroll[5] as i8, 2);
+        assert_eq!(scroll[11] as i8, 2);
+
+        let packets = frame(
+            &mut host,
+            &[wheel_pan_event(egui::MouseWheelUnit::Line, -300.0, 0.0)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 3);
+        let hpans = packets
+            .iter()
+            .map(|packet| abs_mouse(packet)[5] as i8)
+            .collect::<Vec<_>>();
+        let wheels = packets
+            .iter()
+            .map(|packet| abs_mouse(packet)[11] as i8)
+            .collect::<Vec<_>>();
+        assert_eq!(hpans, vec![127, 127, 46]);
+        assert_eq!(wheels, vec![0, 0, 0]);
+
+        // Relative capture mode: extended relative frames carry hpan and
+        // side button bits; horizontal point deltas accumulate across frames.
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::F9, Some(egui::Key::F9), true)],
+            Some(geometry),
+        );
+        assert!(!packets.is_empty());
+        assert_eq!(host.router().mode(), MouseMode::Relative);
+
+        let packets = frame(
+            &mut host,
+            &[pointer_button_event(
+                egui::PointerButton::Extra2,
+                egui::pos2(10.0, 10.0),
+                true,
+            )],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        let rel_press = rel_mouse(&packets[0]);
+        assert_eq!(
+            (rel_press[5], rel_press[6]),
+            (0, MouseButton::Forward.bit())
+        );
+
+        let packets = frame(
+            &mut host,
+            &[wheel_pan_event(egui::MouseWheelUnit::Line, 1.0, 0.0)],
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        let rel_pan = rel_mouse(&packets[0]);
+        assert_eq!(rel_pan[5] as i8, -1);
+        assert_eq!(rel_pan[6], MouseButton::Forward.bit());
+        assert_eq!(rel_pan[9] as i8, 0);
+
+        let packets = frame(
+            &mut host,
+            &[pointer_button_event(
+                egui::PointerButton::Extra2,
+                egui::pos2(10.0, 10.0),
+                false,
+            )],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(rel_mouse(&packets[0])[6], 0);
+
+        // Trackpad horizontal points: 20 + 20 points emit one relative pan
+        // report in the opposite direction of the delta.
+        assert!(frame(
+            &mut host,
+            &[wheel_pan_event(egui::MouseWheelUnit::Point, 20.0, 0.0)],
+            None
+        )
+        .is_empty());
+        let packets = frame(
+            &mut host,
+            &[wheel_pan_event(egui::MouseWheelUnit::Point, 20.0, 0.0)],
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(rel_mouse(&packets[0])[5] as i8, -1);
+
+        // Disabling the capability while a side button is held releases it,
+        // and subsequent side-button events are ignored.
+        let packets = frame(
+            &mut host,
+            &[pointer_button_event(
+                egui::PointerButton::Extra1,
+                egui::pos2(10.0, 10.0),
+                true,
+            )],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        host.router.set_mouse_extension(false);
+        assert!(!host.mouse_extension_supported());
+        assert_eq!(
+            host.router().mouse().buttons()
+                & (MouseButton::Back.bit() | MouseButton::Forward.bit()),
+            0
+        );
+        assert!(frame(
+            &mut host,
+            &[pointer_button_event(
+                egui::PointerButton::Extra1,
+                egui::pos2(10.0, 10.0),
+                false,
+            )],
+            Some(geometry)
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn serial_firmware_capability_controls_ui_mouse_extension_frames() {
+        use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_kvm_essential_core::DeviceInfo;
+
+        let _backends = lock_backends();
+        let serial = MockSerialBackend::new();
+        let state = serial.state();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.device_baudrate = Some(115200);
+            guard.firmware_version = 0x06;
+            guard.capabilities = 0x01;
+        }
+        let _registration =
+            openterface_kvm_essential_core::register_backends(MockHidBackend::new(), serial)
+                .expect("register mock backends");
+        let mut device = DeviceInfo::new();
+        device
+            .set_vendor_product(0x1A86, 0xFE0C)
+            .set_serial_path("mock://serial")
+            .set_profile_id("mock")
+            .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
+            .set_default_baudrate(115200);
+
+        // New firmware: GET_INFO advertises CAP_MOUSE_EXT.
+        let session = SerialSession::open(&device).expect("open extended mock session");
+        let info = session.info().expect("GET_INFO parsed on open");
+        assert_eq!(info.firmware_version, 0x06);
+        assert_eq!(info.capabilities, 0x01);
+        assert!(info.has_mouse_ext());
+
+        let geometry = panel_geometry();
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        host.attach_serial(session);
+        assert!(host.mouse_extension_supported());
+        assert!(host.summary().contains("mouse_ext=true"));
+        assert!(host.log_fields().contains("input_mouse_ext=true"));
+        let sent_before = host.sent_packets();
+        let start = state.lock().unwrap().written.len();
+
+        let mut expected = Vec::new();
+        let mut expected_packets = 0u64;
+        let record =
+            |packets: Vec<InputPacket>, expected: &mut Vec<u8>, expected_packets: &mut u64| {
+                for packet in &packets {
+                    expected.extend_from_slice(packet.as_bytes());
+                    *expected_packets += 1;
+                }
+            };
+
+        let pointer = egui::pos2(600.0, 400.0);
+        let packets = frame(
+            &mut host,
+            &[egui::Event::PointerMoved(pointer)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(abs_mouse(&packets[0])[5], 0);
+        record(packets, &mut expected, &mut expected_packets);
+
+        let packets = frame(
+            &mut host,
+            &[
+                pointer_button_event(egui::PointerButton::Extra1, pointer, true),
+                pointer_button_event(egui::PointerButton::Extra1, pointer, false),
+            ],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 2);
+        assert_eq!(abs_mouse(&packets[0])[6], MouseButton::Back.bit());
+        assert_eq!(abs_mouse(&packets[1])[6], 0);
+        record(packets, &mut expected, &mut expected_packets);
+
+        let packets = frame(
+            &mut host,
+            &[wheel_pan_event(egui::MouseWheelUnit::Line, -2.0, 0.0)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(abs_mouse(&packets[0])[5] as i8, 2);
+        record(packets, &mut expected, &mut expected_packets);
+
+        // F9 switches to relative mode and releases in the old mode.
+        let packets = frame(
+            &mut host,
+            &[key_event(egui::Key::F9, Some(egui::Key::F9), true)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 2);
+        assert_eq!(host.router().mode(), MouseMode::Relative);
+        record(packets, &mut expected, &mut expected_packets);
+
+        let packets = frame(
+            &mut host,
+            &[pointer_button_event(
+                egui::PointerButton::Extra2,
+                egui::pos2(10.0, 10.0),
+                true,
+            )],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(rel_mouse(&packets[0])[6], MouseButton::Forward.bit());
+        record(packets, &mut expected, &mut expected_packets);
+
+        let packets = frame(
+            &mut host,
+            &[wheel_pan_event(egui::MouseWheelUnit::Line, 1.0, 0.0)],
+            None,
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(rel_mouse(&packets[0])[5] as i8, -1);
+        assert_eq!(rel_mouse(&packets[0])[6], MouseButton::Forward.bit());
+        record(packets, &mut expected, &mut expected_packets);
+
+        let packets = frame(
+            &mut host,
+            &[pointer_button_event(
+                egui::PointerButton::Extra2,
+                egui::pos2(10.0, 10.0),
+                false,
+            )],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(rel_mouse(&packets[0])[6], 0);
+        record(packets, &mut expected, &mut expected_packets);
+
+        let written = state.lock().unwrap().written.clone();
+        let tail = &written[start..];
+        assert!(tail.starts_with(&expected));
+        assert_eq!(tail.len(), expected.len());
+        assert_eq!(host.sent_packets(), sent_before + expected_packets);
+        let frames = split_serial_frames(tail);
+        assert_eq!(frames.len() as u64, expected_packets);
+        let parsed: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                openterface_kvm_essential_core::protocol::parse_ch9329_packet(frame)
+                    .unwrap_or_else(|error| panic!("invalid ch9329 frame: {error}"))
+            })
+            .collect();
+        // Frame 0: absolute move with hpan=0 and buttons=0.
+        assert_eq!(parsed[0].header[3], 0x04);
+        assert_eq!(&parsed[0].data[..], &[0, 0, 0x00, 0x08, 0x00, 0x08, 0]);
+        // Frame 1/2: Back press/release carry bit 3.
+        assert_eq!(parsed[1].header[3], 0x04);
+        assert_eq!(parsed[1].data[0], 0);
+        assert_eq!(parsed[1].data[1], MouseButton::Back.bit());
+        assert_eq!(parsed[2].data[1], 0);
+        // Frame 3: horizontal pan in data[0].
+        assert_eq!(parsed[3].header[3], 0x04);
+        assert_eq!(parsed[3].data[0] as i8, 2);
+        assert_eq!(parsed[3].data[1], 0);
+        assert_eq!(parsed[3].data[6] as i8, 0);
+        // Frames 4/5: keyboard + mouse releases on mode switch.
+        assert_eq!(parsed[4].data.len(), 8);
+        assert_eq!(parsed[5].data[0], 0);
+        assert_eq!(parsed[5].data[1], 0);
+        // Frame 6: relative Forward press.
+        assert_eq!(parsed[6].header[3], 0x05);
+        assert_eq!(parsed[6].data[0], 0);
+        assert_eq!(parsed[6].data[1], MouseButton::Forward.bit());
+        // Frame 7: relative horizontal pan flush.
+        assert_eq!(parsed[7].header[3], 0x05);
+        assert_eq!(parsed[7].data[0] as i8, -1);
+        assert_eq!(parsed[7].data[1], MouseButton::Forward.bit());
+        assert_eq!(parsed[7].data[4] as i8, 0);
+        // Frame 8: relative Forward release.
+        assert_eq!(parsed[8].header[3], 0x05);
+        assert_eq!(parsed[8].data[0], 0);
+        assert_eq!(parsed[8].data[1], 0);
+
+        // Closing the link clears the capability flag.
+        host.close_serial();
+        assert!(!host.mouse_extension_supported());
+        assert!(host.summary().contains("mouse_ext=false"));
+        assert!(host.log_fields().contains("input_mouse_ext=false"));
+
+        // Legacy firmware / stock CH9329: capabilities 0 keeps legacy frames
+        // and drops side buttons and horizontal pan at the UI boundary.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.firmware_version = 0;
+            guard.capabilities = 0;
+        }
+        let session = SerialSession::open(&device).expect("reopen legacy mock session");
+        assert!(!session.info().unwrap().has_mouse_ext());
+        let mut legacy_host = HostInput::detached(HostPlatform::MacOs);
+        legacy_host.attach_serial(session);
+        assert!(!legacy_host.mouse_extension_supported());
+        assert!(legacy_host.summary().contains("mouse_ext=false"));
+        assert!(legacy_host.log_fields().contains("input_mouse_ext=false"));
+        let legacy_start = state.lock().unwrap().written.len();
+        let sent_before = legacy_host.sent_packets();
+
+        let packets = frame(
+            &mut legacy_host,
+            &[egui::Event::PointerMoved(pointer)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        assert_eq!(abs_mouse(&packets[0])[5], 0x02);
+        let packets = frame(
+            &mut legacy_host,
+            &[pointer_button_event(
+                egui::PointerButton::Extra1,
+                pointer,
+                true,
+            )],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+        let packets = frame(
+            &mut legacy_host,
+            &[pointer_button_event(
+                egui::PointerButton::Extra1,
+                pointer,
+                false,
+            )],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+        let packets = frame(
+            &mut legacy_host,
+            &[wheel_pan_event(egui::MouseWheelUnit::Line, -2.0, 0.0)],
+            Some(geometry),
+        );
+        assert!(packets.is_empty());
+        let packets = frame(
+            &mut legacy_host,
+            &[wheel_event(egui::MouseWheelUnit::Line, 3.0)],
+            Some(geometry),
+        );
+        assert_eq!(packets.len(), 1);
+        let wheel = abs_mouse(&packets[0]);
+        assert_eq!(wheel[5], 0x02);
+        assert_eq!(wheel[6], 0);
+        assert_eq!(wheel[11] as i8, 3);
+
+        let written = state.lock().unwrap().written.clone();
+        let legacy_tail = &written[legacy_start..];
+        let frames = split_serial_frames(legacy_tail);
+        assert_eq!(frames.len(), 2);
+        for frame in &frames {
+            let parsed = openterface_kvm_essential_core::protocol::parse_ch9329_packet(frame)
+                .unwrap_or_else(|error| panic!("invalid legacy ch9329 frame: {error}"));
+            assert_eq!(parsed.header[3], 0x04);
+            assert_eq!(parsed.data[0], 0x02);
+            assert_eq!(parsed.data[1], 0);
+        }
+        assert_eq!(legacy_host.sent_packets(), sent_before + 2);
+    }
+
+    fn pointer_button_event(
+        button: egui::PointerButton,
+        pos: egui::Pos2,
+        pressed: bool,
+    ) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn wheel_pan_event(unit: egui::MouseWheelUnit, dx: f32, dy: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit,
+            delta: egui::vec2(dx, dy),
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn abs_mouse(packet: &InputPacket) -> &[u8] {
+        match packet {
+            InputPacket::MouseAbsolute(bytes) => bytes,
+            other => panic!("expected absolute packet, got {}", other.kind()),
+        }
+    }
+
+    fn rel_mouse(packet: &InputPacket) -> &[u8] {
+        match packet {
+            InputPacket::MouseRelative(bytes) => bytes,
+            other => panic!("expected relative packet, got {}", other.kind()),
+        }
     }
 }

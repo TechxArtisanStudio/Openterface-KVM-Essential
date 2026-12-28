@@ -194,8 +194,12 @@ pub struct MockSerialState {
     pub target_connected: bool,
     /// Lock LED indicator bits reported by `GET_INFO`.
     pub indicators: u8,
-    /// Firmware version byte reported by `GET_INFO`.
+    /// Hardware selector / board version byte reported by `GET_INFO` (`data[0]`).
     pub info_version: u8,
+    /// Firmware version byte reported by `GET_INFO` (`data[3]`).
+    pub firmware_version: u8,
+    /// Capability bitmap reported by `GET_INFO` (`data[4]`, bit0 = mouse extension).
+    pub capabilities: u8,
     /// When true, frames other than `CMD_RESET` are ignored with no reply,
     /// simulating a wedged CH9329 whose HID output stopped responding.
     pub unresponsive: bool,
@@ -223,6 +227,8 @@ impl Default for MockSerialState {
             target_connected: false,
             indicators: 0,
             info_version: 0x01,
+            firmware_version: 0,
+            capabilities: 0,
             unresponsive: false,
             requires_reopen: false,
         }
@@ -285,8 +291,8 @@ fn mock_handle_frame(state: &mut MockSerialState, frame: &[u8]) {
                 state.info_version,
                 u8::from(state.target_connected),
                 state.indicators,
-                0,
-                0,
+                state.firmware_version,
+                state.capabilities,
                 0,
                 0,
                 0,

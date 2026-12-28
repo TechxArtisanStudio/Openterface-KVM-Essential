@@ -13,7 +13,8 @@
 use std::time::Duration;
 
 use openterface_kvm_essential_core::protocol::{
-    build_usb_switch_packet, parse_usb_switch_response, usb_switch_request,
+    build_usb_switch_packet, parse_get_info_response, parse_usb_switch_response,
+    usb_switch_request, CAP_MOUSE_EXT,
 };
 use openterface_kvm_essential_core::stream::{Frame, StreamParser};
 use openterface_kvm_essential_core::{
@@ -132,12 +133,25 @@ impl From<CoreError> for SerialError {
 /// Decoded `GET_INFO` (`0x81`) payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChipInfo {
-    /// Firmware version byte.
+    /// Hardware selector / board version (`data[0]`: 1 KVM-GO, 2 MiniKVM,
+    /// 3 KeyMod; chip version on stock CH9329).
     pub version: u8,
     /// Target USB port is enumerated/connected.
     pub target_connected: bool,
     /// Lock LED bitmap (bit0 Num, bit1 Caps, bit2 Scroll).
     pub indicators: u8,
+    /// Firmware version byte (`data[3]`; 0 on legacy firmware / stock CH9329).
+    pub firmware_version: u8,
+    /// Capability bitmap (`data[4]`; 0 on legacy firmware / stock CH9329).
+    pub capabilities: u8,
+}
+
+impl ChipInfo {
+    /// True when the firmware advertises the mouse extension (Button 4/5 and
+    /// AC Pan), so extended mouse frames should be used.
+    pub fn has_mouse_ext(&self) -> bool {
+        self.capabilities & CAP_MOUSE_EXT != 0
+    }
 }
 
 /// Decoded `GET_PARA_CFG` (`0x88`) payload.
@@ -544,10 +558,18 @@ impl SerialSession {
                 data.len()
             )));
         }
+        let parsed = parse_get_info_response(&frame.raw).map_err(|_| {
+            SerialError::Protocol(format!(
+                "malformed GET_INFO reply: {} payload bytes",
+                data.len()
+            ))
+        })?;
         Ok(ChipInfo {
-            version: data[0],
-            target_connected: data[1] == 0x01,
-            indicators: data[2],
+            version: parsed.version,
+            target_connected: parsed.target_connected,
+            indicators: parsed.indicators,
+            firmware_version: parsed.firmware_version,
+            capabilities: parsed.capabilities,
         })
     }
 

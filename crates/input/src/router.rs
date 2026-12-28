@@ -29,8 +29,9 @@
 //! - mode switch: releasing everything in the old mode before changing
 
 use openterface_kvm_essential_core::input::{
-    build_mouse_abs, build_mouse_rel, keyboard_flags, modifiers, mouse_buttons, PKT_APPLE_FN_SIZE,
-    PKT_KEYBOARD_SIZE, PKT_MEDIA_SIZE, PKT_MOUSE_ABS_SIZE, PKT_MOUSE_REL_SIZE,
+    build_mouse_abs, build_mouse_abs_ext, build_mouse_rel, build_mouse_rel_ext, keyboard_flags,
+    modifiers, mouse_buttons, PKT_APPLE_FN_SIZE, PKT_KEYBOARD_SIZE, PKT_MEDIA_SIZE,
+    PKT_MOUSE_ABS_SIZE, PKT_MOUSE_REL_SIZE,
 };
 use openterface_kvm_essential_core::CoreResult;
 
@@ -38,7 +39,7 @@ use crate::capture::MouseMode;
 use crate::keymap::{KeyboardState, MAX_PRESSED_KEYS};
 use crate::layout::{builtin_default_layout, HostModifiers, KeyboardLayout, ResolvedStep};
 use crate::mouse::{
-    MouseButton, MouseState, RelativeMotion, Viewport, ABS_MAX, DEFAULT_MAX_REL_PACKETS, REL_STEP,
+    split_axis, MouseButton, MouseState, RelativeMotion, Viewport, ABS_MAX, DEFAULT_MAX_REL_PACKETS,
 };
 use crate::physical::{modifier_bit, PhysicalKey};
 
@@ -205,6 +206,9 @@ pub struct InputRouter {
     has_abs_position: bool,
     relative: RelativeMotion,
     max_relative_packets: usize,
+    /// Firmware advertises the mouse extension (Button 4/5 + AC Pan). When
+    /// false, legacy frames are emitted and extension inputs are ignored.
+    mouse_ext: bool,
     stats: InputStats,
 }
 
@@ -229,6 +233,7 @@ impl InputRouter {
             has_abs_position: false,
             relative: RelativeMotion::new(),
             max_relative_packets: DEFAULT_MAX_REL_PACKETS,
+            mouse_ext: false,
             stats: InputStats::default(),
         }
     }
@@ -288,6 +293,57 @@ impl InputRouter {
 
     pub fn relative_motion(&self) -> &RelativeMotion {
         &self.relative
+    }
+
+    /// True when mouse frames use the firmware extension (Button 4/5 + AC Pan).
+    pub fn mouse_extension(&self) -> bool {
+        self.mouse_ext
+    }
+
+    /// Enable or disable extended mouse frames.
+    ///
+    /// Disabling releases any held Back/Forward bits so they cannot stick on
+    /// a target that does not understand the extension.
+    pub fn set_mouse_extension(&mut self, enabled: bool) {
+        self.mouse_ext = enabled;
+        if !enabled {
+            self.mouse
+                .set_button(mouse_buttons::BACK | mouse_buttons::FORWARD, false);
+        }
+    }
+
+    fn abs_packet(
+        &self,
+        buttons: u8,
+        x: u16,
+        y: u16,
+        wheel: i8,
+        hpan: i8,
+    ) -> CoreResult<[u8; PKT_MOUSE_ABS_SIZE]> {
+        if self.mouse_ext {
+            build_mouse_abs_ext(buttons, x, y, wheel, hpan)
+        } else {
+            build_mouse_abs(buttons, x, y, wheel)
+        }
+    }
+
+    fn rel_packet(
+        &self,
+        buttons: u8,
+        dx: i8,
+        dy: i8,
+        wheel: i8,
+        hpan: i8,
+    ) -> CoreResult<[u8; PKT_MOUSE_REL_SIZE]> {
+        if self.mouse_ext {
+            build_mouse_rel_ext(buttons, dx, dy, wheel, hpan)
+        } else {
+            build_mouse_rel(buttons, dx, dy, wheel)
+        }
+    }
+
+    fn button_supported(&self, button: MouseButton) -> bool {
+        !button.requires_mouse_extension() || self.mouse_ext
     }
 
     /// Set how many relative packets one flush may emit (minimum 1).
@@ -535,7 +591,7 @@ impl InputRouter {
         }
         self.last_abs = position;
         self.has_abs_position = true;
-        let packet = build_mouse_abs(self.mouse.buttons(), position.0, position.1, 0)?;
+        let packet = self.abs_packet(self.mouse.buttons(), position.0, position.1, 0, 0)?;
         self.stats.mouse_absolute_packets += 1;
         Ok(Some(InputPacket::MouseAbsolute(packet)))
     }
@@ -543,13 +599,17 @@ impl InputRouter {
     /// Press or release a mouse button.
     ///
     /// In absolute mode the packet carries the mapped viewport position; in
-    /// relative mode a zero-delta relative report is emitted.
+    /// relative mode a zero-delta relative report is emitted. Button 4/5 are
+    /// ignored when the firmware does not advertise the mouse extension.
     pub fn pointer_button(
         &mut self,
         viewport: Option<&Viewport>,
         button: MouseButton,
         pressed: bool,
     ) -> CoreResult<Option<InputPacket>> {
+        if !self.button_supported(button) {
+            return Ok(None);
+        }
         let was_down = self.mouse.is_button_down(button);
         if was_down == pressed {
             return Ok(None);
@@ -565,12 +625,12 @@ impl InputRouter {
                     .unwrap_or(self.last_abs);
                 self.last_abs = position;
                 self.has_abs_position = true;
-                let packet = build_mouse_abs(self.mouse.buttons(), position.0, position.1, 0)?;
+                let packet = self.abs_packet(self.mouse.buttons(), position.0, position.1, 0, 0)?;
                 self.stats.mouse_absolute_packets += 1;
                 Ok(Some(InputPacket::MouseAbsolute(packet)))
             }
             MouseMode::Relative => {
-                let packet = build_mouse_rel(self.mouse.buttons(), 0, 0, 0)?;
+                let packet = self.rel_packet(self.mouse.buttons(), 0, 0, 0, 0)?;
                 self.stats.mouse_relative_packets += 1;
                 Ok(Some(InputPacket::MouseRelative(packet)))
             }
@@ -588,7 +648,7 @@ impl InputRouter {
         let position = (x.min(ABS_MAX), y.min(ABS_MAX));
         self.last_abs = position;
         self.has_abs_position = true;
-        let packet = build_mouse_abs(self.mouse.buttons(), position.0, position.1, 0)?;
+        let packet = self.abs_packet(self.mouse.buttons(), position.0, position.1, 0, 0)?;
         self.stats.mouse_absolute_packets += 1;
         Ok(Some(InputPacket::MouseAbsolute(packet)))
     }
@@ -604,6 +664,9 @@ impl InputRouter {
         button: MouseButton,
         pressed: bool,
     ) -> CoreResult<Option<InputPacket>> {
+        if !self.button_supported(button) {
+            return Ok(None);
+        }
         if self.mouse.is_button_down(button) == pressed {
             return Ok(None);
         }
@@ -617,12 +680,12 @@ impl InputRouter {
                 };
                 self.last_abs = (x, y);
                 self.has_abs_position = true;
-                let packet = build_mouse_abs(self.mouse.buttons(), x, y, 0)?;
+                let packet = self.abs_packet(self.mouse.buttons(), x, y, 0, 0)?;
                 self.stats.mouse_absolute_packets += 1;
                 Ok(Some(InputPacket::MouseAbsolute(packet)))
             }
             MouseMode::Relative => {
-                let packet = build_mouse_rel(self.mouse.buttons(), 0, 0, 0)?;
+                let packet = self.rel_packet(self.mouse.buttons(), 0, 0, 0, 0)?;
                 self.stats.mouse_relative_packets += 1;
                 Ok(Some(InputPacket::MouseRelative(packet)))
             }
@@ -631,29 +694,47 @@ impl InputRouter {
 
     /// Scroll the wheel by `lines` (positive = up in HID terms).
     pub fn wheel(&mut self, lines: i32) -> CoreResult<Vec<InputPacket>> {
-        if lines == 0 {
+        self.wheel_pan(lines, 0)
+    }
+
+    /// Scroll vertically and horizontally in one frame.
+    ///
+    /// `vertical` is positive = wheel up; `horizontal` is AC Pan lines,
+    /// positive = pan right. Both axes share packets (split into ±127 chunks
+    /// in absolute mode, accumulated in relative mode). Horizontal pan is
+    /// ignored when the firmware does not advertise the mouse extension.
+    pub fn wheel_pan(&mut self, vertical: i32, horizontal: i32) -> CoreResult<Vec<InputPacket>> {
+        let horizontal = if self.mouse_ext { horizontal } else { 0 };
+        if vertical == 0 && horizontal == 0 {
             return Ok(Vec::new());
         }
         match self.mode {
             MouseMode::Absolute => {
-                let mut packets = Vec::new();
-                let mut remaining = lines;
-                while remaining != 0 {
-                    let step = remaining.clamp(-REL_STEP, REL_STEP) as i8;
-                    remaining -= i32::from(step);
-                    let (x, y) = if self.has_abs_position {
-                        self.last_abs
-                    } else {
-                        (0, 0)
-                    };
-                    let packet = build_mouse_abs(self.mouse.buttons(), x, y, step)?;
+                let xs = split_axis(horizontal);
+                let ys = split_axis(vertical);
+                let count = xs.len().max(ys.len());
+                let mut packets = Vec::with_capacity(count);
+                let (x, y) = if self.has_abs_position {
+                    self.last_abs
+                } else {
+                    (0, 0)
+                };
+                for index in 0..count {
+                    let wheel = ys.get(index).copied().unwrap_or(0);
+                    let hpan = xs.get(index).copied().unwrap_or(0);
+                    let packet = self.abs_packet(self.mouse.buttons(), x, y, wheel, hpan)?;
                     self.stats.mouse_absolute_packets += 1;
                     packets.push(InputPacket::MouseAbsolute(packet));
                 }
                 Ok(packets)
             }
             MouseMode::Relative => {
-                self.relative.accumulate_wheel(lines);
+                if vertical != 0 {
+                    self.relative.accumulate_wheel(vertical);
+                }
+                if horizontal != 0 {
+                    self.relative.accumulate_hpan(horizontal);
+                }
                 self.flush_relative()
             }
         }
@@ -671,9 +752,9 @@ impl InputRouter {
         if self.mode != MouseMode::Relative {
             return Ok(Vec::new());
         }
-        let packets = self
-            .relative
-            .flush(&self.mouse, self.max_relative_packets)?;
+        let packets =
+            self.relative
+                .flush_mode(&self.mouse, self.max_relative_packets, self.mouse_ext)?;
         self.stats.relative_dropped_pixels = self.relative.dropped_pixels();
         self.stats.mouse_relative_packets += packets.len() as u64;
         Ok(packets
@@ -700,12 +781,12 @@ impl InputRouter {
         let mouse_packet = match self.mode {
             MouseMode::Absolute => {
                 let (x, y) = self.last_abs;
-                let packet = build_mouse_abs(mouse_buttons::NONE, x, y, 0)?;
+                let packet = self.abs_packet(mouse_buttons::NONE, x, y, 0, 0)?;
                 self.stats.mouse_absolute_packets += 1;
                 InputPacket::MouseAbsolute(packet)
             }
             MouseMode::Relative => {
-                let packet = build_mouse_rel(mouse_buttons::NONE, 0, 0, 0)?;
+                let packet = self.rel_packet(mouse_buttons::NONE, 0, 0, 0, 0)?;
                 self.stats.mouse_relative_packets += 1;
                 InputPacket::MouseRelative(packet)
             }
@@ -1740,5 +1821,146 @@ mod tests {
             .handle_layout_key(LayoutKeyInput::new(PhysicalKey::KeyA, false))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn mouse_extension_gates_side_buttons_hpan_and_switches_frame_layout() {
+        let mut router = InputRouter::new();
+        let center = center_viewport();
+
+        // Legacy firmware / stock CH9329: side buttons and pan are ignored
+        // and frames keep the traditional mode byte.
+        assert!(!router.mouse_extension());
+        assert!(router
+            .pointer_button(Some(&center), MouseButton::Back, true)
+            .unwrap()
+            .is_none());
+        assert!(router
+            .pointer_button(Some(&center), MouseButton::Forward, true)
+            .unwrap()
+            .is_none());
+        assert_eq!(router.mouse().buttons(), 0);
+        assert!(router.wheel_pan(0, 5).unwrap().is_empty());
+        let legacy = router.wheel_pan(2, -3).unwrap();
+        assert_eq!(legacy.len(), 1);
+        match &legacy[0] {
+            InputPacket::MouseAbsolute(bytes) => {
+                assert_eq!(bytes[5], 0x02);
+                assert_eq!(bytes[6], 0);
+                assert_eq!(bytes[11] as i8, 2);
+                valid_packet(bytes);
+            }
+            other => panic!("expected abs mouse packet, got {}", other.kind()),
+        }
+
+        // Extension enabled: side buttons use bits 3/4 and data[0] is hpan.
+        router.set_mouse_extension(true);
+        assert!(router.mouse_extension());
+        let back = router
+            .pointer_button(Some(&center), MouseButton::Back, true)
+            .unwrap()
+            .expect("Back press");
+        match &back {
+            InputPacket::MouseAbsolute(bytes) => {
+                assert_eq!(bytes[5], 0x00);
+                assert_eq!(bytes[6], mouse_buttons::BACK);
+                assert_eq!(u16::from_le_bytes([bytes[7], bytes[8]]), 2048);
+                assert_eq!(u16::from_le_bytes([bytes[9], bytes[10]]), 2048);
+                valid_packet(bytes);
+            }
+            other => panic!("expected abs mouse packet, got {}", other.kind()),
+        }
+        let both = router
+            .pointer_button(Some(&center), MouseButton::Forward, true)
+            .unwrap()
+            .expect("Forward press");
+        match &both {
+            InputPacket::MouseAbsolute(bytes) => {
+                assert_eq!(bytes[6], mouse_buttons::BACK | mouse_buttons::FORWARD)
+            }
+            other => panic!("expected abs mouse packet, got {}", other.kind()),
+        }
+        let forward_only = router
+            .pointer_button(Some(&center), MouseButton::Back, false)
+            .unwrap()
+            .expect("Back release");
+        match &forward_only {
+            InputPacket::MouseAbsolute(bytes) => assert_eq!(bytes[6], mouse_buttons::FORWARD),
+            other => panic!("expected abs mouse packet, got {}", other.kind()),
+        }
+        let released = router
+            .pointer_button(Some(&center), MouseButton::Forward, false)
+            .unwrap()
+            .expect("Forward release");
+        match &released {
+            InputPacket::MouseAbsolute(bytes) => assert_eq!(bytes[6], 0),
+            other => panic!("expected abs mouse packet, got {}", other.kind()),
+        }
+
+        // Combined vertical scroll + horizontal pan share chunks.
+        let pan = router.wheel_pan(2, 300).unwrap();
+        assert_eq!(pan.len(), 3);
+        let hpans: Vec<i8> = pan
+            .iter()
+            .map(|packet| match packet {
+                InputPacket::MouseAbsolute(bytes) => bytes[5] as i8,
+                other => panic!("expected abs mouse packet, got {}", other.kind()),
+            })
+            .collect();
+        let wheels: Vec<i8> = pan
+            .iter()
+            .map(|packet| match packet {
+                InputPacket::MouseAbsolute(bytes) => bytes[11] as i8,
+                other => panic!("expected abs mouse packet, got {}", other.kind()),
+            })
+            .collect();
+        assert_eq!(hpans, vec![127, 127, 46]);
+        assert_eq!(wheels, vec![2, 0, 0]);
+
+        // Relative mode carries hpan and buttons in extended frames.
+        let release = router.switch_mode(MouseMode::Relative).unwrap();
+        assert_eq!(release.len(), 2);
+        router
+            .pointer_button(None, MouseButton::Back, true)
+            .unwrap()
+            .expect("relative Back press");
+        let rel = router.wheel_pan(1, -4).unwrap();
+        assert_eq!(rel.len(), 1);
+        match &rel[0] {
+            InputPacket::MouseRelative(bytes) => {
+                assert_eq!(bytes[5] as i8, -4);
+                assert_eq!(bytes[6], mouse_buttons::BACK);
+                assert_eq!(bytes[9] as i8, 1);
+                valid_packet(bytes);
+            }
+            other => panic!("expected rel mouse packet, got {}", other.kind()),
+        }
+
+        // Disabling the extension clears held side buttons and restores
+        // legacy framing for release_all.
+        router.set_mouse_extension(false);
+        assert_eq!(
+            router.mouse().buttons() & (mouse_buttons::BACK | mouse_buttons::FORWARD),
+            0
+        );
+        let releases = router.release_all().unwrap();
+        match &releases[1] {
+            InputPacket::MouseRelative(bytes) => {
+                assert_eq!(bytes[5], 0x01);
+                assert_eq!(bytes[6], 0);
+                valid_packet(bytes);
+            }
+            other => panic!("expected rel mouse packet, got {}", other.kind()),
+        }
+        router.set_mouse_extension(true);
+        let ext_releases = router.release_all().unwrap();
+        match &ext_releases[1] {
+            InputPacket::MouseRelative(bytes) => {
+                assert_eq!(bytes[5], 0x00);
+                assert_eq!(bytes[6], 0);
+                valid_packet(bytes);
+            }
+            other => panic!("expected ext rel mouse packet, got {}", other.kind()),
+        }
     }
 }
