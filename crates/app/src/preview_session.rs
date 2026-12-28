@@ -337,6 +337,24 @@ fn can_video_fallback(matched: &MatchedDevice) -> bool {
     matched.camera_path.is_some() || matched.hid_path.is_some()
 }
 
+/// Identity of the OS device node behind a serial callout path.
+///
+/// On Unix this is the node's `st_rdev` (major/minor pair). macOS allocates a
+/// fresh minor number every time a USB serial device re-enumerates, so the
+/// same `/dev/cu.usbmodem*` path can point at a new node while an already
+/// opened handle still refers to the dead one.
+#[cfg(unix)]
+fn serial_node_identity(path: &str) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(metadata.rdev())
+}
+
+#[cfg(not(unix))]
+fn serial_node_identity(_path: &str) -> Option<u64> {
+    None
+}
+
 /// Background serial-open attempt state. Opening a USB CDC port on macOS can
 /// block inside the kernel when the device is resetting/re-enumerating, so the
 /// blocking `SerialSession::open` runs on a worker thread and the UI polls for
@@ -371,6 +389,9 @@ pub struct PreviewBackend {
     control: Option<ChipSession>,
     control_device: Option<DeviceInfo>,
     serial_port: Option<String>,
+    /// Device-node identity captured when the serial port was opened; used to
+    /// detect re-enumeration behind an unchanged `/dev/cu.*` path.
+    serial_node_id: Option<u64>,
     serial_open: Option<SerialOpenState>,
     serial_fallback: bool,
     input: HostInput,
@@ -415,6 +436,7 @@ impl PreviewBackend {
             control: None,
             control_device: None,
             serial_port: None,
+            serial_node_id: None,
             serial_open: None,
             serial_fallback: false,
             input: HostInput::detached(HostPlatform::current()),
@@ -978,6 +1000,28 @@ impl PreviewBackend {
         }
     }
 
+    /// True when the open serial handle no longer matches the current device
+    /// node (for example after USB re-enumeration assigned a new minor).
+    fn serial_link_stale(&self, path: &str) -> bool {
+        match self.serial_node_id {
+            Some(recorded) => serial_node_identity(path) != Some(recorded),
+            None => false,
+        }
+    }
+
+    /// Drop a stale serial handle after the node was re-enumerated or removed.
+    ///
+    /// The session becomes a degraded video session (presence omits the
+    /// stale Serial entry): a full session reconnects via the orchestrator,
+    /// while a degraded one lets `maintain_serial_link` re-open the new node.
+    fn invalidate_stale_serial(&mut self) {
+        self.input.close_serial();
+        self.serial_port = None;
+        self.serial_node_id = None;
+        self.serial_open = None;
+        self.serial_fallback = true;
+    }
+
     /// Retry the serial link in the background while a video-only/degraded
     /// session is `Ready`; attach input as soon as the port opens.
     pub fn maintain_serial_link(&mut self) {
@@ -985,7 +1029,10 @@ impl PreviewBackend {
         if self.test_hardware.enabled {
             return;
         }
-        if self.serial_port.is_some() {
+        if let Some(path) = self.serial_port.clone() {
+            if self.serial_link_stale(&path) {
+                self.invalidate_stale_serial();
+            }
             return;
         }
         let Some(matched) = self.matched_current.clone() else {
@@ -1019,6 +1066,7 @@ impl PreviewBackend {
                         .or_else(openterface_kvm_essential_platform::default_serial_port);
                     if expected.as_deref() == Some(path.as_str()) {
                         self.input.attach_serial(session);
+                        self.serial_node_id = serial_node_identity(&path);
                         self.serial_port = Some(path);
                         self.serial_fallback = false;
                         self.clear_usb_state();
@@ -1096,6 +1144,7 @@ impl SessionBackend for PreviewBackend {
         #[cfg(test)]
         self.input.set_test_connected(false);
         self.serial_port = None;
+        self.serial_node_id = None;
         self.clear_usb_state();
     }
 
@@ -1163,6 +1212,7 @@ impl SessionBackend for PreviewBackend {
                 match *result {
                     Ok(session) => {
                         self.input.attach_serial(session);
+                        self.serial_node_id = serial_node_identity(&path);
                         self.serial_port = Some(path);
                         self.serial_fallback = false;
                         self.clear_usb_state();
@@ -1647,6 +1697,54 @@ mod tests {
         assert_eq!(backend.chip_label(), Some("MS2109S"));
         assert!(backend.has_current_device());
         assert_eq!(backend.take_auto_selected_target(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_serial_link_after_reenumeration_is_invalidated() {
+        let mut backend = PreviewBackend::new(test_source("0x200000345f2132"));
+        let go = matched_device(
+            "345f:2132@00200000",
+            Some("0x200000345f2132"),
+            Some("/dev/cu.usbmodem01"),
+            Some("345f:2132@00200000"),
+        );
+        backend.update_discovery(&RawSnapshot {
+            matched: vec![go],
+            audio_keys: Vec::new(),
+            collected_at: Instant::now(),
+        });
+        // Simulate an already-open serial handle whose device node was
+        // re-enumerated (rdev changed under the same path, or node missing).
+        #[cfg(unix)]
+        {
+            backend.serial_port = Some("/dev/cu.openterface-missing".to_string());
+            backend.serial_node_id = Some(9 << 24 | 15);
+            assert!(backend.serial_link_stale("/dev/cu.openterface-missing"));
+            backend.maintain_serial_link();
+            assert!(backend.serial_port.is_none());
+            assert!(backend.serial_node_id.is_none());
+            assert!(backend.serial_fallback);
+            assert!(!backend.presence().has(Subsystem::Serial));
+            assert!(backend.presence().has(Subsystem::Camera));
+
+            // Re-enumeration keeps the path but allocates a new minor.
+            let path = "/dev/null";
+            backend.serial_port = Some(path.to_string());
+            backend.serial_node_id = serial_node_identity(path).map(|id| id ^ 1);
+            assert!(backend.serial_link_stale(path));
+            backend.maintain_serial_link();
+            assert!(backend.serial_port.is_none());
+
+            // A matching identity is healthy and must stay untouched.
+            backend.serial_port = Some(path.to_string());
+            backend.serial_node_id = serial_node_identity(path);
+            backend.serial_fallback = false;
+            assert!(!backend.serial_link_stale(path));
+            backend.maintain_serial_link();
+            assert_eq!(backend.serial_port.as_deref(), Some(path));
+            assert!(!backend.serial_fallback);
+        }
     }
 
     #[test]

@@ -406,6 +406,15 @@ pub struct HostInput {
     events_seen: u64,
     motion_events: u64,
     button_events: u64,
+    /// Presses of the extended side buttons, split by direction.
+    back_presses: u64,
+    forward_presses: u64,
+    /// Side-button events (press or release) that produced no packet.
+    side_button_drops: u64,
+    /// Host key events that look like browser navigation keys (mouse drivers
+    /// sometimes report side buttons as keyboard/consumer events instead of
+    /// mouse Button 4/5).
+    browser_keys: u64,
     /// Drop pointer events for one frame after a toolbar click toggled
     /// capture/mouse mode (the click belonged to the UI, not the target).
     suppress_pointer_frame: bool,
@@ -436,6 +445,10 @@ impl HostInput {
             events_seen: 0,
             motion_events: 0,
             button_events: 0,
+            back_presses: 0,
+            forward_presses: 0,
+            side_button_drops: 0,
+            browser_keys: 0,
             suppress_pointer_frame: false,
             paste: None,
             injected_holds: Vec::new(),
@@ -1185,6 +1198,9 @@ impl HostInput {
                     repeat,
                     modifiers: event_modifiers,
                 } => {
+                    if *pressed && key.name().starts_with("Browser") {
+                        self.browser_keys += 1;
+                    }
                     if matches!(key, egui::Key::F10 | egui::Key::F11) {
                         continue;
                     }
@@ -1258,6 +1274,7 @@ impl HostInput {
                     let Some(button) = mouse_button_from_egui(*button) else {
                         continue;
                     };
+                    let mut forwarded = false;
                     match self.router.mode() {
                         MouseMode::Absolute => {
                             pending_abs_move = None;
@@ -1282,6 +1299,7 @@ impl HostInput {
                                         .pointer_button(Some(&viewport), button, *pressed)
                                 {
                                     produced.extend(self.emit(vec![packet]));
+                                    forwarded = true;
                                 }
                             }
                         }
@@ -1290,7 +1308,20 @@ impl HostInput {
                                 self.router.pointer_button(None, button, *pressed)
                             {
                                 produced.extend(self.emit(vec![packet]));
+                                forwarded = true;
                             }
+                        }
+                    }
+                    if button.requires_mouse_extension() {
+                        if *pressed {
+                            match button {
+                                MouseButton::Back => self.back_presses += 1,
+                                MouseButton::Forward => self.forward_presses += 1,
+                                _ => {}
+                            }
+                        }
+                        if !forwarded {
+                            self.side_button_drops += 1;
                         }
                     }
                 }
@@ -1461,7 +1492,7 @@ impl HostInput {
         let state = self.capture.state();
         let paste = self.paste_progress();
         format!(
-            "input_connected={} input_serial_baudrate={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_pasting={} input_paste_total={} input_paste_typed={} input_paste_skipped={} input_paste_steps_sent={} input_paste_total_steps={} input_error={} keyboard_layout={} input_mouse_ext={}",
+            "input_connected={} input_serial_baudrate={} input_capture={} input_mode={} input_grab={} input_focused={} input_events={} input_motion_events={} input_button_events={} input_back_presses={} input_forward_presses={} input_side_button_drops={} input_browser_keys={} input_packets_sent={} input_keyboard_packets={} input_mouse_abs_packets={} input_mouse_rel_packets={} input_keys={} input_repeats_ignored={} input_dropped_pixels={} input_release_all={} input_pasting={} input_paste_total={} input_paste_typed={} input_paste_skipped={} input_paste_steps_sent={} input_paste_total_steps={} input_error={} keyboard_layout={} input_mouse_ext={}",
             self.connected(),
             self.serial_baudrate()
                 .map(|baudrate| baudrate.to_string())
@@ -1473,6 +1504,10 @@ impl HostInput {
             self.events_seen,
             self.motion_events,
             self.button_events,
+            self.back_presses,
+            self.forward_presses,
+            self.side_button_drops,
+            self.browser_keys,
             self.sent_packets,
             stats.keyboard_packets,
             stats.mouse_absolute_packets,

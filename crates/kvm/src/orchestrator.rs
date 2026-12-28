@@ -245,6 +245,13 @@ impl<B: SessionBackend> SessionOrchestrator<B> {
     }
 
     fn step_ready(&mut self, now: Instant, presence: LinkPresence) {
+        // A session that opened in degraded mode may attach the serial link
+        // later (background retry once the re-enumerated node appears). From
+        // then on the link is required again, so losing it must tear the
+        // session down and reopen the port instead of keeping a stale handle.
+        if !self.serial_expected && presence.serial && !self.backend.serial_link_optional() {
+            self.serial_expected = true;
+        }
         // Losing the serial transport (or the control HID interface that was
         // present at connect) means the composite device went away. Video-only
         // boards never had a serial transport, so its absence is expected.
@@ -734,6 +741,38 @@ mod tests {
         assert_eq!(orchestrator.state(), SessionState::Ready);
         assert!(orchestrator.video_started());
         assert!(orchestrator.backend().ops.is_empty());
+    }
+
+    #[test]
+    fn degraded_session_promotes_serial_after_background_attach() {
+        let t0 = Instant::now();
+        // The session opened while the serial node was missing (degraded
+        // video fallback): the backend reported the link as optional.
+        let backend = FakeBackend {
+            serial_optional: true,
+            ..FakeBackend::default()
+        };
+        let mut orchestrator = SessionOrchestrator::new(test_config(), backend);
+        attach(&mut orchestrator, t0, &full_presence());
+        assert_eq!(orchestrator.state(), SessionState::Ready);
+        let base = t0 + Duration::from_millis(400);
+
+        // Background retry attached the serial link; the backend now requires
+        // it again while serial presence is still stable.
+        orchestrator.backend_mut().serial_optional = false;
+        orchestrator.poll(base + Duration::from_millis(1_000), full_presence());
+        assert_eq!(orchestrator.state(), SessionState::Ready);
+
+        // Losing the serial node now must tear down so the re-enumerated port
+        // is reopened instead of keeping a stale handle.
+        orchestrator.backend.ops.clear();
+        let mut without_serial = full_presence();
+        without_serial.serial.clear();
+        orchestrator.poll(base + Duration::from_millis(2_000), without_serial.clone());
+        assert_eq!(orchestrator.state(), SessionState::Ready);
+        orchestrator.poll(base + Duration::from_millis(2_400), without_serial);
+        assert_eq!(orchestrator.state(), SessionState::Reconnecting);
+        assert_eq!(orchestrator.backend.ops, TEARDOWN_OPS);
     }
 
     #[test]
