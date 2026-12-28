@@ -30,6 +30,7 @@ fn raw_struct_sizes_match_c_layout() {
     assert_eq!(size_of::<sys::op_version_t>(), 12);
     assert_eq!(size_of::<sys::op_video_input_status_t>(), 16);
     assert_eq!(size_of::<sys::op_ch9329_parsed_packet_t>(), 5 + 255 + 4);
+    assert_eq!(size_of::<sys::op_ch9329_get_info_t>(), 5);
 }
 
 #[test]
