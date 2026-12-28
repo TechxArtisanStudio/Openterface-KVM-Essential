@@ -18,7 +18,7 @@ Go to **Actions** tab → Select **"Release"** workflow → Click **"Run workflo
 ### 3. Wait for Build
 
 The workflow will:
-1. Build packages for all platforms (Linux, Windows, macOS)
+1. Build packages for all platforms (Linux, Windows, macOS), including the Flatpak bundle
 2. Upload artifacts
 3. Create a GitHub release with all packages attached
 
@@ -32,6 +32,7 @@ Once complete, go to the **Releases** page to download the packages.
 - `.deb` - Debian/Ubuntu packages
 - `.rpm` - RHEL/Fedora packages
 - `.AppImage` - Universal Linux package
+- `.flatpak` - Single-file Flatpak bundle (Freedesktop 25.08 runtime from Flathub)
 - `.pkg.tar.zst` - Arch Linux package
 
 ### Windows

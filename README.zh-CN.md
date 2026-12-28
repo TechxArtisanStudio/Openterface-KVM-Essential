@@ -31,7 +31,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **macOS** | AVFoundation | CoreAudio | IOKit + POSIX 串口/hidraw | 支持（egui / glow） | `.app` 应用包、DMG（`arm64` / `x86_64`） |
 | **Windows** | Media Foundation | WASAPI | Win32 HID / 串口 | 支持（egui / glow） | 便携 `.exe`、Inno Setup 安装包（`x64`） |
-| **Linux** | V4L2 | ALSA | hidraw / termios | 支持（egui / glow；X11 / Wayland） | `.deb`、`.rpm`、AppImage、Arch 包（`x86_64`） |
+| **Linux** | V4L2 | ALSA | hidraw / termios | 支持（egui / glow；X11 / Wayland） | `.deb`、`.rpm`、AppImage、Flatpak、Arch 包（`x86_64`） |
 
 三平台共用同一套功能与代码库。macOS 后端目前的真机验证最完整（KVM-GO Gen3）；Windows 与 Linux 版本可供测试和反馈，真机覆盖正在持续补充。详情见[平台实测笔记](docs/platform-notes.md)。
 
@@ -74,8 +74,9 @@ scripts/macos-dmg.sh release       # 生成 dist/Openterface-KVM-Essential-<vers
 - Fedora / RHEL：`sudo dnf install ./openterface-kvm-essential-<version>-1.x86_64.rpm`
 - Arch Linux：`sudo pacman -U openterface-kvm-essential-<version>-1-x86_64.pkg.tar.zst`
 - AppImage：`chmod +x Openterface-KVM-Essential-<version>-linux-x86_64.AppImage && ./Openterface-KVM-Essential-<version>-linux-x86_64.AppImage`
+- Flatpak：`flatpak install --user ./Openterface-KVM-Essential-<version>-linux-x86_64.flatpak`，安装后可从应用菜单启动，或运行 `flatpak run com.openterface.kvm-essential --preview`。该包使用 Freedesktop `25.08` 运行时（首次安装时 Flatpak 会从 Flathub 自动拉取），内置中文字体回退，并申请 `--device=all` 以访问 USB/HID、视频采集和串口设备。Flatpak 沙箱内使用 Host Paste 需要沙箱中提供 `wl-clipboard`/`xclip` 等剪贴板工具，若依赖此功能请使用 `.deb`、`.rpm` 或 AppImage 包。
 
-安装包会安装桌面入口、图标、metainfo 与 udev 规则，允许非 root 用户访问 Openterface 的 USB/HID/视频/音频及串口设备。使用 AppImage 时若无法访问设备，可手动安装随包附带的 udev 规则：
+安装包会安装桌面入口、图标、metainfo 与 udev 规则，允许非 root 用户访问 Openterface 的 USB/HID/视频/音频及串口设备。使用 AppImage 或 Flatpak 包时若无法访问设备，可手动安装随包附带的 udev 规则（Flatpak 沙箱无法在宿主机安装 udev 规则）：
 
 ```sh
 # 解包 AppImage 后：
@@ -178,7 +179,7 @@ cargo run -p openterface-kvm-essential-app -- --preview
 
 - **macOS**：`scripts/macos-bundle.sh debug|release` 生成带摄像头/麦克风用途说明的 ad-hoc 签名 `.app`。
 - **Windows**：需要安装 Rust、C 编译器（MSYS2 gcc 或 MSVC）与 libclang。使用 Git Bash + MSYS2 时，构建前将 `LIBCLANG_PATH` 指向 LLVM 的 `bin` 目录。
-- **Linux**：预览界面需要安装 X11/Wayland 与 OpenGL 开发库。构建与打包脚本位于 `scripts/linux-package.sh` 和 `packaging/`；`packaging/docker/build-in-docker.sh` 可在 Docker 中复现 CI 打包环境。
+- **Linux**：预览界面需要安装 X11/Wayland 与 OpenGL 开发库。构建与打包脚本位于 `scripts/linux-package.sh`、`scripts/flatpak-package.sh` 和 `packaging/`；`packaging/docker/build-in-docker.sh` 可在 Docker 中复现 CI 打包环境。
 
 开发者工具：
 

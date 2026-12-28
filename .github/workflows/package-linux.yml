@@ -1,9 +1,10 @@
-name: Package Linux (.deb, .rpm, AppImage, Arch)
+name: Package Linux (.deb, .rpm, AppImage, Arch, Flatpak)
 
 # Builds and tests the Linux port and uploads unsigned packages:
-#   - build-shared: .deb, .rpm and .AppImage on Ubuntu 22.04 (x86_64 baseline)
-#   - build-arch:   Arch Linux .pkg.tar.zst from packaging/linux/archlinux/PKGBUILD
-#                  in a clean archlinux container (via makepkg)
+#   - build-shared:  .deb, .rpm and .AppImage on Ubuntu 22.04 (x86_64 baseline)
+#   - build-flatpak: single-file .flatpak bundle (Freedesktop 25.08 runtime)
+#   - build-arch:    Arch Linux .pkg.tar.zst from packaging/linux/archlinux/PKGBUILD
+#                    in a clean archlinux container (via makepkg)
 on:
   workflow_dispatch:
   push:
@@ -216,10 +217,65 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-flatpak:
+    name: Build Flatpak bundle (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Install Flatpak tooling and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev \
+            flatpak flatpak-builder appstream elfutils
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-flatpak-x86_64
+
+      - name: Build Flatpak bundle
+        run: |
+          set -euo pipefail
+          chmod +x scripts/flatpak-package.sh
+          scripts/flatpak-package.sh
+          ls -lh dist/linux/*.flatpak
+
+      - name: Smoke test Flatpak bundle
+        run: |
+          set -euo pipefail
+          BUNDLE="$(ls dist/linux/*.flatpak | head -n1)"
+          flatpak install --user -y --noninteractive "$BUNDLE"
+          flatpak info --user com.openterface.kvm-essential
+          flatpak run --user com.openterface.kvm-essential --version
+
+      - name: Upload Flatpak bundle
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-linux-x86_64-flatpak
+          path: dist/linux/*.flatpak
+          if-no-files-found: error
+          retention-days: 14
+
   summary:
     name: Build summary
     runs-on: ubuntu-latest
-    needs: [build-shared, build-arch]
+    needs: [build-shared, build-flatpak, build-arch]
     if: always()
     steps:
       - name: Summary
@@ -233,6 +289,11 @@ jobs:
               echo "| .deb / .rpm / .AppImage (x86_64) | ✅ success |"
             else
               echo "| .deb / .rpm / .AppImage (x86_64) | ❌ ${{ needs.build-shared.result }} |"
+            fi
+            if [ "${{ needs.build-flatpak.result }}" = "success" ]; then
+              echo "| Flatpak bundle (x86_64) | ✅ success |"
+            else
+              echo "| Flatpak bundle (x86_64) | ❌ ${{ needs.build-flatpak.result }} |"
             fi
             if [ "${{ needs.build-arch.result }}" = "success" ]; then
               echo "| Arch Linux .pkg.tar.zst | ✅ success |"

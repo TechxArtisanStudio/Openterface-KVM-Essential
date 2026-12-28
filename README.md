@@ -31,7 +31,7 @@ A lightweight, cross-platform KVM host application written in Rust on top of [Op
 | --- | --- | --- | --- | --- | --- |
 | **macOS** | AVFoundation | CoreAudio | IOKit + POSIX serial/hidraw | Yes (egui / glow) | `.app` bundle, DMG (`arm64` / `x86_64`) |
 | **Windows** | Media Foundation | WASAPI | Win32 HID / serial | Yes (egui / glow) | Portable `.exe`, Inno Setup installer (`x64`) |
-| **Linux** | V4L2 | ALSA | hidraw / termios | Yes (egui / glow; X11 / Wayland) | `.deb`, `.rpm`, AppImage, Arch package (`x86_64`) |
+| **Linux** | V4L2 | ALSA | hidraw / termios | Yes (egui / glow; X11 / Wayland) | `.deb`, `.rpm`, AppImage, Flatpak, Arch package (`x86_64`) |
 
 All three platforms share the same feature set and code base. The macOS backend currently has the most complete real-device validation (KVM-GO Gen3); Windows and Linux builds are available for testing and feedback, and real-device coverage is being expanded. See the [platform notes](docs/platform-notes.md) for details.
 
@@ -74,8 +74,9 @@ Install the package for your distribution from `dist/linux/`:
 - Fedora / RHEL: `sudo dnf install ./openterface-kvm-essential-<version>-1.x86_64.rpm`
 - Arch Linux: `sudo pacman -U openterface-kvm-essential-<version>-1-x86_64.pkg.tar.zst`
 - AppImage: `chmod +x Openterface-KVM-Essential-<version>-linux-x86_64.AppImage && ./Openterface-KVM-Essential-<version>-linux-x86_64.AppImage`
+- Flatpak: `flatpak install --user ./Openterface-KVM-Essential-<version>-linux-x86_64.flatpak`, then launch it from the application menu or with `flatpak run com.openterface.kvm-essential --preview`. The bundle targets the Freedesktop `25.08` runtime, which Flatpak pulls from Flathub on first install, bundles a Chinese fallback font, and requests device access (`--device=all`) for USB/HID, video capture and serial ports. Host Paste inside Flatpak needs a clipboard tool such as `wl-clipboard`/`xclip` available in the sandbox; use the `.deb`, `.rpm` or AppImage package if you rely on it.
 
-Packages install desktop entry, icon, metainfo and udev rules that grant non-root access to Openterface USB/HID/video/audio and serial devices. When using the AppImage, copy the bundled udev rules if device access is denied:
+Packages install desktop entry, icon, metainfo and udev rules that grant non-root access to Openterface USB/HID/video/audio and serial devices. When using the AppImage or the Flatpak bundle, copy the bundled udev rules if device access is denied (the Flatpak sandbox cannot install udev rules on the host):
 
 ```sh
 # Extract the AppImage, then:
@@ -178,7 +179,7 @@ Platform-specific build notes:
 
 - **macOS**: `scripts/macos-bundle.sh debug|release` packages an ad-hoc signed `.app` with camera/microphone usage descriptions.
 - **Windows**: install Rust, a C compiler (MSYS2 gcc or MSVC) and libclang. With Git Bash + MSYS2, set `LIBCLANG_PATH` to the LLVM `bin` directory before building.
-- **Linux**: install X11/Wayland development libraries (and OpenGL) for the preview UI. Build and packaging scripts live in `scripts/linux-package.sh` and `packaging/`; `packaging/docker/build-in-docker.sh` reproduces the CI packaging environment in Docker.
+- **Linux**: install X11/Wayland development libraries (and OpenGL) for the preview UI. Build and packaging scripts live in `scripts/linux-package.sh`, `scripts/flatpak-package.sh` and `packaging/`; `packaging/docker/build-in-docker.sh` reproduces the CI packaging environment in Docker.
 
 Developer tooling:
 

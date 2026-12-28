@@ -4,6 +4,7 @@ name: CI (build, test and package)
 # manual dispatch: lints, tests, compiles release binaries and builds all
 # packages, then uploads them as workflow artifacts:
 #   - linux:       .deb, .rpm, .AppImage (Ubuntu 22.04, x86_64 baseline)
+#   - linux-flatpak: single-file .flatpak bundle (Freedesktop 25.08 runtime)
 #   - linux-arch:  Arch Linux .pkg.tar.zst (archlinux container, makepkg)
 #   - windows:     portable exe + Inno Setup installer
 #   - macos:       unsigned DMG (arm64 and x86_64)
@@ -129,6 +130,61 @@ jobs:
         with:
           name: Openterface-KVM-Essential-linux-x86_64-AppImage
           path: dist/linux/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
+
+  linux-flatpak:
+    name: Linux – Flatpak bundle (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Install Flatpak tooling and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev \
+            flatpak flatpak-builder appstream elfutils
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-flatpak-x86_64
+
+      - name: Build Flatpak bundle
+        run: |
+          set -euo pipefail
+          chmod +x scripts/flatpak-package.sh
+          scripts/flatpak-package.sh
+          ls -lh dist/linux/*.flatpak
+
+      - name: Smoke test Flatpak bundle
+        run: |
+          set -euo pipefail
+          BUNDLE="$(ls dist/linux/*.flatpak | head -n1)"
+          flatpak install --user -y --noninteractive "$BUNDLE"
+          flatpak info --user com.openterface.kvm-essential
+          flatpak run --user com.openterface.kvm-essential --version
+
+      - name: Upload Flatpak bundle
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-linux-x86_64-flatpak
+          path: dist/linux/*.flatpak
           if-no-files-found: error
           retention-days: 14
 
@@ -391,10 +447,11 @@ jobs:
   summary:
     name: CI summary
     runs-on: ubuntu-latest
-    needs: [linux, linux-arch, windows, macos]
+    needs: [linux, linux-flatpak, linux-arch, windows, macos]
     if: always()
     env:
       RESULT_LINUX: ${{ needs.linux.result }}
+      RESULT_FLATPAK: ${{ needs.linux-flatpak.result }}
       RESULT_ARCH: ${{ needs.linux-arch.result }}
       RESULT_WINDOWS: ${{ needs.windows.result }}
       RESULT_MACOS: ${{ needs.macos.result }}
@@ -408,8 +465,9 @@ jobs:
             echo "| --- | --- |"
             for entry in \
               "Linux .deb / .rpm / .AppImage (x86_64):${RESULT_LINUX}" \
+              "Linux Flatpak bundle (x86_64):${RESULT_FLATPAK}" \
               "Linux Arch .pkg.tar.zst:${RESULT_ARCH}" \
-              "Windows zip / installer (x64):${RESULT_WINDOWS}" \
+              "Windows portable exe / installer (x64):${RESULT_WINDOWS}" \
               "macOS DMG (arm64 / x86_64):${RESULT_MACOS}"; do
               label="${entry%:*}"
               result="${entry##*:}"

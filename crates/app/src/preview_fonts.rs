@@ -104,6 +104,14 @@ const CANDIDATES: &[FontCandidate] = &[
 /// Simplified Chinese face which still covers Japanese kana and Hangul.
 #[cfg(target_os = "linux")]
 const CANDIDATES: &[FontCandidate] = &[
+    // Flatpak bundle: the Freedesktop runtime ships no CJK fonts and /usr is
+    // read-only inside the sandbox, so the Flatpak manifest installs a
+    // fallback font under /app.
+    FontCandidate {
+        label: "DroidSansFallbackFlatpak",
+        file: "/app/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        face: 0,
+    },
     FontCandidate {
         label: "NotoSansCJKSC",
         file: "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",

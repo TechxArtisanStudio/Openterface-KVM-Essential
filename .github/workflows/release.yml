@@ -81,6 +81,61 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  linux-flatpak:
+    name: Linux – Flatpak bundle
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Install Flatpak tooling and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev \
+            flatpak flatpak-builder appstream elfutils
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-flatpak-x86_64
+
+      - name: Build Flatpak bundle
+        run: |
+          set -euo pipefail
+          chmod +x scripts/flatpak-package.sh
+          scripts/flatpak-package.sh
+          ls -lh dist/linux/*.flatpak
+
+      - name: Smoke test Flatpak bundle
+        run: |
+          set -euo pipefail
+          BUNDLE="$(ls dist/linux/*.flatpak | head -n1)"
+          flatpak install --user -y --noninteractive "$BUNDLE"
+          flatpak info --user com.openterface.kvm-essential
+          flatpak run --user com.openterface.kvm-essential --version
+
+      - name: Upload Flatpak bundle
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-linux-x86_64-flatpak
+          path: dist/linux/*.flatpak
+          if-no-files-found: error
+          retention-days: 30
+
   linux-arch:
     name: Linux – Arch package
     runs-on: ubuntu-latest
@@ -337,7 +392,7 @@ jobs:
   create-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [linux, linux-arch, windows, macos]
+    needs: [linux, linux-flatpak, linux-arch, windows, macos]
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v5
@@ -377,7 +432,7 @@ jobs:
 
             ### Platform Support
 
-            - **Linux**: `.deb`, `.rpm`, `.AppImage`, and Arch Linux packages
+            - **Linux**: `.deb`, `.rpm`, `.AppImage`, `.flatpak`, and Arch Linux packages
             - **Windows**: Portable `.exe` and Inno Setup installer
             - **macOS**: Unsigned DMG for both Apple Silicon (arm64) and Intel (x86_64)
 
@@ -386,6 +441,7 @@ jobs:
             #### Linux
             - Debian/Ubuntu: Install the `.deb` package
             - RHEL/Fedora: Install the `.rpm` package
+            - Flatpak: `flatpak install --user ./Openterface-KVM-Essential-<version>-linux-x86_64.flatpak`
             - Other distributions: Use the `.AppImage` or Arch Linux package
 
             #### Windows
@@ -415,6 +471,7 @@ jobs:
             artifacts/**/*.rpm
             artifacts/**/*.AppImage
             artifacts/**/*.pkg.tar.zst
+            artifacts/**/*.flatpak
             artifacts/**/*-portable.exe
             artifacts/**/*-setup.exe
             artifacts/**/*.dmg

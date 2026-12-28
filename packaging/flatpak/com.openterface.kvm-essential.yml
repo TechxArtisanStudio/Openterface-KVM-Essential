@@ -1,0 +1,56 @@
+# Flatpak manifest for Openterface KVM Essential (x86_64).
+#
+# The bundle is assembled from the release binary built by
+# scripts/flatpak-package.sh (the script stages the binary, desktop entry,
+# rendered metainfo and icon next to a copy of this manifest and runs
+# flatpak-builder on it). Some KVM features need hardware access, so the
+# finish-args below are intentionally broader than a typical desktop app.
+app-id: com.openterface.kvm-essential
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: openterface-kvm-essential
+
+finish-args:
+  # Preview window: winit picks Wayland or X11 at runtime, egui renders with
+  # OpenGL/EGL (Mesa from the Freedesktop runtime).
+  - --share=ipc
+  - --socket=x11
+  - --socket=wayland
+  - --device=dri
+  # Target audio loopback playback (ALSA -> PulseAudio/PipeWire).
+  - --socket=pulseaudio
+  # KVM hardware: USB/HID raw (/dev/hidraw*), V4L2 capture (/dev/video*),
+  # serial (/dev/ttyACM*, /dev/ttyUSB*) and USB device nodes.
+  - --device=all
+  # udev database used by the Linux backend to enumerate and match devices.
+  - --filesystem=/run/udev:ro
+  # Remote firmware version lookup and firmware download.
+  - --share=network
+
+modules:
+  - name: openterface-kvm-essential
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 openterface-kvm-essential /app/bin/openterface-kvm-essential
+      - install -Dm644 com.openterface.kvm-essential.desktop /app/share/applications/com.openterface.kvm-essential.desktop
+      - install -Dm644 com.openterface.kvm-essential.metainfo.xml /app/share/metainfo/com.openterface.kvm-essential.metainfo.xml
+      # Flatpak requires icons to be named after the app id; the staged
+      # desktop file and the 512x512 PNG both use com.openterface.kvm-essential.
+      - install -Dm644 openterface-kvm-essential.png /app/share/icons/hicolor/512x512/apps/com.openterface.kvm-essential.png
+      # The Freedesktop runtime has no CJK fonts and /usr is read-only in the
+      # sandbox; preview_fonts.rs loads this fallback from /app.
+      - install -Dm644 DroidSansFallbackFull.ttf /app/share/fonts/truetype/droid/DroidSansFallbackFull.ttf
+    sources:
+      - type: file
+        path: openterface-kvm-essential
+      - type: file
+        path: com.openterface.kvm-essential.desktop
+      - type: file
+        path: com.openterface.kvm-essential.metainfo.xml
+      - type: file
+        path: openterface-kvm-essential.png
+      # DroidSansFallback (Apache-2.0) from AOSP, used for CJK UI text fallback.
+      - type: file
+        url: https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/1cdfff555f4a21f71ccc978290e2e212e2f8b168/data/fonts/DroidSansFallbackFull.ttf
+        sha256: 2392015530438bafc48edfc4aee6d9de2387f627a6134d8ab3dfcc99d21c8240
