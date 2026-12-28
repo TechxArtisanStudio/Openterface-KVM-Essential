@@ -216,7 +216,7 @@ fn hide_own_console_for_gui() {
 /// Path of the crash/startup-error log written by the Windows GUI build.
 #[cfg(target_os = "windows")]
 fn crash_log_path() -> Option<std::path::PathBuf> {
-    crate::preview_settings::config_dir().map(|dir| dir.join("crash.log"))
+    crate::preview_settings::PreviewSettings::config_dir().map(|dir| dir.join("crash.log"))
 }
 
 #[cfg(target_os = "windows")]
