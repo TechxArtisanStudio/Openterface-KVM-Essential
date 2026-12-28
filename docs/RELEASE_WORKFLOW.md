@@ -35,8 +35,8 @@ Once complete, go to the **Releases** page to download the packages.
 - `.pkg.tar.zst` - Arch Linux package
 
 ### Windows
-- Portable ZIP - No installation required
-- Inno Setup installer (.exe) - Standard Windows installer
+- Portable `.exe` (`*-windows-x64-portable.exe`) - single standalone executable, double-click to run; no installation or extraction required
+- Inno Setup installer (`.exe`) - Standard Windows installer
 
 ### macOS
 - DMG (arm64) - Apple Silicon (M1/M2/M3)

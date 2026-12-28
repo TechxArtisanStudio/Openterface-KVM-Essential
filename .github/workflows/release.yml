@@ -203,16 +203,14 @@ jobs:
       - name: Build release
         run: cargo build --release --locked --no-default-features -p openterface-kvm-essential-app
 
-      - name: Package portable zip
+      - name: Package portable exe
         shell: pwsh
         run: |
           $version = "${{ steps.version.outputs.numeric_version }}"
-          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
-          Copy-Item README.md dist/portable/README.md
-          Copy-Item target/release/openterface-kvm-essential.exe dist/portable/openterface-kvm-essential.exe
-          $zip = "dist/Openterface-KVM-Essential-$version-windows-x64-portable.zip"
-          Compress-Archive -Path dist/portable/openterface-kvm-essential.exe, dist/portable/README.md -DestinationPath $zip -Force
-          Get-Item $zip | Format-List Name, Length
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $portable = "dist/Openterface-KVM-Essential-$version-windows-x64-portable.exe"
+          Copy-Item target/release/openterface-kvm-essential.exe $portable -Force
+          Get-Item $portable | Format-List Name, Length
 
       - name: Build Inno Setup installer
         continue-on-error: true
@@ -277,11 +275,11 @@ jobs:
           
           Get-Item $setup | Format-List Name, Length
 
-      - name: Upload portable zip
+      - name: Upload portable exe
         uses: actions/upload-artifact@v5
         with:
-          name: Openterface-KVM-Essential-windows-x64-portable-zip
-          path: dist/Openterface-KVM-Essential-*-windows-x64-portable.zip
+          name: Openterface-KVM-Essential-windows-x64-portable-exe
+          path: dist/Openterface-KVM-Essential-*-windows-x64-portable.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -380,7 +378,7 @@ jobs:
             ### Platform Support
 
             - **Linux**: `.deb`, `.rpm`, `.AppImage`, and Arch Linux packages
-            - **Windows**: Portable ZIP and Inno Setup installer
+            - **Windows**: Portable `.exe` and Inno Setup installer
             - **macOS**: Unsigned DMG for both Apple Silicon (arm64) and Intel (x86_64)
 
             ### Installation
@@ -392,7 +390,7 @@ jobs:
 
             #### Windows
             - Run the installer (`.exe`) for a standard installation
-            - Or use the portable ZIP for a no-install option
+            - Or download the portable `.exe` and double-click it (no installation or extraction needed)
 
             #### macOS
             - Open the DMG file and drag the application to Applications folder
@@ -417,7 +415,7 @@ jobs:
             artifacts/**/*.rpm
             artifacts/**/*.AppImage
             artifacts/**/*.pkg.tar.zst
-            artifacts/**/*-portable.zip
+            artifacts/**/*-portable.exe
             artifacts/**/*-setup.exe
             artifacts/**/*.dmg
           prerelease: ${{ inputs.prerelease }}

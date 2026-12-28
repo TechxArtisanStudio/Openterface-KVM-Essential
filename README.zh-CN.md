@@ -30,7 +30,7 @@
 | 平台 | 视频 | 音频 | 控制 | 预览界面 | 安装包 |
 | --- | --- | --- | --- | --- | --- |
 | **macOS** | AVFoundation | CoreAudio | IOKit + POSIX 串口/hidraw | 支持（egui / glow） | `.app` 应用包、DMG（`arm64` / `x86_64`） |
-| **Windows** | Media Foundation | WASAPI | Win32 HID / 串口 | 支持（egui / glow） | 便携 ZIP、Inno Setup 安装包（`x64`） |
+| **Windows** | Media Foundation | WASAPI | Win32 HID / 串口 | 支持（egui / glow） | 便携 `.exe`、Inno Setup 安装包（`x64`） |
 | **Linux** | V4L2 | ALSA | hidraw / termios | 支持（egui / glow；X11 / Wayland） | `.deb`、`.rpm`、AppImage、Arch 包（`x86_64`） |
 
 三平台共用同一套功能与代码库。macOS 后端目前的真机验证最完整（KVM-GO Gen3）；Windows 与 Linux 版本可供测试和反馈，真机覆盖正在持续补充。详情见[平台实测笔记](docs/platform-notes.md)。
@@ -64,7 +64,7 @@ scripts/macos-dmg.sh release       # 生成 dist/Openterface-KVM-Essential-<vers
 
 ### Windows
 
-运行 `Openterface-KVM-Essential-<version>-windows-x64-setup.exe`（按当前用户安装到 `%LOCALAPPDATA%\Programs\Openterface KVM Essential`），或解压 `Openterface-KVM-Essential-<version>-windows-x64-portable.zip` 后双击 `openterface-kvm-essential.exe` 直接打开预览窗口（无需参数，与安装器创建的 `--preview` 快捷方式行为一致）。在终端中请使用 `openterface-kvm-essential.exe --preview`；`--probe`、`--help` 等命令行诊断工具需要在终端中带参数运行。Windows 包已静态链接 C 运行时，无需安装 Visual C++ Redistributable。若预览无法启动（例如未连接采集设备），会弹出对话框显示错误，并将详情写入 `%APPDATA%\Openterface KVM Essential\crash.log`。
+运行 `Openterface-KVM-Essential-<version>-windows-x64-setup.exe`（按当前用户安装到 `%LOCALAPPDATA%\Programs\Openterface KVM Essential`），或直接下载独立可执行的 `Openterface-KVM-Essential-<version>-windows-x64-portable.exe` 并双击运行即可打开预览窗口（无需安装、无需解压、无需参数，与安装器创建的 `--preview` 快捷方式行为一致）。Windows 包已静态链接 C 运行时，无需安装 Visual C++ Redistributable。若预览无法启动（例如未连接采集设备），会弹出对话框显示错误，并将详情写入 `%APPDATA%\Openterface KVM Essential\crash.log`。当前发布构建尚未进行代码签名，首次运行时 Windows SmartScreen 可能会弹出确认提示。在终端中请带 `--preview` 运行该可执行文件（例如 `Openterface-KVM-Essential-<version>-windows-x64-portable.exe --preview`）；`--probe`、`--help` 等命令行诊断工具需要在终端中带参数运行。
 
 ### Linux
 

@@ -30,7 +30,7 @@ A lightweight, cross-platform KVM host application written in Rust on top of [Op
 | Platform | Video | Audio | Control | Preview UI | Packages |
 | --- | --- | --- | --- | --- | --- |
 | **macOS** | AVFoundation | CoreAudio | IOKit + POSIX serial/hidraw | Yes (egui / glow) | `.app` bundle, DMG (`arm64` / `x86_64`) |
-| **Windows** | Media Foundation | WASAPI | Win32 HID / serial | Yes (egui / glow) | Portable ZIP, Inno Setup installer (`x64`) |
+| **Windows** | Media Foundation | WASAPI | Win32 HID / serial | Yes (egui / glow) | Portable `.exe`, Inno Setup installer (`x64`) |
 | **Linux** | V4L2 | ALSA | hidraw / termios | Yes (egui / glow; X11 / Wayland) | `.deb`, `.rpm`, AppImage, Arch package (`x86_64`) |
 
 All three platforms share the same feature set and code base. The macOS backend currently has the most complete real-device validation (KVM-GO Gen3); Windows and Linux builds are available for testing and feedback, and real-device coverage is being expanded. See the [platform notes](docs/platform-notes.md) for details.
@@ -64,7 +64,7 @@ scripts/macos-dmg.sh release       # produces dist/Openterface-KVM-Essential-<ve
 
 ### Windows
 
-Run `Openterface-KVM-Essential-<version>-windows-x64-setup.exe` (installs per-user to `%LOCALAPPDATA%\Programs\Openterface KVM Essential`) or unzip `Openterface-KVM-Essential-<version>-windows-x64-portable.zip` and double-click `openterface-kvm-essential.exe` to open the preview window (no arguments required, the same as the installer shortcuts which pass `--preview`). From a terminal, run `openterface-kvm-essential.exe --preview`; CLI diagnostics such as `--probe` or `--help` must be started from a terminal with explicit arguments. The Windows package statically links the C runtime, so the Visual C++ Redistributable is not required. If the preview cannot start (for example no capture device is connected), a message box shows the error and the details are appended to `%APPDATA%\Openterface KVM Essential\crash.log`.
+Run `Openterface-KVM-Essential-<version>-windows-x64-setup.exe` (installs per-user to `%LOCALAPPDATA%\Programs\Openterface KVM Essential`), or download the standalone `Openterface-KVM-Essential-<version>-windows-x64-portable.exe` and double-click it to open the preview window (no installation, no extraction, and no arguments required — the same as the installer shortcuts which pass `--preview`). The Windows package statically links the C runtime, so the Visual C++ Redistributable is not required. If the preview cannot start (for example no capture device is connected), a message box shows the error and the details are appended to `%APPDATA%\Openterface KVM Essential\crash.log`. Note that release builds are not code-signed yet, so Windows SmartScreen may ask for confirmation before the first launch. From a terminal, run the executable with `--preview` (for example `Openterface-KVM-Essential-<version>-windows-x64-portable.exe --preview`); CLI diagnostics such as `--probe` or `--help` must be started from a terminal with explicit arguments.
 
 ### Linux
 

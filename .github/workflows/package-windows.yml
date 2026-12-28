@@ -1,8 +1,8 @@
-name: Package Windows (portable zip + installer)
+name: Package Windows (portable exe + installer)
 
 # Builds and tests the Windows port (MSVC toolchain) and uploads unsigned
-# packages: a portable zip and an Inno Setup installer containing the release
-# binary and README.
+# packages: a standalone portable exe and an Inno Setup installer containing
+# the release binary and README.
 on:
   workflow_dispatch:
   push:
@@ -77,16 +77,14 @@ jobs:
       - name: Smoke test CLI
         run: .\target\release\openterface-kvm-essential.exe --version
 
-      - name: Package portable zip
+      - name: Package portable exe
         shell: pwsh
         run: |
           $version = "${{ steps.version.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
-          Copy-Item README.md dist/portable/README.md
-          Copy-Item target/release/openterface-kvm-essential.exe dist/portable/openterface-kvm-essential.exe
-          $zip = "dist/Openterface-KVM-Essential-$version-windows-x64-portable.zip"
-          Compress-Archive -Path dist/portable/openterface-kvm-essential.exe, dist/portable/README.md -DestinationPath $zip -Force
-          Get-Item $zip | Format-List Name, Length
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $portable = "dist/Openterface-KVM-Essential-$version-windows-x64-portable.exe"
+          Copy-Item target/release/openterface-kvm-essential.exe $portable -Force
+          Get-Item $portable | Format-List Name, Length
 
       - name: Build Inno Setup installer
         shell: pwsh
@@ -114,11 +112,11 @@ jobs:
         shell: pwsh
         run: Get-ChildItem dist -File | Format-Table Name, Length
 
-      - name: Upload portable zip
+      - name: Upload portable exe
         uses: actions/upload-artifact@v5
         with:
-          name: Openterface-KVM-Essential-windows-x64-portable-zip
-          path: dist/Openterface-KVM-Essential-*-windows-x64-portable.zip
+          name: Openterface-KVM-Essential-windows-x64-portable-exe
+          path: dist/Openterface-KVM-Essential-*-windows-x64-portable.exe
           if-no-files-found: error
           retention-days: 14
 

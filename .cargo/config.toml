@@ -1,5 +1,5 @@
 # Statically link the MSVC C runtime into the Windows release binary so the
-# portable zip and installer run on machines without the Visual C++
+# portable exe and installer run on machines without the Visual C++
 # Redistributable (VCRUNTIME140.dll). Without this the exe fails to load
 # before main() runs on a clean Windows installation.
 [target.x86_64-pc-windows-msvc]
