@@ -31,7 +31,7 @@
 - JSON 存在命名不一致（如 `qwertz_de` 中 `key_Dead_Acute` 小写 k、`char_mapping` 值混用 `Key_Adiaeresis` 与 `U+00C7` 间接引用），解析器须容错并告警。
 - Qt 粘贴实现：`KeyboardManager::pasteTextToTarget` / `handlePasteChar` 依据 `charMapping`、`charSequences`（死键多步）、`unicodeMap`、`needShiftKeys`、`needAltGrKeys` 逐字符发送。
 - Qt 另有 `ui/advance/keyboardmapeditor.cpp`（自定义布局编辑器/导入导出），本阶段不迁移。
-- **许可证注意**：`Openterface_QT` 为 AGPL v3，本仓库为 MIT；布局 JSON 不默认直接复制，除非项目所有者确认可重新授权。本方案默认按公开键位定义整理/重建，同时保持 Qt JSON 格式导入兼容。
+- **许可证注意**：`Openterface_QT` 与本仓库现均为 AGPL-3.0，许可已一致；此前按 MIT/AGPL 不同而约定的「布局 JSON 不直接复制」不再受许可限制，本项目仍默认按公开键位定义整理/重建并保持 Qt JSON 格式导入兼容。
 
 ### 1.3 技术约束（egui/winit）
 
@@ -250,7 +250,7 @@
 | 粘贴死键序列中途取消/断开 | 目标机残留修饰或半成品序列 | 取消/断开/失焦统一发全释放报告清空步骤队列；集成测试覆盖 |
 | 粘贴步骤修改破坏现有 US 时序/进度 | 现有 app 测试失败 | 保留 `PasteJob::new` US 包装与既有 `PASTE_KEY_HOLD/GAP`；进度按字符计；回归全部原有用例 |
 | Qt JSON 命名不一致/字段缺失 | 解析失败或映射缺失 | 容错解析 + 跳过计数 + 内置布局全量断言 + 用户布局告警 |
-| Qt AGPL 资产进入 MIT 仓库 | 许可证不合规 | Phase 0B 确认；默认重建/兼容导入，不直接复制 |
+| Qt AGPL 资产进入本仓库 | 曾因许可证不同存在合规风险 | 仓库已改为 AGPL-3.0，与 Qt 一致，风险消除；既有重建/兼容导入方案保持不变 |
 | 多步序列步数导致日志/浮层统计歧义 | 进度显示错位 | `PasteProgress` 保持按字符语义；步数仅作附加调试字段 |
 
 ---

@@ -2,6 +2,8 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
+
 A lightweight, cross-platform KVM host application written in Rust on top of [Openterface_Core](third_party/Openterface_Core). Connect an Openterface KVM device between your computer and a target machine to view the target's screen, control its keyboard and mouse, hear its audio, and manage the KVM device — all from one native application.
 
 ## Features
@@ -198,4 +200,11 @@ Developer tooling:
 
 ## License
 
-MIT
+This project is licensed under **AGPL-3.0** (GNU Affero General Public License v3.0).
+
+- Free to use, modify, and distribute
+- Source code must be made available to recipients
+- Modifications must be released under AGPL-3.0
+- No warranty provided
+
+**For full license details**, see the [LICENSE](LICENSE) file in this repository.

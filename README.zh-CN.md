@@ -2,6 +2,8 @@
 
 [English](README.md) | **简体中文**
 
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
+
 一款用 Rust 编写的轻量跨平台 KVM 主机软件，基于 [Openterface_Core](third_party/Openterface_Core)。将 Openterface KVM 设备连接在你的电脑与目标机之间，即可在一个原生应用里查看目标机画面、控制键盘鼠标、回放目标机音频并管理 KVM 设备。
 
 ## 功能特性
@@ -198,4 +200,11 @@ cargo run -p openterface-kvm-essential-app -- --preview
 
 ## 许可证
 
-MIT
+本项目基于 **AGPL-3.0**（GNU Affero 通用公共许可证 v3.0）开源。
+
+- 可自由使用、修改和分发
+- 向接收者分发时必须提供源代码
+- 修改后的作品必须以 AGPL-3.0 发布
+- 不提供任何担保
+
+完整条款见仓库中的 [LICENSE](LICENSE) 文件。

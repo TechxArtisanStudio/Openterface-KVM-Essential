@@ -22,7 +22,7 @@
 - 语言菜单用本族语显示名（English、Français、Deutsch、中文、日本語…），见 `ui/coordinator/menucoordinator.cpp`。
 - 运行时 `QTranslator` 热切换、`emit languageChanged()` 立即刷新界面，选择持久化到 `GlobalSetting`（`ui/languagemanager.cpp`）。
 - 工作流：`lupdate` 抽取 → 译者编辑 `.ts` → `lrelease` 编译 → qrc 打包（`docs/multi_language.md`）。
-- **许可证注意**：`Openterface_QT` 为 AGPL v3，本仓库为 MIT；`.ts` 译文不默认直接复制，Qt `.ts` 仅作术语参考重新翻译（除非项目所有者确认可重新授权）。
+- **许可证注意**：`Openterface_QT` 与本仓库现均为 AGPL-3.0，许可已一致；此前按 MIT/AGPL 不同而约定的「`.ts` 译文仅作术语参考、不直接复制」不再受许可限制，如需可直接复用 Qt `.ts` 译文并保留其署名。
 
 ### 1.3 技术约束
 
@@ -175,7 +175,7 @@
 | 系统字体路径/格式差异（TTC、缺字体） | CJK 显示豆腐块 | Phase 0A 双平台验证；候选列表逐个尝试；失败日志；必要时内置 Noto Sans SC 子集（评估体积） |
 | 译文漂移/漏 key/占位符不一致 | 缺文案或格式错乱 | 源码 key 扫描 + key/占位符一致性测试作为 CI 门禁 |
 | 长译文撑破工具栏/popover | 截断、重叠 | 译文精简、tooltip 承载长文本、Phase 3 截图走查 |
-| Qt `.ts` 许可证（AGPL vs MIT） | 合规风险 | 默认参考重译，不直接复制；待确认项确认后可调整 |
+| Qt `.ts` 许可证（曾 AGPL vs MIT） | 合规风险 | 仓库已改为 AGPL-3.0，与 Qt 一致，风险消除；已按参考重译的部分保持不变 |
 | 误翻日志/CLI/状态 `label()` | 破坏测试与机器可读接口 | `label()` 与日志保持英文，仅应用层增加本地化映射并加回归断言 |
 | 复杂文字（阿拉伯/印地语） | epaint 不整形 | 明确列为非目标；语言清单对齐 Qt（不含这些语言） |
 
@@ -219,6 +219,6 @@
 
 ## 8. 待确认事项
 
-1. **DT1 译文许可**：Qt `.ts` 译文是否可重新授权进 MIT 仓库，还是仅作参考重新翻译（默认后者）？—— 按默认执行：不复制 Qt `.ts`，自行重译。
+1. **DT1 译文许可**：Qt `.ts` 译文是否可复用进本仓库？—— 仓库已改为 AGPL-3.0，与 `Openterface_QT` 一致，许可上已无障碍；此前落地的译文按参考重译保持不变。
 2. **DT2 语言范围**：是否按「先 en + zh，再补 11 种」推进；是否需要区分繁体中文（Qt 仅 `zh`）？—— Phase 1 先落地 `en` + `zh`（简体）；其余 11 种留待 Phase 3，暂不区分繁体。
 3. **DT3 依赖**：系统语言探测是否接受小依赖 `sys-locale`，还是仅用现有 `windows` crate + macOS 原生/环境变量实现？—— 已采纳 `sys-locale = "0.3.2"` 加入 `crates/app/Cargo.toml`，并保留环境变量优先覆盖。

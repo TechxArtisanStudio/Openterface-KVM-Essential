@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Openterface KVM Essential - lightweight cross-platform KVM host application"
 arch=('x86_64' 'aarch64')
 url="https://github.com/TechxArtisanStudio/Openterface-KVM-Essential"
-license=('MIT')
+license=('AGPL-3.0-only')
 depends=(
     'glibc'
     'gcc-libs'
