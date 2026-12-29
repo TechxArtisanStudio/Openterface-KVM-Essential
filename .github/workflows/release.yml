@@ -425,7 +425,11 @@ jobs:
             - Initial preview release
             - Cross-platform support for Linux, Windows, and macOS
             - Hardware video capture and display
+            - Audio loopback with volume, mute and hotplug recovery
             - Keyboard and mouse input injection
+            - Multi-language target keyboard layouts — 14 built-in layouts (US, UK, German, Swiss, French, Belgian, Canadian French, Danish, Spanish, Finnish, Italian, Norwegian, Swedish, Japanese), runtime switching and custom JSON layouts
+            - Multi-language interface — 13 UI languages (English, 简体中文, 日本語, 한국어, Deutsch, Français, Español, Italiano, Português, Русский, Dansk, Svenska, Română), switchable at runtime from the toolbar or with `--language`
+            - Host Paste — paste clipboard text into the target using the current keyboard layout
             - Serial device control
             - Firmware update tools for WCH CH32 and MS2109/MS2130 chips
             - MCP verification tools for hardware diagnostics
