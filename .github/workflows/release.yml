@@ -432,7 +432,6 @@ jobs:
             - Host Paste — paste clipboard text into the target using the current keyboard layout
             - Serial device control
             - Firmware update tools for WCH CH32 and MS2109/MS2130 chips
-            - MCP verification tools for hardware diagnostics
 
             ### Platform Support
 
