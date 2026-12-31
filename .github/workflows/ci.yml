@@ -186,7 +186,8 @@ jobs:
           cargo build --release --locked --no-default-features -p openterface-kvm-essential-app --target aarch64-unknown-linux-gnu
           # Build packages using the cross-compiled binary
           OPENTERFACE_KVM_ESSENTIAL_SKIP_BUILD=1 \
-            CARGO_TARGET_DIR="$PWD/target/aarch64-unknown-linux-gnu/release" \
+          OPENTERFACE_KVM_ESSENTIAL_TARGET_ARCH=aarch64 \
+            CARGO_TARGET_DIR="$PWD/target/aarch64-unknown-linux-gnu" \
             scripts/linux-package.sh deb rpm appimage
           ls -lh dist/linux
 

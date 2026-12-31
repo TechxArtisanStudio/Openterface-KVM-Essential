@@ -15,6 +15,8 @@
 # Environment:
 #   OPENTERFACE_KVM_ESSENTIAL_DIST_DIR    override the output directory
 #   OPENTERFACE_KVM_ESSENTIAL_SKIP_BUILD  set to 1 to reuse target/release/openterface-kvm-essential
+#   OPENTERFACE_KVM_ESSENTIAL_TARGET_ARCH override the target architecture (e.g. aarch64
+#                           when cross-compiling on x86_64); defaults to uname -m
 #   OPENTERFACE_KVM_ESSENTIAL_APPIMAGETOOL_URL  custom download URL for appimagetool (tried
 #                           before the official GitHub URLs; useful behind mirrors)
 #   OPENTERFACE_KVM_ESSENTIAL_APPIMAGE_RUNTIME_URL  custom download URL for the AppImage
@@ -43,6 +45,17 @@ RPM_VERSION="$(printf '%s' "$VERSION" | sed 's/-/~/g')"
 DATE_UTC="$(date -u +%F)"
 HOST_ARCH="$(uname -m)"
 case "$HOST_ARCH" in
+    x86_64 | amd64) HOST_PKG_ARCH="x86_64" ;;
+    aarch64 | arm64) HOST_PKG_ARCH="aarch64" ;;
+    *)
+        echo "unsupported host architecture: $HOST_ARCH" >&2
+        exit 2
+        ;;
+esac
+
+# The target architecture may differ from the host when cross-compiling.
+TARGET_ARCH="${OPENTERFACE_KVM_ESSENTIAL_TARGET_ARCH:-$HOST_ARCH}"
+case "$TARGET_ARCH" in
     x86_64 | amd64)
         DEB_ARCH="amd64"
         RPM_ARCH="x86_64"
@@ -54,7 +67,7 @@ case "$HOST_ARCH" in
         APPIMAGE_ARCH="aarch64"
         ;;
     *)
-        echo "unsupported architecture: $HOST_ARCH" >&2
+        echo "unsupported target architecture: $TARGET_ARCH" >&2
         exit 2
         ;;
 esac
@@ -178,9 +191,10 @@ fetch_appimagetool() {
     if [ -n "${OPENTERFACE_KVM_ESSENTIAL_APPIMAGETOOL_URL:-}" ]; then
         urls+=("$OPENTERFACE_KVM_ESSENTIAL_APPIMAGETOOL_URL")
     fi
+    # appimagetool must run natively on the host, even when cross-packaging.
     urls+=(
-        "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage"
-        "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage"
+        "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${HOST_PKG_ARCH}.AppImage"
+        "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-${HOST_PKG_ARCH}.AppImage"
     )
 
     local url
@@ -218,7 +232,7 @@ build_appimage() {
     install -Dm644 crates/app/assets/AppIcon.png "$appdir/openterface-kvm-essential.png"
     ln -sf openterface-kvm-essential.png "$appdir/.DirIcon"
 
-    local tool="$WORK_DIR/appimagetool-${APPIMAGE_ARCH}.AppImage"
+    local tool="$WORK_DIR/appimagetool-${HOST_PKG_ARCH}.AppImage"
     fetch_appimagetool "$tool"
     local runtime="$WORK_DIR/runtime-${APPIMAGE_ARCH}"
     fetch_appimage_runtime "$runtime"
