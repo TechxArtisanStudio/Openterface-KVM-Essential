@@ -37,8 +37,9 @@ fi
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)"
 VERSION="${VERSION:-0.1.0}"
 # rpmbuild rejects '-' in Version; '~' keeps pre-releases ordered before the
-# final release (e.g. 0.2.0~preview.1 < 0.2.0).
-RPM_VERSION="${VERSION//-/~}"
+# final release (e.g. 0.2.0~preview.1 < 0.2.0). Use sed so the '~' stays
+# literal (bash tilde-expands an unquoted '~' in parameter expansion).
+RPM_VERSION="$(printf '%s' "$VERSION" | sed 's/-/~/g')"
 DATE_UTC="$(date -u +%F)"
 HOST_ARCH="$(uname -m)"
 case "$HOST_ARCH" in
