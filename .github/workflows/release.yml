@@ -82,15 +82,15 @@ jobs:
           retention-days: 30
 
   linux-arm64:
-    name: Linux – build packages (ARM64)
-    runs-on: ubuntu-24.04-arm
+    name: Linux – build packages (ARM64, cross-compile)
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v5
         with:
           submodules: recursive
 
-      - name: Install build dependencies
+      - name: Install build dependencies and cross-compilation tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -98,23 +98,35 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev \
-            dpkg-dev rpm file squashfs-tools curl fonts-noto-cjk
+            dpkg-dev rpm file squashfs-tools curl fonts-noto-cjk \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            qemu-user-static binfmt-support
 
-      - name: Set up Rust
+      - name: Set up Rust with aarch64 target
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+          targets: aarch64-unknown-linux-gnu
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-arm64
+          key: linux-arm64-cross
 
-      - name: Build packages (.deb, .rpm, .AppImage)
+      - name: Build packages (.deb, .rpm, .AppImage) for ARM64
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           set -euo pipefail
           chmod +x scripts/linux-package.sh
-          scripts/linux-package.sh deb rpm appimage
+          # Cross-compile the binary for ARM64
+          cargo build --release --locked --no-default-features -p openterface-kvm-essential-app --target aarch64-unknown-linux-gnu
+          # Build packages using the cross-compiled binary
+          OPENTERFACE_KVM_ESSENTIAL_SKIP_BUILD=1 \
+            CARGO_TARGET_DIR="$PWD/target/aarch64-unknown-linux-gnu/release" \
+            scripts/linux-package.sh deb rpm appimage
           ls -lh dist/linux
 
       - name: Upload .deb
@@ -196,60 +208,62 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  linux-flatpak-arm64:
-    name: Linux – Flatpak bundle (ARM64)
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          submodules: recursive
-
-      - name: Install Flatpak tooling and build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang libclang-dev pkg-config \
-            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
-            libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev \
-            flatpak flatpak-builder appstream elfutils
-          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user -y --noninteractive flathub \
-            org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: linux-flatpak-aarch64
-
-      - name: Build Flatpak bundle
-        run: |
-          set -euo pipefail
-          chmod +x scripts/flatpak-package.sh
-          scripts/flatpak-package.sh
-          ls -lh dist/linux/*.flatpak
-
-      - name: Smoke test Flatpak bundle
-        run: |
-          set -euo pipefail
-          BUNDLE="$(ls dist/linux/*.flatpak | head -n1)"
-          flatpak install --user -y --noninteractive "$BUNDLE"
-          flatpak info --user com.openterface.kvm-essential
-          flatpak run --user com.openterface.kvm-essential --version
-
-      - name: Upload Flatpak bundle
-        uses: actions/upload-artifact@v5
-        with:
-          name: Openterface-KVM-Essential-linux-aarch64-flatpak
-          path: dist/linux/*.flatpak
-          if-no-files-found: error
-          retention-days: 30
+  # Note: ARM64 Flatpak builds require native ARM64 runners (ubuntu-24.04-arm).
+  # This job is disabled until GitHub provides stable ARM64 hosted runners for this org/repo.
+  # linux-flatpak-arm64:
+  #   name: Linux – Flatpak bundle (ARM64)
+  #   runs-on: ubuntu-24.04-arm
+  #   steps:
+  #     - name: Checkout
+  #       uses: actions/checkout@v5
+  #       with:
+  #         submodules: recursive
+  #
+  #     - name: Install Flatpak tooling and build dependencies
+  #       run: |
+  #         sudo apt-get update
+  #         sudo apt-get install -y --no-install-recommends \
+  #           build-essential clang libclang-dev pkg-config \
+  #           libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+  #           libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
+  #           libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev \
+  #           flatpak flatpak-builder appstream elfutils
+  #         flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+  #         flatpak install --user -y --noninteractive flathub \
+  #           org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
+  #
+  #     - name: Set up Rust
+  #       uses: dtolnay/rust-toolchain@master
+  #       with:
+  #         toolchain: "1.100.1"
+  #
+  #     - name: Cache cargo
+  #       uses: Swatinem/rust-cache@v2
+  #       with:
+  #         key: linux-flatpak-aarch64
+  #
+  #     - name: Build Flatpak bundle
+  #       run: |
+  #         set -euo pipefail
+  #         chmod +x scripts/flatpak-package.sh
+  #         scripts/flatpak-package.sh
+  #         ls -lh dist/linux/*.flatpak
+  #
+  #     - name: Smoke test Flatpak bundle
+  #       run: |
+  #         set -euo pipefail
+  #         BUNDLE="$(ls dist/linux/*.flatpak | head -n1)"
+  #         flatpak install --user -y --noninteractive "$BUNDLE"
+  #         flatpak info --user com.openterface.kvm-essential
+  #         flatpak run --user com.openterface.kvm-essential --version
+  #
+  #     - name: Upload Flatpak bundle
+  #       uses: actions/upload-artifact@v5
+  #       with:
+  #         name: Openterface-KVM-Essential-linux-aarch64-flatpak
+  #         path: dist/linux/*.flatpak
+  #         if-no-files-found: error
+  #         retention-days: 30
 
   linux-arch:
     name: Linux – Arch package
@@ -507,7 +521,7 @@ jobs:
   create-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [linux, linux-arm64, linux-flatpak, linux-flatpak-arm64, linux-arch, windows, macos]
+    needs: [linux, linux-arm64, linux-flatpak, linux-arch, windows, macos]
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v5
