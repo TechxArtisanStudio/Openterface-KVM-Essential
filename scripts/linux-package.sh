@@ -147,10 +147,10 @@ build_rpm() {
     mkdir -p "$topdir/BUILD" "$topdir/RPMS" "$topdir/SOURCES" "$topdir/SPECS" "$topdir/SRPMS"
 
     local spec="$topdir/SPECS/openterface-kvm-essential.spec"
-    sed -e "s/@RPM_VERSION@/${RPM_VERSION}/g" -e "s/@RPM_ARCH@/${RPM_ARCH}/g" \
+    sed -e "s/@RPM_VERSION@/${RPM_VERSION}/g" \
         packaging/linux/rpm/openterface-kvm-essential.spec.in > "$spec"
 
-    rpmbuild -bb --quiet \
+    rpmbuild -bb --quiet --target "$RPM_ARCH" \
         --define "_topdir $topdir" \
         --define "stage_dir $STAGE_DIR" \
         "$spec"

@@ -4,7 +4,8 @@ Release:        1
 Summary:        Openterface KVM Essential host application
 License:        AGPL-3.0-only
 URL:            https://github.com/TechxArtisanStudio/Openterface-KVM-Essential
-BuildArch:      @RPM_ARCH@
+# Architecture is set by rpmbuild --target so cross-packaging works
+# (BuildArch in the spec is validated against the build host's CPU).
 
 # Do not emit separate debuginfo/build-id links on non-Fedora build hosts.
 %global debug_package %{nil}
