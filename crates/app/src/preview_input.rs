@@ -1094,14 +1094,17 @@ impl HostInput {
 
     fn emit(&mut self, packets: Vec<InputPacket>) -> Vec<InputPacket> {
         if let Some(serial) = self.serial.as_mut() {
+            if !packets.is_empty() {
+                self.send_error = None;
+            }
             for packet in &packets {
                 match serial.send_packet(packet.as_bytes()) {
                     Ok(()) => {
                         self.sent_packets += 1;
-                        self.send_error = None;
                     }
                     Err(error) => {
-                        self.send_error = Some(format!("input send failed: {error}"));
+                        self.send_error
+                            .get_or_insert_with(|| format!("input send failed: {error}"));
                     }
                 }
             }
@@ -2434,6 +2437,115 @@ mod tests {
                 assert_eq!(u16::from_le_bytes([bytes[9], bytes[10]]), 0);
             }
             other => panic!("expected absolute wheel packet, got {}", other.kind()),
+        }
+    }
+
+    #[test]
+    fn send_error_survives_a_failed_batch_until_a_successful_nonempty_batch() {
+        use openterface_kvm_essential_core::mock::{MockHidBackend, MockSerialBackend};
+        use openterface_kvm_essential_core::{DeviceInfo, SerialBackend, Status};
+        use openterface_kvm_essential_kvm::serial::SerialError;
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        struct ScriptedSerial {
+            inner: MockSerialBackend,
+            outcomes: Arc<Mutex<VecDeque<Status>>>,
+        }
+
+        impl SerialBackend for ScriptedSerial {
+            type Context = <MockSerialBackend as SerialBackend>::Context;
+
+            fn create_context(&self, device: &DeviceInfo) -> Option<Self::Context> {
+                self.inner.create_context(device)
+            }
+
+            fn destroy_context(&self, context: Self::Context) {
+                self.inner.destroy_context(context);
+            }
+
+            fn open(&self, context: &mut Self::Context) -> Status {
+                self.inner.open(context)
+            }
+
+            fn close(&self, context: &mut Self::Context) -> Status {
+                self.inner.close(context)
+            }
+
+            fn read(&self, context: &mut Self::Context, data: &mut [u8]) -> Result<usize, Status> {
+                self.inner.read(context, data)
+            }
+
+            fn write(&self, context: &mut Self::Context, data: &[u8]) -> Status {
+                let status = self.inner.write(context, data);
+                self.outcomes.lock().unwrap().pop_front().unwrap_or(status)
+            }
+        }
+
+        let _backends = lock_backends();
+        let serial = MockSerialBackend::new();
+        let state = serial.state();
+        let outcomes = Arc::new(Mutex::new(VecDeque::new()));
+        let _registration = openterface_kvm_essential_core::register_backends(
+            MockHidBackend::new(),
+            ScriptedSerial {
+                inner: serial,
+                outcomes: Arc::clone(&outcomes),
+            },
+        )
+        .expect("register scripted serial backend");
+        let mut device = DeviceInfo::new();
+        device
+            .set_vendor_product(0x1A86, 0xFE0C)
+            .set_serial_path("mock://serial")
+            .set_profile_id("mock")
+            .set_interface_flags(openterface_kvm_essential_core::interface::SERIAL)
+            .set_default_baudrate(115200);
+        let mut host = HostInput::detached(HostPlatform::MacOs);
+        host.serial = Some(SerialSession::open(&device).expect("open mock serial"));
+        let chord = KeyChord::parse("a").unwrap();
+
+        for statuses in [
+            [Status::Io, Status::Ok],
+            [Status::Ok, Status::Io],
+            [Status::Io, Status::Timeout],
+        ] {
+            let before_writes = state.lock().unwrap().writes.len();
+            let before_sent = host.sent_packets();
+            outcomes.lock().unwrap().extend(statuses);
+            let packets = host.inject_key_chord(&chord).unwrap();
+            assert_eq!(packets.len(), 2);
+            assert!(outcomes.lock().unwrap().is_empty());
+            assert_eq!(
+                &state.lock().unwrap().writes[before_writes..],
+                packets
+                    .iter()
+                    .map(|packet| packet.as_bytes().to_vec())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                host.sent_packets() - before_sent,
+                statuses
+                    .iter()
+                    .filter(|status| **status == Status::Ok)
+                    .count() as u64
+            );
+            let error = format!(
+                "input send failed: {}",
+                SerialError::from_status(Status::Io)
+            );
+            assert_eq!(host.snapshot().send_error.as_deref(), Some(error.as_str()));
+
+            host.emit(Vec::new());
+            assert_eq!(host.snapshot().send_error.as_deref(), Some(error.as_str()));
+            let session = host.serial.take();
+            host.emit(packets);
+            assert_eq!(host.snapshot().send_error.as_deref(), Some(error.as_str()));
+            host.serial = session;
+
+            let releases = host.inject_release_all();
+            assert_eq!(releases.len(), 2);
+            assert_eq!(host.snapshot().send_error, None);
         }
     }
 
