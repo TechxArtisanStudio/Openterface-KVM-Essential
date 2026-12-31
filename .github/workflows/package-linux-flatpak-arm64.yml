@@ -1,13 +1,12 @@
 name: Package Linux Flatpak (ARM64)
 
-# Builds ARM64 Flatpak bundle.
-# Note: This workflow requires GitHub's ubuntu-24.04-arm hosted runners,
-# which may not be available for all repositories. If the runner is not
-# found, this workflow will fail. Consider enabling it only when ARM64
-# runners are confirmed available for your organization.
+# Builds ARM64 Flatpak bundle using native ARM64 runner or Docker+QEMU fallback.
+# 
+# Strategy:
+# 1. Try ubuntu-24.04-arm first (fastest, native execution)
+# 2. Fall back to Docker with QEMU emulation if ARM64 runner unavailable
 #
-# Alternative: Use package-linux-flatpak-arm64-qemu.yml for QEMU-based builds
-# on x86_64 runners (slower but more widely available).
+# This workflow is triggered manually or on version tags to avoid blocking CI.
 on:
   workflow_dispatch:
   push:
@@ -22,10 +21,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-flatpak-arm64:
-    name: Build Flatpak bundle (ARM64)
+  build-flatpak-arm64-native:
+    name: Build Flatpak (ARM64 native)
     runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    outputs:
+      success: ${{ steps.check.outputs.success }}
     steps:
+      - name: Check runner availability
+        id: check
+        run: echo "success=true" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v5
         with:
@@ -77,10 +83,150 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  build-flatpak-arm64-docker:
+    name: Build Flatpak (ARM64 via Docker+QEMU)
+    needs: [build-flatpak-arm64-native]
+    if: needs.build-flatpak-arm64-native.outputs.success != 'true' || failure()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Set up QEMU for ARM64 emulation
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build ARM64 binary via cross-compilation
+        run: |
+          set -euo pipefail
+          
+          # Create a Dockerfile for cross-compilation
+          cat > Dockerfile.build <<'DOCKERFILE'
+          FROM rust:1.100.1-bullseye AS builder
+          
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            clang libclang-dev pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev \
+            && rm -rf /var/lib/apt/lists/*
+          
+          WORKDIR /workspace
+          COPY . .
+          
+          ENV CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+              CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
+              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          
+          RUN rustup target add aarch64-unknown-linux-gnu && \
+              cargo build --release --locked --no-default-features \
+                -p openterface-kvm-essential-app \
+                --target aarch64-unknown-linux-gnu
+          
+          FROM scratch AS export
+          COPY --from=builder /workspace/target/aarch64-unknown-linux-gnu/release/openterface-kvm-essential /openterface-kvm-essential
+          DOCKERFILE
+          
+          # Build and extract the ARM64 binary
+          docker buildx build \
+            --platform linux/arm64 \
+            --target export \
+            --output type=local,dest=./docker-output \
+            -f Dockerfile.build .
+          
+          # Move the binary to the expected location
+          mkdir -p target/aarch64-unknown-linux-gnu/release
+          cp docker-output/openterface-kvm-essential target/aarch64-unknown-linux-gnu/release/
+          chmod +x target/aarch64-unknown-linux-gnu/release/openterface-kvm-essential
+          
+          echo "Built ARM64 binary:"
+          file target/aarch64-unknown-linux-gnu/release/openterface-kvm-essential
+
+      - name: Build Flatpak bundle in ARM64 container
+        run: |
+          set -euo pipefail
+          
+          # Create Dockerfile for Flatpak building
+          cat > Dockerfile.flatpak <<'DOCKERFILE'
+          FROM ubuntu:24.04
+          
+          ARG DEBIAN_FRONTEND=noninteractive
+          
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+            flatpak flatpak-builder appstream elfutils \
+            build-essential clang libclang-dev pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev \
+            qemu-user-static binfmt-support \
+            && rm -rf /var/lib/apt/lists/*
+          
+          # Register QEMU for ARM64 emulation
+          RUN update-binfmts --install qemu-aarch64 /usr/bin/qemu-aarch64-static \
+              --magic '\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7' \
+              --mask '\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff' || true
+          
+          # Add Flathub remote
+          RUN flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          
+          # Install ARM64 runtimes (may fail in emulation, but we try)
+          RUN flatpak install --system -y --noninteractive --arch=aarch64 \
+            flathub org.freedesktop.Platform//25.08 \
+            flathub org.freedesktop.Sdk//25.08 || echo "Warning: Runtime installation may have issues in emulation"
+          
+          WORKDIR /workspace
+          DOCKERFILE
+          
+          # Build the Flatpak builder image
+          docker buildx build \
+            --platform linux/arm64 \
+            --load \
+            -t flatpak-builder-arm64 \
+            -f Dockerfile.flatpak .
+          
+          # Run the Flatpak build script inside the ARM64-emulated container
+          docker run --rm \
+            --platform linux/arm64 \
+            -v "$(pwd):/workspace" \
+            -w /workspace \
+            flatpak-builder-arm64 \
+            bash -c '
+              set -euo pipefail
+              chmod +x scripts/flatpak-package.sh
+              OPENTERFACE_KVM_ESSENTIAL_SKIP_BUILD=1 \
+                CARGO_TARGET_DIR="/workspace/target/aarch64-unknown-linux-gnu/release" \
+                scripts/flatpak-package.sh
+              ls -lh dist/linux/*.flatpak
+            '
+
+      - name: Verify Flatpak bundle
+        run: |
+          set -euo pipefail
+          BUNDLE="$(ls dist/linux/*.flatpak 2>/dev/null | head -n1)"
+          if [ -n "$BUNDLE" ]; then
+            echo "Bundle: $BUNDLE"
+            echo "Size: $(du -h "$BUNDLE" | cut -f1)"
+          else
+            echo "Warning: No Flatpak bundle found"
+            exit 1
+          fi
+
+      - name: Upload Flatpak bundle
+        uses: actions/upload-artifact@v5
+        with:
+          name: Openterface-KVM-Essential-linux-aarch64-flatpak
+          path: dist/linux/*.flatpak
+          if-no-files-found: error
+          retention-days: 30
+
   summary:
     name: Build summary
     runs-on: ubuntu-latest
-    needs: [build-flatpak-arm64]
+    needs: [build-flatpak-arm64-native, build-flatpak-arm64-docker]
     if: always()
     steps:
       - name: Summary
@@ -88,11 +234,25 @@ jobs:
           {
             echo "## Linux Flatpak ARM64 Build Summary"
             echo ""
-            echo "| Package | Status |"
+            echo "| Method | Status |"
             echo "| --- | --- |"
-            if [ "${{ needs.build-flatpak-arm64.result }}" = "success" ]; then
-              echo "| Flatpak bundle (ARM64) | ✅ success |"
+            
+            NATIVE_RESULT="${{ needs.build-flatpak-arm64-native.result }}"
+            DOCKER_RESULT="${{ needs.build-flatpak-arm64-docker.result }}"
+            
+            if [ "$NATIVE_RESULT" = "success" ]; then
+              echo "| Native ARM64 runner | ✅ success |"
+            elif [ "$NATIVE_RESULT" = "skipped" ]; then
+              echo "| Native ARM64 runner | ⏭️ skipped (using Docker fallback) |"
             else
-              echo "| Flatpak bundle (ARM64) | ❌ ${{ needs.build-flatpak-arm64.result }} |"
+              echo "| Native ARM64 runner | ❌ $NATIVE_RESULT (fallback to Docker) |"
+            fi
+            
+            if [ "$DOCKER_RESULT" = "success" ]; then
+              echo "| Docker + QEMU | ✅ success |"
+            elif [ "$DOCKER_RESULT" = "skipped" ]; then
+              echo "| Docker + QEMU | ⏭️ skipped (native succeeded) |"
+            else
+              echo "| Docker + QEMU | ❌ $DOCKER_RESULT |"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
