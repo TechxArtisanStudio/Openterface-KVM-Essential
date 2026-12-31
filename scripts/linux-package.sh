@@ -153,6 +153,7 @@ build_rpm() {
     rpmbuild -bb --quiet --target "$RPM_ARCH" \
         --define "_topdir $topdir" \
         --define "stage_dir $STAGE_DIR" \
+        --define "__strip /bin/true" \
         "$spec"
 
     local built
