@@ -1686,7 +1686,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openterface-kvm-essential-app"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "eframe",
  "image",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "openterface-kvm-essential-audio"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "cc",
  "libc",
@@ -1720,7 +1720,7 @@ dependencies = [
 
 [[package]]
 name = "openterface-kvm-essential-core"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "openterface-kvm-essential-core-sys",
  "serde_json",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "openterface-kvm-essential-core-sys"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "bindgen",
  "cc",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "openterface-kvm-essential-input"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "openterface-kvm-essential-core",
  "serde_json",
@@ -1746,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "openterface-kvm-essential-kvm"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "openterface-kvm-essential-audio",
  "openterface-kvm-essential-core",
@@ -1757,7 +1757,7 @@ dependencies = [
 
 [[package]]
 name = "openterface-kvm-essential-mcp"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "openterface-kvm-essential-input",
  "serde_json",
@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "openterface-kvm-essential-mcp-verify"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "openterface-kvm-essential-core",
  "openterface-kvm-essential-kvm",
@@ -1777,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "openterface-kvm-essential-perf"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "openterface-kvm-essential-audio",
  "openterface-kvm-essential-core",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "openterface-kvm-essential-platform"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "libc",
  "openterface-kvm-essential-core",
@@ -1801,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "openterface-kvm-essential-video"
-version = "0.1.0"
+version = "0.2.0-preview.1"
 dependencies = [
  "cc",
  "image",

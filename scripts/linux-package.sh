@@ -7,8 +7,10 @@
 #
 # Output (default dist/linux/):
 #   openterface-kvm-essential_<version>_<deb-arch>.deb
-#   openterface-kvm-essential-<version>-1.<rpm-arch>.rpm
+#   openterface-kvm-essential-<rpm-version>-1.<rpm-arch>.rpm
 #   Openterface-KVM-Essential-<version>-linux-<arch>.AppImage
+# Note: rpmbuild forbids '-' in Version, so pre-release suffixes are converted
+# to '~' (e.g. 0.2.0-preview.1 -> 0.2.0~preview.1) for the RPM package.
 #
 # Environment:
 #   OPENTERFACE_KVM_ESSENTIAL_DIST_DIR    override the output directory
@@ -34,6 +36,9 @@ fi
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)"
 VERSION="${VERSION:-0.1.0}"
+# rpmbuild rejects '-' in Version; '~' keeps pre-releases ordered before the
+# final release (e.g. 0.2.0~preview.1 < 0.2.0).
+RPM_VERSION="${VERSION//-/~}"
 DATE_UTC="$(date -u +%F)"
 HOST_ARCH="$(uname -m)"
 case "$HOST_ARCH" in
@@ -128,7 +133,7 @@ build_rpm() {
     mkdir -p "$topdir/BUILD" "$topdir/RPMS" "$topdir/SOURCES" "$topdir/SPECS" "$topdir/SRPMS"
 
     local spec="$topdir/SPECS/openterface-kvm-essential.spec"
-    sed -e "s/@VERSION@/${VERSION}/g" -e "s/@RPM_ARCH@/${RPM_ARCH}/g" \
+    sed -e "s/@RPM_VERSION@/${RPM_VERSION}/g" -e "s/@RPM_ARCH@/${RPM_ARCH}/g" \
         packaging/linux/rpm/openterface-kvm-essential.spec.in > "$spec"
 
     rpmbuild -bb --quiet \
@@ -143,7 +148,7 @@ build_rpm() {
         return 1
     fi
 
-    local out="$DIST_DIR/openterface-kvm-essential-${VERSION}-1.${RPM_ARCH}.rpm"
+    local out="$DIST_DIR/openterface-kvm-essential-${RPM_VERSION}-1.${RPM_ARCH}.rpm"
     rm -f "$out"
     mv "$built" "$out"
     echo "    -> $out"

@@ -14,11 +14,14 @@ BUILD_DIR=/home/builder/archpkg
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
 
-echo "==> Creating source tarball (version ${VERSION})"
+# makepkg forbids hyphens in pkgver; map pre-release suffixes to dots.
+PKGVER="$(printf '%s' "$VERSION" | sed 's/-/./g')"
+
+echo "==> Creating source tarball (version ${PKGVER})"
 cd /src
 # Submodule sources (third_party/Openterface_Core) are part of the checkout.
-tar czf "$BUILD_DIR/openterface-kvm-essential-${VERSION}.tar.gz" \
-    --transform "s,^\.,openterface-kvm-essential-${VERSION}," \
+tar czf "$BUILD_DIR/openterface-kvm-essential-${PKGVER}.tar.gz" \
+    --transform "s,^\.,openterface-kvm-essential-${PKGVER}," \
     --exclude='./.git' \
     --exclude='./target' \
     --exclude='./dist' \
@@ -30,7 +33,7 @@ tar czf "$BUILD_DIR/openterface-kvm-essential-${VERSION}.tar.gz" \
 cp packaging/linux/archlinux/PKGBUILD "$BUILD_DIR/PKGBUILD"
 cp packaging/linux/archlinux/openterface-kvm-essential.install "$BUILD_DIR/openterface-kvm-essential.install"
 cp packaging/linux/openterface-kvm-essential-udev.rules "$BUILD_DIR/openterface-kvm-essential-udev.rules"
-sed -i "s/@VERSION@/${VERSION}/g" "$BUILD_DIR/PKGBUILD"
+sed -i "s/@VERSION@/${PKGVER}/g" "$BUILD_DIR/PKGBUILD"
 chown -R builder:builder "$BUILD_DIR"
 
 echo "==> Running makepkg"

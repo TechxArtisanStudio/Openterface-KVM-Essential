@@ -1,5 +1,7 @@
 # Maintainer: TechxArtisan <info@techxartisan.com>
 pkgname=openterface-kvm-essential
+# @VERSION@ is substituted with a makepkg-compatible version (hyphens in
+# pre-release versions such as 0.2.0-preview.1 are mapped to dots).
 pkgver=@VERSION@
 pkgrel=1
 pkgdesc="Openterface KVM Essential - lightweight cross-platform KVM host application"

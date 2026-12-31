@@ -18,6 +18,9 @@
 
 #define AppName "Openterface KVM Essential"
 #define AppExeName "openterface-kvm-essential.exe"
+; VersionInfoVersion accepts only up to 4 dot-separated numbers, so strip any
+; pre-release suffix (e.g. "0.2.0-preview.1" -> "0.2.0") for the binary version.
+#define AppVersionNumeric (Pos('-', AppVersion) > 0 ? Copy(AppVersion, 1, Pos('-', AppVersion) - 1) : AppVersion)
 
 [Setup]
 AppId={{8D2C2A5E-6F1D-4C8B-9E7E-4B6E2B5E0F31}
@@ -41,7 +44,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 SetupLogging=yes
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppVersionNumeric}
 VersionInfoProductName={#AppName}
 VersionInfoDescription={#AppName} installer
 

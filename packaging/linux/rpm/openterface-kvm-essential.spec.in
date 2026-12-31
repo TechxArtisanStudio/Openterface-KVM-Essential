@@ -1,5 +1,5 @@
 Name:           openterface-kvm-essential
-Version:        @VERSION@
+Version:        @RPM_VERSION@
 Release:        1
 Summary:        Openterface KVM Essential host application
 License:        AGPL-3.0-only

@@ -1,5 +1,9 @@
 //! Golden snapshots pinning the wire shape of `initialize` and `tools/list`.
 //!
+//! `serverInfo.version` is pinned to `<version>` in the fixtures and checked
+//! against `CARGO_PKG_VERSION` at runtime, so workspace version bumps do not
+//! invalidate the snapshots.
+//!
 //! Regenerate intentionally with `UPDATE_GOLDEN=1 cargo test -p openterface-kvm-essential-mcp --test golden`.
 
 use std::path::PathBuf;
@@ -18,9 +22,19 @@ fn golden_path(name: &str) -> PathBuf {
 
 fn check_golden(name: &str, actual: &Value) {
     let path = golden_path(name);
+    let mut normalized = actual.clone();
+    if let Some(version) = normalized.pointer_mut("/result/serverInfo/version") {
+        assert_eq!(
+            version,
+            env!("CARGO_PKG_VERSION"),
+            "serverInfo.version must match the package version"
+        );
+        // Keep the wire-shape snapshot stable across version bumps.
+        *version = json!("<version>");
+    }
     let text = format!(
         "{}\n",
-        serde_json::to_string_pretty(actual).expect("serialize golden value")
+        serde_json::to_string_pretty(&normalized).expect("serialize golden value")
     );
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::create_dir_all(path.parent().expect("golden dir")).expect("create golden dir");
